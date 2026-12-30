@@ -17,10 +17,11 @@ import { openDeviceStore, type DeviceStore } from "../src/store/devices.ts";
 import { openRecordStore } from "../src/store/records.ts";
 import { createTestEnv, TEST_DATA_KEY, type TestEnv } from "./fixtures/env.ts";
 import { createTestIssuer, type TestIssuer } from "./fixtures/issuer.ts";
+import { createMemberKey, hashToken, type MemberKey } from "./fixtures/member.ts";
 
 const NOW = 1_700_000_000;
-const THUMBPRINT = "c2h0dW1wcmludC1vZi10aGUta2V5LW9mLXRoZS1tZW1iZXI";
 const GATEWAY = "https://gateway.test";
+const CONNECT_URL = `${GATEWAY}/v1/connect`;
 
 /** The key of RFC 6455 that turns the key of a request into the key of the answer. */
 const WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -69,6 +70,8 @@ let environment: TestEnv;
 let config: Config;
 let keys: IssuerKeys;
 let devices: DeviceStore;
+let member: MemberKey;
+let other: MemberKey;
 
 beforeEach(async () => {
   clock = manualClock();
@@ -94,6 +97,8 @@ beforeEach(async () => {
   const store = await openDeviceStore(records.value, dataKey);
   if (!store.ok) throw new Error("The device store of the test cannot be opened.");
   devices = store.value;
+  member = await createMemberKey();
+  other = await createMemberKey();
   // The client device `d1` of the account `a1`, and the client device `d2` of the account `a2`.
   expect(
     (
@@ -126,9 +131,20 @@ afterEach(async () => {
   environment.cleanup();
 });
 
-/** The claims of a valid token of account `a1`. */
+/** The claims of a valid token of account `a1`, which is bound to the key of the member. */
 function validClaims(overrides: Record<string, unknown> = {}): Record<string, unknown> {
-  return { sub: "a1", aud: "tukyr", scope: "tukyr", cnf: { jkt: THUMBPRINT }, ...overrides };
+  return { sub: "a1", aud: "tukyr", scope: "tukyr", cnf: { jkt: member.thumbprint }, ...overrides };
+}
+
+/** The claims of a proof of possession for the upgrade request of a session and a connection token. */
+async function proofClaims(token: string, overrides: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+  return { htm: "GET", htu: CONNECT_URL, iat: clock.now(), jti: crypto.randomUUID(), ath: await hashToken(token), ...overrides };
+}
+
+/** An `authenticate` frame with a valid proof of possession for its connection token. */
+async function authenticateFrame(fields: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const token = typeof fields.token === "string" ? fields.token : "";
+  return { type: "authenticate", ...fields, proof: await member.proof({ method: "GET", url: CONNECT_URL, token }, clock) };
 }
 
 /** An upgrade request to the gateway on an encrypted connection. */
@@ -297,7 +313,7 @@ test("SES-5: the authenticate frame is the first frame", async () => {
   // The authenticate frame opens the session, and the session is bound to the account of the token and to the device of the frame.
   const token = await issuer.token(validClaims());
   const opened = expectSession(
-    await authenticateSession(session, { type: "authenticate", token, device_id: "d1" }, config, keys, clock, devices),
+    await authenticateSession(session, await authenticateFrame({ token, device_id: "d1" }), config, keys, clock, devices),
   );
   expect(opened).toBe(session);
   expect(session.state).toBe("open");
@@ -366,7 +382,7 @@ test("SES-5: the authenticate frame is the first frame", async () => {
   const notPermitted = expectFailure(
     await authenticateSession(
       foreign.session,
-      { type: "authenticate", token: await issuer.token(validClaims()), device_id: "d2" },
+      await authenticateFrame({ token: await issuer.token(validClaims()), device_id: "d2" }),
       config,
       keys,
       clock,
@@ -382,7 +398,7 @@ test("SES-5: the authenticate frame is the first frame", async () => {
   expectFailure(
     await authenticateSession(
       unknown.session,
-      { type: "authenticate", token: await issuer.token(validClaims()), device_id: "d3" },
+      await authenticateFrame({ token: await issuer.token(validClaims()), device_id: "d3" }),
       config,
       keys,
       clock,
@@ -397,7 +413,7 @@ test("SES-5: the authenticate frame is the first frame", async () => {
   expectFailure(
     await authenticateSession(
       invalid.session,
-      { type: "authenticate", token: await issuer.token(validClaims()), device_id: 7 },
+      await authenticateFrame({ token: await issuer.token(validClaims()), device_id: 7 }),
       config,
       keys,
       clock,
@@ -412,7 +428,7 @@ test("SES-5: the authenticate frame is the first frame", async () => {
   expectSession(
     await authenticateSession(
       service.session,
-      { type: "authenticate", token: await issuer.token(validClaims({ sub: "p1" })) },
+      await authenticateFrame({ token: await issuer.token(validClaims({ sub: "p1" })) }),
       config,
       keys,
       clock,
@@ -433,7 +449,7 @@ test("SES-6: a late first frame closes the session", async () => {
   // A first frame that arrives in 5 seconds is in time.
   clock.advance(5);
   expectSession(
-    await authenticateSession(inTime.session, { type: "authenticate", token, device_id: "d1" }, config, keys, clock, devices),
+    await authenticateSession(inTime.session, await authenticateFrame({ token, device_id: "d1" }), config, keys, clock, devices),
   );
   expect(inTime.socket.codes).toEqual([]);
 
@@ -483,7 +499,7 @@ test("SES-7: a frame before authentication is refused", async () => {
   expectSession(
     await authenticateSession(
       open.session,
-      { type: "authenticate", token: await issuer.token(validClaims()), device_id: "d1" },
+      await authenticateFrame({ token: await issuer.token(validClaims()), device_id: "d1" }),
       config,
       keys,
       clock,
@@ -492,7 +508,7 @@ test("SES-7: a frame before authentication is refused", async () => {
   );
   const again = await issuer.token(validClaims());
   expectSession(
-    await authenticateSession(open.session, { type: "authenticate", token: again, device_id: "d1" }, config, keys, clock, devices),
+    await authenticateSession(open.session, await authenticateFrame({ token: again, device_id: "d1" }), config, keys, clock, devices),
   );
   expect(open.session.state).toBe("open");
   expect(open.socket.codes).toEqual([]);
@@ -507,7 +523,7 @@ test("SES-7: a frame before authentication is refused", async () => {
   expectFailure(
     await authenticateSession(
       open.session,
-      { type: "authenticate", token: await issuer.token(validClaims()), device_id: "d2" },
+      await authenticateFrame({ token: await issuer.token(validClaims()), device_id: "d2" }),
       config,
       keys,
       clock,
@@ -517,4 +533,228 @@ test("SES-7: a frame before authentication is refused", async () => {
   );
   expect(open.socket.codes).toEqual([4401]);
   expect(open.session.state).toBe("closed");
+});
+
+test("SES-19: an authenticate frame without a valid proof closes the session", async () => {
+  const token = await issuer.token(validClaims());
+
+  // A frame without a proof of possession closes the session with code 4401, and the session sends no frame.
+  const absent = await waitingSession();
+  const missing = expectFailure(
+    await authenticateSession(absent.session, { type: "authenticate", token, device_id: "d1" }, config, keys, clock, devices),
+    "missing",
+  );
+  expect(missing.message).toBe("The authenticate frame has no proof of possession.");
+  expect(absent.socket.codes).toEqual([4401]);
+  expect(absent.session.state).toBe("closed");
+  expect(absent.socket.sent).toEqual([]);
+
+  // An empty proof, and a proof that is not a JSON Web Token.
+  for (const proof of ["", "   ", "not-a-proof"]) {
+    const malformed = await waitingSession();
+    expectFailure(
+      await authenticateSession(
+        malformed.session,
+        { type: "authenticate", token, device_id: "d1", proof },
+        config,
+        keys,
+        clock,
+        devices,
+      ),
+      proof.trim() === "" ? "missing" : "malformed",
+    );
+    expect(malformed.socket.codes).toEqual([4401]);
+    expect(malformed.socket.sent).toEqual([]);
+  }
+
+  // A proof that another key signed: its header names the other key, or it names the key of the member.
+  const claims = await proofClaims(token);
+  for (const proof of [await other.sign(claims), await other.sign(claims, { jwk: member.jwk })]) {
+    const forged = await waitingSession();
+    const refused = expectFailure(
+      await authenticateSession(
+        forged.session,
+        { type: "authenticate", token, device_id: "d1", proof },
+        config,
+        keys,
+        clock,
+        devices,
+      ),
+      "signature",
+    );
+    expect(refused.message).toBe("The proof of possession is not valid.");
+    expect(forged.socket.codes).toEqual([4401]);
+    expect(forged.socket.sent).toEqual([]);
+  }
+
+  // A proof of the key of the member for a token that is bound to another key is not valid either.
+  const unbound = await waitingSession();
+  const unboundToken = await issuer.token(validClaims({ cnf: { jkt: other.thumbprint } }));
+  expectFailure(
+    await authenticateSession(
+      unbound.session,
+      { type: "authenticate", token: unboundToken, device_id: "d1", proof: await member.sign(await proofClaims(unboundToken)) },
+      config,
+      keys,
+      clock,
+      devices,
+    ),
+    "signature",
+  );
+  expect(unbound.socket.codes).toEqual([4401]);
+
+  // A later authenticate frame of an open session needs its own proof as well.
+  const open = await waitingSession();
+  expectSession(await authenticateSession(open.session, await authenticateFrame({ token, device_id: "d1" }), config, keys, clock, devices));
+  expectFailure(
+    await authenticateSession(
+      open.session,
+      { type: "authenticate", token: await issuer.token(validClaims()), device_id: "d1" },
+      config,
+      keys,
+      clock,
+      devices,
+    ),
+    "missing",
+  );
+  expect(open.socket.codes).toEqual([4401]);
+  expect(open.session.state).toBe("closed");
+  expect(open.socket.sent).toHaveLength(1);
+});
+
+test("SES-20: a proof for another target closes the session", async () => {
+  const token = await issuer.token(validClaims());
+
+  // A proof whose claims match the upgrade request of the session opens it.
+  const valid = await waitingSession();
+  expectSession(await authenticateSession(valid.session, await authenticateFrame({ token, device_id: "d1" }), config, keys, clock, devices));
+  expect(valid.socket.codes).toEqual([]);
+
+  // The method of the upgrade request is GET, and its address is the address of /v1/connect without a query.
+  const otherToken = await issuer.token(validClaims());
+  const changes: Record<string, unknown>[] = [
+    { htm: "POST" },
+    { htu: `${GATEWAY}/v1/sessions` },
+    { htu: "https://other.test/v1/connect" },
+    { htu: `${CONNECT_URL}?token=${token}` },
+    { htu: "/v1/connect" },
+    { iat: NOW - 61 },
+    { iat: NOW + 1 },
+    { ath: await hashToken(otherToken) },
+    { ath: token },
+  ];
+  for (const change of changes) {
+    const refusedSession = await waitingSession();
+    const refused = expectFailure(
+      await authenticateSession(
+        refusedSession.session,
+        {
+          type: "authenticate",
+          token,
+          device_id: "d1",
+          proof: await member.proof({ method: "GET", url: CONNECT_URL, token }, clock, change),
+        },
+        config,
+        keys,
+        clock,
+        devices,
+      ),
+      "claims",
+    );
+    expect(refused.message).toBe("The proof of possession does not match the request.");
+    expect(refusedSession.socket.codes).toEqual([4401]);
+    expect(refusedSession.session.state).toBe("closed");
+    expect(refusedSession.socket.sent).toEqual([]);
+  }
+
+  // A proof of 60 seconds is valid, and a proof for another token is valid for that token.
+  const edge = await waitingSession();
+  expectSession(
+    await authenticateSession(
+      edge.session,
+      {
+        type: "authenticate",
+        token: otherToken,
+        device_id: "d1",
+        proof: await member.proof({ method: "GET", url: CONNECT_URL, token: otherToken }, clock, { iat: NOW - 60 }),
+      },
+      config,
+      keys,
+      clock,
+      devices,
+    ),
+  );
+  expect(edge.socket.codes).toEqual([]);
+});
+
+test("SES-21: a repeated proof closes the second session", async () => {
+  const token = await issuer.token(validClaims());
+  const jti = crypto.randomUUID();
+  const proof = await member.proof({ method: "GET", url: CONNECT_URL, token }, clock, { jti });
+
+  // The first session opens with the proof.
+  const first = await waitingSession();
+  expectSession(
+    await authenticateSession(first.session, { type: "authenticate", token, device_id: "d1", proof }, config, keys, clock, devices),
+  );
+  expect(first.socket.codes).toEqual([]);
+
+  // The second session that sends the same proof closes with code 4401.
+  const second = await waitingSession();
+  const refused = expectFailure(
+    await authenticateSession(second.session, { type: "authenticate", token, device_id: "d1", proof }, config, keys, clock, devices),
+    "replay",
+  );
+  expect(refused.message).toBe("The proof of possession was used before.");
+  expect(second.socket.codes).toEqual([4401]);
+  expect(second.session.state).toBe("closed");
+  expect(second.socket.sent).toEqual([]);
+
+  // A new proof with the same `jti` 30 seconds later is a replay as well.
+  clock.advance(30);
+  const repeated = await waitingSession();
+  expectFailure(
+    await authenticateSession(
+      repeated.session,
+      {
+        type: "authenticate",
+        token,
+        device_id: "d1",
+        proof: await member.proof({ method: "GET", url: CONNECT_URL, token }, clock, { jti }),
+      },
+      config,
+      keys,
+      clock,
+      devices,
+    ),
+    "replay",
+  );
+  expect(repeated.socket.codes).toEqual([4401]);
+
+  // A proof with another `jti` opens the session, and a failed proof uses no `jti`.
+  const failed = await member.proof({ method: "GET", url: CONNECT_URL, token }, clock, { htm: "POST" });
+  const refusedSession = await waitingSession();
+  expectFailure(
+    await authenticateSession(
+      refusedSession.session,
+      { type: "authenticate", token, device_id: "d1", proof: failed },
+      config,
+      keys,
+      clock,
+      devices,
+    ),
+    "claims",
+  );
+  const third = await waitingSession();
+  expectSession(
+    await authenticateSession(
+      third.session,
+      { type: "authenticate", token, device_id: "d1", proof: await member.sign(await proofClaims(token)) },
+      config,
+      keys,
+      clock,
+      devices,
+    ),
+  );
+  expect(third.socket.codes).toEqual([]);
 });

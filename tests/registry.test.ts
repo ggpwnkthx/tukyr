@@ -21,10 +21,11 @@ import { openRecordStore } from "../src/store/records.ts";
 import { openRevocationStore, type RevocationStore } from "../src/store/revocations.ts";
 import { createTestEnv, TEST_DATA_KEY, type TestEnv } from "./fixtures/env.ts";
 import { createTestIssuer, type TestIssuer } from "./fixtures/issuer.ts";
+import { createMemberKey, type MemberKey } from "./fixtures/member.ts";
 
 const NOW = 1_700_000_000;
-const THUMBPRINT = "c2h0dW1wcmludC1vZi10aGUta2V5LW9mLXRoZS1tZW1iZXI";
 const GATEWAY = "https://gateway.test";
+const CONNECT_URL = `${GATEWAY}/v1/connect`;
 
 /** The key of RFC 6455 that turns the key of a request into the key of the answer. */
 const WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -36,6 +37,7 @@ let clock: Clock;
 let issuer: TestIssuer;
 let keys: IssuerKeys;
 let gateway: Gateway;
+let member: MemberKey;
 const opened: Gateway[] = [];
 
 /** The parts of a gateway that a test of the sessions uses. */
@@ -78,6 +80,7 @@ beforeEach(async () => {
   const readiness: Readiness = { alive: true, ready: false, issuerReadable: false };
   keys = createIssuerKeys(issuer.url, fetch, clock, readiness);
   expect((await keys.refresh()).ok).toBe(true);
+  member = await createMemberKey();
   gateway = await openGateway();
 });
 
@@ -131,9 +134,15 @@ async function openGateway(overrides: Record<string, string | undefined> = {}): 
   return each;
 }
 
-/** The claims of a valid token of account `a1`. */
+/** The claims of a valid token of account `a1`, which is bound to the key of the member. */
 function validClaims(overrides: Record<string, unknown> = {}): Record<string, unknown> {
-  return { sub: "a1", aud: "tukyr", scope: "tukyr", cnf: { jkt: THUMBPRINT }, ...overrides };
+  return { sub: "a1", aud: "tukyr", scope: "tukyr", cnf: { jkt: member.thumbprint }, ...overrides };
+}
+
+/** An `authenticate` frame with a valid proof of possession for its connection token. */
+async function authenticateFrame(fields: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const token = typeof fields.token === "string" ? fields.token : "";
+  return { type: "authenticate", ...fields, proof: await member.proof({ method: "GET", url: CONNECT_URL, token }, clock) };
 }
 
 /** An upgrade request to the gateway on an encrypted connection. */
@@ -183,8 +192,8 @@ async function waitingSession(each: Gateway = gateway): Promise<TestSession> {
 }
 
 /** Reads an `authenticate` frame on a session, as the route of the gateway reads it. */
-function authenticate(each: Gateway, target: TestSession, fields: Record<string, unknown>): Promise<Outcome<Session>> {
-  return readSessionFrame(target.session, JSON.stringify({ type: "authenticate", ...fields }));
+async function authenticate(each: Gateway, target: TestSession, fields: Record<string, unknown>): Promise<Outcome<Session>> {
+  return readSessionFrame(target.session, JSON.stringify(await authenticateFrame(fields)));
 }
 
 /** Opens a session of the client device `d1` of the account `a1` through the route of the gateway. */
@@ -357,7 +366,7 @@ test("SES-23: a session is bound to its account and device", async () => {
   // A session on a real WebSocket goes through the route, and the registry keeps it.
   const live = await liveSession();
   try {
-    live.send({ type: "authenticate", token, device_id: "d1" });
+    live.send(await authenticateFrame({ token, device_id: "d1" }));
     const frame = await live.next();
     await live.settled();
     expect(frame).toEqual({
@@ -373,7 +382,7 @@ test("SES-23: a session is bound to its account and device", async () => {
     expect(ids()).toHaveLength(2);
 
     // A second authenticate frame of the same member leaves one session of the connection in the registry.
-    live.send({ type: "authenticate", token: await issuer.token(validClaims()), device_id: "d1" });
+    live.send(await authenticateFrame({ token: await issuer.token(validClaims()), device_id: "d1" }));
     expect(await live.next()).toEqual(frame);
     await live.settled();
     expect(ids().filter((id) => id === sessionId)).toHaveLength(1);
@@ -507,7 +516,7 @@ test("SES-31: a revoked account loses its sessions", async () => {
   const other = await waitingSession();
   expectSession(await authenticate(gateway, other, { token: await issuer.token(validClaims({ sub: "a2" })), device_id: "d2" }));
   const live = await liveSession();
-  live.send({ type: "authenticate", token: await issuer.token(validClaims()), device_id: "d1" });
+  live.send(await authenticateFrame({ token: await issuer.token(validClaims()), device_id: "d1" }));
   const frame = await live.next();
   await live.settled();
   expect(gateway.registry.ofAccount("a1")).toHaveLength(3);

@@ -10,12 +10,24 @@
  * `authenticateSession` reads a frame of a session. The first frame of a
  * session must be an `authenticate` frame, and it must arrive in
  * `AUTHENTICATE_TIMEOUT_SECONDS` (SES-5, SES-6, SES-7). The function checks
- * the connection token with `verifyToken` and binds the session to the
- * account of the token and to the device of the frame, which the device store
- * must know as a device of that account. A frame without a device identifier
- * binds the session to the service of the token, unless no rule of the
- * publish policy names that service. A frame that names a notifier closes the
- * session with code 4403, because a notifier holds no key (SES-26, SES-27).
+ * the connection token with `verifyToken`, then the proof of possession of
+ * the frame with `verifyProof`, and binds the session to the account of the
+ * token and to the device of the frame, which the device store must know as a
+ * device of that account. A frame without a device identifier binds the
+ * session to the service of the token, unless no rule of the publish policy
+ * names that service. A frame that names a notifier closes the session with
+ * code 4403, because a notifier holds no key (SES-26, SES-27).
+ *
+ * Every `authenticate` frame carries a proof of possession in its member
+ * `proof`, the first frame and a later frame of an open session alike. The
+ * proof is a DPoP proof for the upgrade request of the session: its `htm`
+ * claim is `GET`, its `htu` claim is the address of that request without its
+ * query, and its `ath` claim is the hash of the connection token of the
+ * frame. A frame without a proof, with a proof that is not valid for the
+ * token, for the key of the token or for the request, and with a proof whose
+ * `jti` was used in the last 60 seconds closes the session with code 4401
+ * (SES-19, SES-20, SES-21). The module keeps the `jti` values of the proofs
+ * that passed every check for 60 seconds, for every session together.
  *
  * A session that passes every check becomes `open` and sends its
  * `authenticated` frame. A session that fails a check is closed with the code
@@ -26,6 +38,7 @@
  * | the first frame is late | 4408 |
  * | the frame is not an `authenticate` frame, or its device identifier is not a string | 4400 |
  * | the connection token is absent or not valid | 4401 |
+ * | the proof of possession is absent or not valid | 4401 |
  * | the device is not a device of the account of the token | 4403 |
  * | the device is a notifier | 4403 |
  * | the service of the token has no rule in the publish policy | 4403 |
@@ -43,9 +56,8 @@
  * passed every check, which `tokenClaimsOf` gives to the registry. The claims
  * go when the session closes.
  *
- * The module checks no proof of possession, starts no timer and counts no
- * frame. A session that sends no frame at all stays `waiting` until its
- * caller closes it.
+ * The module starts no timer and counts no frame. A session that sends no
+ * frame at all stays `waiting` until its caller closes it.
  *
  * A session closes with code 1013 when its unsent data exceeds
  * `maxUnsentBytes`: the data that the session handed to a socket that reports
@@ -54,6 +66,7 @@
  * the limits to forget the counter of frames of that session.
  */
 
+import { verifyProof } from "../auth/dpop.ts";
 import type { IssuerKeys } from "../auth/issuer.ts";
 import { verifyToken, type TokenClaims } from "../auth/tokens.ts";
 import type { Clock } from "../clock.ts";
@@ -132,6 +145,8 @@ interface Member {
 interface SessionRecord {
   /** The time of the clock at which the gateway accepted the session. */
   acceptedAt: number;
+  /** The address of the upgrade request without its query, which the `htu` claim of a proof of possession names. */
+  target: string;
   /** The socket of the session, once it is attached. */
   socket: SessionSocket | null;
   /** The frames that the session sent while it had no socket. */
@@ -151,6 +166,15 @@ interface SessionRecord {
  * closed session keeps only the code of its close.
  */
 const records = new WeakMap<Session, SessionRecord>();
+
+/**
+ * The `jti` values of the proofs of possession that passed every check.
+ *
+ * The set belongs to the module and not to a session: a proof that one session
+ * used is a used proof for every other session, and the entries of the set
+ * that are older than 60 seconds go at the next check (SES-21).
+ */
+const usedProofs = new Set<string>();
 
 /**
  * Accepts the upgrade request of a session.
@@ -181,6 +205,7 @@ export async function acceptSession(request: Request, config: Config, clock: Clo
 
   const record: SessionRecord = {
     acceptedAt: clock.now(),
+    target: `${url.origin}${url.pathname}`,
     socket: null,
     pending: [],
     pendingBytes: 0,
@@ -264,8 +289,9 @@ export function tokenClaimsOf(session: Session): TokenClaims | null {
  *
  * The frame of a session in the state `waiting` is its first frame: it must
  * be an `authenticate` frame that arrives in `AUTHENTICATE_TIMEOUT_SECONDS`.
- * The frame carries the connection token in `token` and the device in
- * `device_id`; a frame without `device_id` is the frame of a service.
+ * The frame carries the connection token in `token`, the proof of possession
+ * in `proof` and the device in `device_id`; a frame without `device_id` is the
+ * frame of a service.
  *
  * The function gives the open session, or the failure of the first check that
  * failed. A failure closes the session with the code of the check.
@@ -310,6 +336,11 @@ export async function authenticateSession(
     return refused(session, verified, verified.kind === "unknown" ? CLOSE_INTERNAL : CLOSE_TOKEN);
   }
 
+  // Every authenticate frame needs its own proof, a later frame of an open
+  // session as well as the first frame of a waiting session.
+  const possession = await verifyPossession(session, fields.proof, token, verified.value, clock);
+  if (!possession.ok) return refused(session, possession, CLOSE_TOKEN);
+
   // An open session keeps its member: a frame that names another member is
   // refused before the device store is read (SES-32).
   const subject = verified.value.subject;
@@ -335,6 +366,36 @@ export async function authenticateSession(
     device_id: deviceId,
   });
   return success(session);
+}
+
+/**
+ * Checks the proof of possession of an `authenticate` frame.
+ *
+ * The proof is a DPoP proof for the upgrade request of the session. The
+ * function builds that request with the connection token of the frame in its
+ * `Authorization` header, so that `verifyProof` reads the token of the `ath`
+ * claim from the request, and it keeps no token afterwards.
+ *
+ * A frame whose `proof` member is absent, is not a string or is empty gives
+ * the failure `missing`. A session that `acceptSession` did not create has no
+ * address of an upgrade request, and no proof is valid for it.
+ */
+async function verifyPossession(
+  session: Session,
+  proof: unknown,
+  token: string,
+  claims: TokenClaims,
+  clock: Clock,
+): Promise<Outcome<void>> {
+  const target = records.get(session)?.target;
+  if (target === undefined) return failure("unknown", "The session has no upgrade request.");
+  if (typeof proof !== "string" || proof.trim() === "") {
+    return failure("missing", "The authenticate frame has no proof of possession.");
+  }
+  const request = new Request(target, { method: "GET", headers: { authorization: `Bearer ${token}` } });
+  const verified = await verifyProof(proof, request, claims, clock, usedProofs);
+  if (!verified.ok) return verified;
+  return success(undefined);
 }
 
 /** The bytes that a session handed to its socket and that the socket did not send yet. */

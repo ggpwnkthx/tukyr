@@ -2,8 +2,9 @@
  * The demonstration of the sessions and the devices of the gateway.
  *
  * The script starts a test issuer and the gateway, registers the device `d1`
- * for the account `a1`, opens a session of that device, removes the device and
- * stops the gateway. It prints
+ * for the account `a1`, opens a session of that device with a proof of
+ * possession for the upgrade request, removes the device and stops the
+ * gateway. It prints
  *
  * ```text
  * session opened for account a1
@@ -136,14 +137,26 @@ export async function runGatewaySessionDemo(): Promise<void> {
 
     // The session of the device. The gateway accepts a session only on an encrypted connection, and the
     // demonstration calls the handshake in the process: no request of the session goes over the network.
-    const request = new Request(`https://127.0.0.1:${config.port}/v1/connect`, { headers: { upgrade: "websocket" } });
+    const connectUrl = `https://127.0.0.1:${config.port}/v1/connect`;
+    const request = new Request(connectUrl, { headers: { upgrade: "websocket" } });
     const accepted = await acceptSession(request, config, clock);
     if (!accepted.ok) throw new Error(message(accepted));
     const session = accepted.value;
     attachSocket(session, quietSocket());
     const authenticated = await authenticateSession(
       session,
-      { type: "authenticate", token, device_id: DEVICE },
+      {
+        type: "authenticate",
+        token,
+        device_id: DEVICE,
+        proof: await signProof(member.privateKey, memberKey.x, {
+          htm: "GET",
+          htu: connectUrl,
+          iat: clock.now(),
+          jti: crypto.randomUUID(),
+          ath: base64url(await crypto.subtle.digest("SHA-256", encoder.encode(token))),
+        }),
+      },
       config,
       keys,
       clock,

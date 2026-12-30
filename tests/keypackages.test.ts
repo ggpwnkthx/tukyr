@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { generateKeyPairSync, sign, type KeyObject } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createBoundTokenCheck } from "../src/auth/bound.ts";
 import { createIssuerKeys, type IssuerKeys } from "../src/auth/issuer.ts";
 import { createTokenCheck, type TokenCheck } from "../src/auth/tokens.ts";
 import type { Clock } from "../src/clock.ts";
@@ -18,6 +18,7 @@ import { createRouter, type Router } from "../src/http/router.ts";
 import { openRecordStore, type RecordStore } from "../src/store/records.ts";
 import { createTestEnv, TEST_DATA_KEY, type TestEnv } from "./fixtures/env.ts";
 import { createTestIssuer, type TestIssuer } from "./fixtures/issuer.ts";
+import { createMemberKey, type MemberKey } from "./fixtures/member.ts";
 
 const NOW = 1_700_000_000;
 const ORIGIN = "https://gateway.test";
@@ -27,7 +28,8 @@ const PATH = "/v1/services/p1/key-packages";
 interface Member {
   account: string;
   deviceId: string;
-  privateKey: KeyObject;
+  /** The signature key of the device, which signs the key package and the proofs of possession. */
+  key: MemberKey;
   /** The base64url of the raw Ed25519 public key of the device. */
   signatureKey: string;
   token: string;
@@ -41,7 +43,7 @@ interface KeyPackageOptions {
   suite?: string;
   credential?: string;
   /** The key that signs the key package, if it is not the key of the member. */
-  signer?: KeyObject;
+  signer?: MemberKey;
 }
 
 let clock: Clock;
@@ -59,6 +61,8 @@ let router: Router;
 let d1: Member;
 let d2: Member;
 let other: Member;
+/** The signature key of each member, by its connection token. */
+let keysOfToken: Map<string, MemberKey>;
 
 beforeEach(async () => {
   clock = { now: () => NOW };
@@ -83,8 +87,12 @@ beforeEach(async () => {
   records = opened.value;
   pool = openKeyPackagePool(records);
   router = createRouter();
-  serviceKeyPackages(router, pool, check);
+  // The route takes the check of the gateway: the token check that demands a
+  // proof of possession. The credential of a leaf is a token as a document,
+  // and the plain token check verifies it.
+  serviceKeyPackages(router, pool, createBoundTokenCheck(check, clock), check);
 
+  keysOfToken = new Map();
   d1 = await member("a1", "d1");
   d2 = await member("a1", "d2");
   other = await member("a2", "d1");
@@ -98,20 +106,10 @@ afterEach(async () => {
 
 /** A client device whose connection token binds its account to its signature key. */
 async function member(account: string, deviceId: string): Promise<Member> {
-  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-  const jwk = publicKey.export({ format: "jwk" });
-  const signatureKey = jwk.x ?? "";
-  // The thumbprint of the public key is the hash of its JSON Web Key, whose
-  // members are in lexicographic order.
-  const canonical = JSON.stringify({ crv: jwk.crv, kty: jwk.kty, x: signatureKey });
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical));
-  const token = await issuer.token({
-    sub: account,
-    aud: "tukyr",
-    scope: "tukyr",
-    cnf: { jkt: Buffer.from(digest).toString("base64url") },
-  });
-  return { account, deviceId, privateKey, signatureKey, token };
+  const key = await createMemberKey();
+  const token = await issuer.token({ sub: account, aud: "tukyr", scope: "tukyr", cnf: { jkt: key.thumbprint } });
+  keysOfToken.set(token, key);
+  return { account, deviceId, key, signatureKey: key.jwk.x, token };
 }
 
 /** The body of a key package that the member signs with its signature key. */
@@ -124,17 +122,20 @@ async function keyPackage(options: KeyPackageOptions): Promise<Record<string, un
     leaf: { signature_key: options.member.signatureKey, credential: options.credential ?? options.member.token },
   };
   // The signature covers the JSON text of the key package without its `signature` member.
-  const signature = sign(null, new TextEncoder().encode(JSON.stringify(body)), options.signer ?? options.member.privateKey);
-  return { ...body, signature: signature.toString("base64url") };
+  const signature = await (options.signer ?? options.member.key).signBytes(new TextEncoder().encode(JSON.stringify(body)));
+  return { ...body, signature };
 }
 
-/** A `POST` request with a key package and a connection token. */
-function post(body: unknown, token: string | null = d1.token, path = PATH): Request {
-  return new Request(`${ORIGIN}${path}`, {
-    method: "POST",
-    headers: token === null ? {} : { authorization: `Bearer ${token}` },
-    body: JSON.stringify(body),
-  });
+/** A `POST` request with a key package, the connection token of a caller and a valid proof of possession. */
+async function post(body: unknown, token: string | null = d1.token, path = PATH): Promise<Request> {
+  const url = `${ORIGIN}${path}`;
+  const headers: Record<string, string> = {};
+  if (token !== null) {
+    headers.authorization = `Bearer ${token}`;
+    const key = keysOfToken.get(token);
+    if (key !== undefined) headers.dpop = await key.proof({ method: "POST", url, token }, clock);
+  }
+  return new Request(url, { method: "POST", headers, body: JSON.stringify(body) });
 }
 
 /** The title, the status and the detail of the problem document of an answer. */
@@ -150,14 +151,14 @@ function expectValue<T>(outcome: { ok: true; value: T } | { ok: false }): T {
 }
 
 test("GRP-1: a key package is accepted only at its path and method", async () => {
-  const accepted = await router.handle(post(await keyPackage({ id: "kp1", member: d1 })));
+  const accepted = await router.handle(await post(await keyPackage({ id: "kp1", member: d1 })));
   expect(accepted.status).toBe(201);
   expect(await accepted.text()).toBe("");
 
   const get = await router.handle(new Request(`${ORIGIN}${PATH}`, { headers: { authorization: `Bearer ${d1.token}` } }));
   expect(get.status).toBe(405);
 
-  const wrongPath = await router.handle(post(await keyPackage({ id: "kp2", member: d1 }), d1.token, "/v1/services/p1/key-package"));
+  const wrongPath = await router.handle(await post(await keyPackage({ id: "kp2", member: d1 }), d1.token, "/v1/services/p1/key-package"));
   expect(wrongPath.status).toBe(404);
 
   // The accepted key package is stored in the state `available` and without a
@@ -178,7 +179,7 @@ test("GRP-1: a key package is accepted only at its path and method", async () =>
 });
 
 test("GRP-2: an invalid version, suite or signature gets 400", async () => {
-  const version = await router.handle(post(await keyPackage({ id: "kp1", member: d1, version: "mls11" })));
+  const version = await router.handle(await post(await keyPackage({ id: "kp1", member: d1, version: "mls11" })));
   expect(version.status).toBe(400);
   expect(await problemOf(version)).toEqual({
     title: "Invalid key package",
@@ -186,12 +187,12 @@ test("GRP-2: an invalid version, suite or signature gets 400", async () => {
     detail: "The protocol version or the cipher suite is not valid.",
   });
 
-  const suite = await router.handle(post(await keyPackage({ id: "kp1", member: d1, suite: "0x0002" })));
+  const suite = await router.handle(await post(await keyPackage({ id: "kp1", member: d1, suite: "0x0002" })));
   expect(suite.status).toBe(400);
   expect((await problemOf(suite)).detail).toBe("The protocol version or the cipher suite is not valid.");
 
   // The key package is signed by a key that is not the signature key of its leaf.
-  const signature = await router.handle(post(await keyPackage({ id: "kp1", member: d1, signer: d2.privateKey })));
+  const signature = await router.handle(await post(await keyPackage({ id: "kp1", member: d1, signer: d2.key })));
   expect(signature.status).toBe(400);
   expect(await problemOf(signature)).toEqual({
     title: "Invalid key package",
@@ -200,7 +201,7 @@ test("GRP-2: an invalid version, suite or signature gets 400", async () => {
   });
 
   // A body that is not a key package is refused as well.
-  const malformed = await router.handle(post({ id: "kp1", leaf: { signature_key: d1.signatureKey } }));
+  const malformed = await router.handle(await post({ id: "kp1", leaf: { signature_key: d1.signatureKey } }));
   expect(malformed.status).toBe(400);
   expect((await problemOf(malformed)).detail).toBe("The body of the request is not a key package.");
 
@@ -211,17 +212,17 @@ test("GRP-3: an unbound credential gets 403", async () => {
   const unbound = { title: "Unbound credential", status: 403, detail: "The credential of the leaf does not bind the signature key." };
 
   // The credential is the token of another member of the account, and the token of a member of another account.
-  const sameAccount = await router.handle(post(await keyPackage({ id: "kp1", member: d1, credential: d2.token })));
+  const sameAccount = await router.handle(await post(await keyPackage({ id: "kp1", member: d1, credential: d2.token })));
   expect(sameAccount.status).toBe(403);
   expect(await problemOf(sameAccount)).toEqual(unbound);
 
-  const otherAccount = await router.handle(post(await keyPackage({ id: "kp1", member: d1, credential: other.token })));
+  const otherAccount = await router.handle(await post(await keyPackage({ id: "kp1", member: d1, credential: other.token })));
   expect(otherAccount.status).toBe(403);
   expect(await problemOf(otherAccount)).toEqual(unbound);
 
   // The credential has no `cnf.jkt` claim for the leaf.
   const without = await issuer.token({ sub: "a1", aud: "tukyr", scope: "tukyr" });
-  const noClaim = await router.handle(post(await keyPackage({ id: "kp1", member: d1, credential: without })));
+  const noClaim = await router.handle(await post(await keyPackage({ id: "kp1", member: d1, credential: without })));
   expect(noClaim.status).toBe(403);
   expect(await problemOf(noClaim)).toEqual(unbound);
 
@@ -230,11 +231,11 @@ test("GRP-3: an unbound credential gets 403", async () => {
 
 test("GRP-4: a sixth key package gets 429", async () => {
   for (let number = 1; number <= 5; number += 1) {
-    const accepted = await router.handle(post(await keyPackage({ id: `kp${number}`, member: d1 })));
+    const accepted = await router.handle(await post(await keyPackage({ id: `kp${number}`, member: d1 })));
     expect(accepted.status).toBe(201);
   }
 
-  const sixth = await router.handle(post(await keyPackage({ id: "kp6", member: d1 })));
+  const sixth = await router.handle(await post(await keyPackage({ id: "kp6", member: d1 })));
   expect(sixth.status).toBe(429);
   expect(sixth.headers.get("retry-after")).toBe("1");
   expect(await problemOf(sixth)).toEqual({
@@ -248,7 +249,7 @@ test("GRP-4: a sixth key package gets 429", async () => {
   expect(available.every((item) => item.state === "available" && item.taker === null)).toBe(true);
 
   // The limit is the limit of one device: another device of the account is not refused.
-  const otherDevice = await router.handle(post(await keyPackage({ id: "kp7", member: d2 })));
+  const otherDevice = await router.handle(await post(await keyPackage({ id: "kp7", member: d2 })));
   expect(otherDevice.status).toBe(201);
   expect(expectValue(await pool.available("a1"))).toHaveLength(6);
 
@@ -260,9 +261,9 @@ test("GRP-4: a sixth key package gets 429", async () => {
   expect(expectValue(await pool.taken("a1", "d2")).map((item) => item.id)).toEqual(["kp1"]);
   expect(expectValue(await pool.available("a1")).map((item) => item.id)).not.toContain("kp1");
 
-  const again = await router.handle(post(await keyPackage({ id: "kp6", member: d1 })));
+  const again = await router.handle(await post(await keyPackage({ id: "kp6", member: d1 })));
   expect(again.status).toBe(201);
-  const duplicate = await router.handle(post(await keyPackage({ id: "kp7", member: d2 })));
+  const duplicate = await router.handle(await post(await keyPackage({ id: "kp7", member: d2 })));
   expect(duplicate.status).toBe(409);
   expect((await problemOf(duplicate)).detail).toBe("The key package exists already.");
 
@@ -277,7 +278,7 @@ test("GRP-4: a sixth key package gets 429", async () => {
 test("GRP-1: a request without a connection token gets 401", async () => {
   const body = await keyPackage({ id: "kp1", member: d1 });
 
-  const without = await router.handle(post(body, null));
+  const without = await router.handle(await post(body, null));
   expect(without.status).toBe(401);
   expect(await problemOf(without)).toEqual({
     title: "Unauthorized",
@@ -285,7 +286,7 @@ test("GRP-1: a request without a connection token gets 401", async () => {
     detail: "The connection token is absent or not valid.",
   });
 
-  const invalid = await router.handle(post(body, "not-a-token"));
+  const invalid = await router.handle(await post(body, "not-a-token"));
   expect(invalid.status).toBe(401);
 
   expect(expectValue(await pool.available("a1"))).toEqual([]);

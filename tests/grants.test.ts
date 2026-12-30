@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createBoundTokenCheck } from "../src/auth/bound.ts";
 import { createIssuerKeys, type IssuerKeys } from "../src/auth/issuer.ts";
 import { verifyOperatorRequest } from "../src/auth/operator.ts";
 import { createTokenCheck, type TokenCheck } from "../src/auth/tokens.ts";
@@ -19,12 +20,12 @@ import {
   type TestEnv,
 } from "./fixtures/env.ts";
 import { createTestIssuer, type TestIssuer } from "./fixtures/issuer.ts";
+import { createMemberKey, type MemberKey } from "./fixtures/member.ts";
 
 const NOW = 1_700_000_000;
 const ORIGIN = "https://gateway.test";
 const GRANT_URL = `${ORIGIN}/v1/accounts/a1/grants/a2`;
 const GRANTS_URL = `${ORIGIN}/v1/accounts/a1/grants`;
-const THUMBPRINT = "c2h0dW1wcHJpbnQtb2YtdGhlLWtleS1vZi10aGUtbWVtYmVy";
 
 /** The prefix of the PKCS#8 encoding of a raw Ed25519 private key. */
 const PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
@@ -44,6 +45,7 @@ let router: Router;
 let nonces: Set<string>;
 let signed: number;
 let operatorKey: CryptoKey;
+let member: MemberKey;
 
 beforeEach(async () => {
   clock = { now: () => NOW };
@@ -55,6 +57,7 @@ beforeEach(async () => {
   keys = createIssuerKeys(issuer.url, fetch, clock, { alive: true, ready: false, issuerReadable: false });
   expect((await keys.refresh()).ok).toBe(true);
   check = createTokenCheck(config, keys, clock);
+  member = await createMemberKey();
 
   directory = mkdtempSync(join(tmpdir(), "tukyr-grants-"));
   dataDir = join(directory, "data");
@@ -66,7 +69,10 @@ beforeEach(async () => {
   store = openGrantStore(records);
   router = createRouter();
   nonces = new Set<string>();
-  grantRoutes(router, store, check, (request, body) => verifyOperatorRequest(request, body, config, clock, nonces));
+  // The routes take the check of the gateway: the token check that demands a proof of possession.
+  grantRoutes(router, store, createBoundTokenCheck(check, clock), (request, body) =>
+    verifyOperatorRequest(request, body, config, clock, nonces),
+  );
   signed = 0;
 
   const seed = Buffer.from(TEST_OPERATOR_PRIVATE_KEY, "base64url");
@@ -111,10 +117,11 @@ async function restarted(): Promise<GrantStore> {
   return openGrantStore(opened(await openRecordStore(dataDir, dataKey)));
 }
 
-/** A request that carries the connection token of an account. */
+/** A request that carries the connection token of an account and a valid proof of possession. */
 async function tokenRequest(method: string, url: string, account: string): Promise<Request> {
-  const token = await issuer.token({ sub: account, aud: "tukyr", scope: "tukyr", cnf: { jkt: THUMBPRINT } });
-  return new Request(url, { method, headers: { authorization: `Bearer ${token}` } });
+  const token = await issuer.token({ sub: account, aud: "tukyr", scope: "tukyr", cnf: { jkt: member.thumbprint } });
+  const proof = await member.proof({ method, url, token }, clock);
+  return new Request(url, { method, headers: { authorization: `Bearer ${token}`, dpop: proof } });
 }
 
 /**
