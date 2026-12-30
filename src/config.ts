@@ -15,6 +15,8 @@ import { failure, success, type Outcome } from "./result.ts";
 /** The rules that tell which service may publish to which account and topic. */
 export interface PublishPolicy {
   permits(service: string, account: string, topic: string): boolean;
+  /** Tells whether a rule names the service, whatever the account and the topics of the rule. */
+  names(service: string): boolean;
 }
 
 /** One rule of the publish policy. */
@@ -220,6 +222,9 @@ function createPublishPolicy(rules: PublishRule[]): PublishPolicy {
           (rule.account === "*" || rule.account === account) &&
           (rule.topics.includes("*") || rule.topics.includes(topic)),
       );
+    },
+    names(service: string): boolean {
+      return rules.some((rule) => rule.service === service);
     },
   };
   return policy;

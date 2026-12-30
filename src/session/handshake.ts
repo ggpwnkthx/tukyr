@@ -13,7 +13,9 @@
  * the connection token with `verifyToken` and binds the session to the
  * account of the token and to the device of the frame, which the device store
  * must know as a device of that account. A frame without a device identifier
- * binds the session to the service of the token.
+ * binds the session to the service of the token, unless no rule of the
+ * publish policy names that service. A frame that names a notifier closes the
+ * session with code 4403, because a notifier holds no key (SES-26, SES-27).
  *
  * A session that passes every check becomes `open` and sends its
  * `authenticated` frame. A session that fails a check is closed with the code
@@ -25,6 +27,8 @@
  * | the frame is not an `authenticate` frame, or its device identifier is not a string | 4400 |
  * | the connection token is absent or not valid | 4401 |
  * | the device is not a device of the account of the token | 4403 |
+ * | the device is a notifier | 4403 |
+ * | the service of the token has no rule in the publish policy | 4403 |
  * | a check cannot tell whether it succeeded | 1011 |
  *
  * An open session that sends a new `authenticate` frame keeps its member: a
@@ -45,7 +49,7 @@
 import type { IssuerKeys } from "../auth/issuer.ts";
 import { verifyToken } from "../auth/tokens.ts";
 import type { Clock } from "../clock.ts";
-import type { Config } from "../config.ts";
+import type { Config, PublishPolicy } from "../config.ts";
 import { failure, success, type Failure, type Outcome, type Unknown } from "../result.ts";
 import type { DeviceStore } from "../store/devices.ts";
 
@@ -261,7 +265,7 @@ export async function authenticateSession(
     return refused(session, failure("forbidden", "The authenticate frame names another member."), CLOSE_TOKEN);
   }
 
-  const bound = await bindMember(subject, named, devices);
+  const bound = await bindMember(subject, named, devices, config.publishPolicy);
   if (!bound.ok) return refused(session, bound, closeCodeOf(bound));
 
   const { account, member, deviceId } = bound.value;
@@ -304,12 +308,22 @@ function namesMemberOf(session: Session, subject: string, deviceId: unknown): bo
 /**
  * Binds a session to the account of its token and to the device of its frame.
  *
- * A device identifier that is absent or `null` names the service of the token.
- * A device identifier of another type is not valid, and a device that the
- * store does not hold as a device of the account is not permitted.
+ * A device identifier that is absent or `null` names the service of the token,
+ * and a service is permitted only if a rule of the publish policy names it
+ * (SES-26). A device identifier of another type is not valid, and a device
+ * that the store does not hold as a device of the account is not permitted
+ * (SES-24). A notifier holds no key and cannot open a session (SES-27).
  */
-async function bindMember(account: string, deviceId: unknown, devices: DeviceStore): Promise<Outcome<Member>> {
+async function bindMember(
+  account: string,
+  deviceId: unknown,
+  devices: DeviceStore,
+  policy: PublishPolicy,
+): Promise<Outcome<Member>> {
   if (deviceId === undefined || deviceId === null) {
+    if (!policy.names(account)) {
+      return failure("forbidden", "The service of the session has no rule in the publish policy.");
+    }
     return success({ account, member: `service:${account}`, deviceId: null });
   }
   if (typeof deviceId !== "string" || deviceId === "") {
@@ -319,6 +333,9 @@ async function bindMember(account: string, deviceId: unknown, devices: DeviceSto
   if (!found.ok) return found;
   if (found.value.account !== account || found.value.deviceId !== deviceId) {
     return failure("forbidden", "The device of the session is not registered to the account of the token.");
+  }
+  if (found.value.keyPackages.length === 0) {
+    return failure("forbidden", "A notifier cannot open a session.");
   }
   return success({ account, member: deviceId, deviceId });
 }
