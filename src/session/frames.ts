@@ -37,6 +37,12 @@
  * `failure("bad_request", "The type of the frame has no handler.")`. The
  * table sends no frame: the caller sends the frame of a success to the
  * session. The table closes no session.
+ *
+ * The caller binds the handler of the type `commit` to the store of the
+ * groups and the pool of the key packages (M2-S1-T04). The handler answers a
+ * commit for a known group with a `commit_result` frame, and it gives a
+ * failure for a commit for an unknown group or for a malformed frame, which
+ * becomes an `error` frame.
  */
 
 import { failure, success, unknown, type Failure, type Outcome, type Unknown } from "../result.ts";
