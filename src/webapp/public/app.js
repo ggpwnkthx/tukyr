@@ -32,16 +32,17 @@
  * `/auth/login`.
  *
  * The page holds no connection token (WEB-23). It reads no cookie, it writes
- * only `device_id` to the local storage, and every request goes through
- * `request`, which sends the credentials of the origin and no `Authorization`
- * header.
+ * only `device_id` to the local storage, and every request sends the
+ * credentials of the origin and no `Authorization` header.
  *
- * The page opens with the permission `granted` and a subscription that the
- * browser already holds: it sends that subscription, its device identifier and
- * the platform `webpush` to `/v1/webapp/registration`, and the status of the
- * answer tells whether the state is `on` or `failed`. Asking for the
- * permission and subscribing to push belong to the card M3-S2-T06, which
- * replaces `registerNotifier` with `subscribeAndRegister`.
+ * The page opens with the permission `granted`: `subscribeAndRegister` asks
+ * the browser for a subscription with `userVisibleOnly` true and the VAPID
+ * public key of the gateway, and it sends that subscription, the device
+ * identifier of the page and the platform `webpush` to
+ * `/v1/webapp/registration` (WEB-31, WEB-32, WEB-34, WEB-35, WEB-36). The
+ * status of the answer tells whether the state is `on` or `failed`. A tap on
+ * `Enable notifications` asks for the permission and then subscribes and
+ * registers in the same way (WEB-28). An open never asks for the permission.
  *
  * The script needs no import. A browser loads it from `/app.js`, and the
  * gateway serves it with the content type `text/javascript`.
@@ -85,7 +86,35 @@
 /** The registration of the service worker. */
 /**
  * @typedef {object} PageWorker
- * @property {{ getSubscription: () => Promise<object | null> }} pushManager
+ * @property {{
+ *   subscribe: (options: object) => Promise<object | null>,
+ *   getSubscription: () => Promise<object | null>,
+ * }} pushManager
+ */
+
+/**
+ * What the page asks of a browser for its subscription: a replaceable browser,
+ * so that a test can answer in place of a real one.
+ *
+ * @typedef {object} BrowserLike
+ * @property {() => Promise<string>} permission Gives the notification permission, and asks for it if the browser may show a prompt.
+ * @property {(options: object) => Promise<object | null>} subscribe Asks the browser for a subscription, and gives `null` or refuses if it cannot give one.
+ * @property {() => Promise<object | null>} getSubscription Gives the subscription that the browser holds, or `null`.
+ * @property {() => Promise<boolean>} unsubscribe Removes the subscription that the browser holds.
+ */
+
+/**
+ * The outcome of `subscribeAndRegister`: the `Outcome<number>` of
+ * `src/result.ts`, which the script of the page cannot import.
+ *
+ * A success carries the status of the answer of the gateway. A failure carries
+ * a `reason` and a `message`, and an unknown outcome carries a `cause`: the
+ * request went out and no answer came back.
+ *
+ * @typedef {{ kind: "success", ok: true, value: number }} PageSuccess
+ * @typedef {{ kind: "failure", ok: false, reason: string, message: string }} PageFailure
+ * @typedef {{ kind: "unknown", ok: false, cause: string }} PageUnknown
+ * @typedef {PageSuccess | PageFailure | PageUnknown} Outcome
  */
 
 /** The window that the page runs in: the `window` of a browser. */
@@ -102,7 +131,7 @@
  * @property {Storage} localStorage
  * @property {{ pathname: string, search: string, assign: (url: string) => void }} location
  * @property {(query: string) => { matches: boolean }} matchMedia
- * @property {{ permission: string } | undefined} Notification
+ * @property {{ permission: string, requestPermission: () => Promise<string> } | undefined} Notification
  * @property {unknown} PushManager
  * @property {typeof fetch} fetch
  */
@@ -258,11 +287,16 @@ export function pageControl(state) {
  */
 export async function startPage(view) {
   const env = detectEnv(view);
-  const deviceId = ensureDeviceId(view.localStorage);
   /** @type {PageHint | null} */
   let hint = null;
+  /** @type {PageWorker | null} */
+  let worker = null;
+  /** The VAPID public key of the gateway, once it is loaded. */
+  let vapidKey = "";
   // A page with the permission `granted` shows nothing until its registration has answered.
   let settled = env.permission !== GRANTED;
+  // A registration that runs keeps a second tap from sending a second one.
+  let registering = false;
 
   const render = () => {
     if (hint === null || !settled) return;
@@ -276,11 +310,39 @@ export async function startPage(view) {
     control.hidden = label === null;
   };
 
+  /**
+   * Subscribes to push and registers the notifier of the page.
+   *
+   * `ask` tells whether the page may ask for the notification permission: only
+   * a tap on the control `Enable notifications` asks for it (WEB-28), and an
+   * open reads the permission that the browser already gave.
+   *
+   * @param {boolean} ask
+   * @returns {Promise<void>}
+   */
+  const register = async (ask) => {
+    if (worker === null || vapidKey === "") return;
+    const browser = browserOf(view, worker, ask);
+    const outcome = await subscribeAndRegister(browser, view.localStorage, vapidKey, (input, init) =>
+      view.fetch(input, init),
+    );
+    env.permission = readPermission(view);
+    env.registered = outcome.ok && (outcome.value === 200 || outcome.value === 201);
+  };
+
   const control = view.document.getElementById(CONTROL_ID);
   if (control !== null) {
     control.addEventListener("click", () => {
-      if (hint === null || !settled) return;
-      if (pageControl(pageState(env, hint)) === SIGN_IN) view.location.assign(LOGIN_PATH);
+      if (hint === null || !settled || registering) return;
+      if (pageControl(pageState(env, hint)) === SIGN_IN) {
+        view.location.assign(LOGIN_PATH);
+        return;
+      }
+      registering = true;
+      void register(true).then(() => {
+        registering = false;
+        render();
+      });
     });
   }
 
@@ -289,17 +351,67 @@ export async function startPage(view) {
     render();
   });
   const workerTask = registerWorker(view, env).then((registration) => {
+    worker = registration;
     render();
-    return registration;
   });
-  const keyTask = loadVapidKey(view, env).then(() => render());
-  const [, worker] = await Promise.all([hintTask, workerTask, keyTask]);
+  const keyTask = loadVapidKey(view, env).then((key) => {
+    vapidKey = key;
+    render();
+  });
+  await Promise.all([hintTask, workerTask, keyTask]);
 
   if (!settled) {
-    env.registered = await registerNotifier(view, worker, deviceId);
+    // Every open with the permission `granted` subscribes and registers again (WEB-31).
+    await register(false);
     settled = true;
   }
   render();
+}
+
+/**
+ * Reads the notification permission of the browser, or an empty string if the
+ * browser has no `Notification`.
+ *
+ * @param {PageView} view
+ * @returns {string}
+ */
+function readPermission(view) {
+  return view.Notification === undefined ? "" : view.Notification.permission;
+}
+
+/**
+ * Gives the browser of the page: the `BrowserLike` that `subscribeAndRegister`
+ * asks.
+ *
+ * The permission comes from `Notification`. With `ask` false it is the
+ * permission that the browser already gave, and with `ask` true the page asks
+ * for it with `Notification.requestPermission`.
+ *
+ * A push manager without `subscribe` can only give the subscription that it
+ * already holds, and the page registers that one.
+ *
+ * @param {PageView} view
+ * @param {PageWorker} worker
+ * @param {boolean} ask
+ * @returns {BrowserLike}
+ */
+function browserOf(view, worker, ask) {
+  const manager = worker.pushManager;
+  const notification = view.Notification;
+  return {
+    permission: async () => {
+      if (!ask || notification === undefined) return readPermission(view);
+      return notification.requestPermission();
+    },
+    subscribe: (options) =>
+      typeof manager.subscribe === "function" ? manager.subscribe(options) : manager.getSubscription(),
+    getSubscription: () => manager.getSubscription(),
+    unsubscribe: async () => {
+      const held = await manager.getSubscription();
+      if (held === null || typeof held.unsubscribe !== "function") return false;
+      return held.unsubscribe();
+    },
+  };
 }
 
 /**
@@ -342,16 +454,18 @@ function isIos(navigator) {
 }
 
 /**
- * Gives the device identifier of the page and keeps it in the local storage.
+ * Gives the device identifier of the page and keeps it in the local storage
+ * (WEB-36).
  *
  * The identifier is written under the key `device_id` when the storage does
- * not hold one. A storage that cannot be read or written keeps nothing, and
- * the page then sends an identifier that the next open replaces.
+ * not hold one, so that the next open sends the same identifier. A storage
+ * that cannot be read or written keeps nothing, and the page then sends an
+ * identifier that the next open replaces.
  *
  * @param {Storage} storage
  * @returns {string}
  */
-function ensureDeviceId(storage) {
+export function deviceIdentifier(storage) {
   let id = null;
   try {
     id = storage.getItem(DEVICE_KEY);
@@ -439,44 +553,202 @@ async function loadVapidKey(view, env) {
 }
 
 /**
- * Registers the notifier of the page with the gateway.
+ * Subscribes to push with the VAPID key of the gateway and registers a
+ * notifier with the device identifier of the page (WEB-31, WEB-32, WEB-34,
+ * WEB-35, WEB-36).
  *
- * The page sends the subscription that the browser already holds, its device
- * identifier and the platform `webpush` to `/v1/webapp/registration`. The
- * registration counts if the gateway answers with status 200 or 201.
+ * The function first asks the `BrowserLike` for the notification permission.
+ * A permission that is not `granted` gives the failure `permission`, and no
+ * subscription is asked for.
  *
- * The card M3-S2-T06 replaces this function with `subscribeAndRegister`,
- * which asks for the permission and subscribes to push before it registers.
+ * Then it asks the browser for a subscription with `userVisibleOnly` true and
+ * the VAPID public key as the application server key. A browser refuses the
+ * request if a subscription with other options exists, and a subscription
+ * whose `expirationTime` is in the past has expired. In both cases the page
+ * removes the subscription and asks for a new one (WEB-33). The browser gets
+ * one second attempt.
  *
- * @param {PageView} view
- * @param {PageWorker | null} worker
- * @param {string} deviceId
- * @returns {Promise<boolean>}
+ * The page then sends the subscription as the `token` of a device
+ * registration with the platform `webpush` and the device identifier of
+ * `deviceIdentifier` to `/v1/webapp/registration`. The request carries the
+ * credentials of the origin, so that the browser sends the cookie of the
+ * sign-in session, and it carries no `Authorization` header. The outcome is
+ * a success with the status of the answer of the gateway, whatever that status
+ * is, or `unknown` if the request went out and no answer came back.
+ *
+ * The function never rejects.
+ *
+ * @param {BrowserLike} browser
+ * @param {Storage} storage
+ * @param {string} vapidKey The VAPID public key of the gateway in base64url text.
+ * @param {typeof fetch} fetchFn
+ * @returns {Promise<Outcome>}
  */
-async function registerNotifier(view, worker, deviceId) {
-  if (worker === null) return false;
+export async function subscribeAndRegister(browser, storage, vapidKey, fetchFn) {
+  let permission;
   try {
-    const subscription = await worker.pushManager.getSubscription();
-    if (subscription === null) return false;
-    const answer = await request(view, REGISTRATION_PATH, {
+    permission = await browser.permission();
+  } catch (cause) {
+    return failureOutcome("permission", `The browser did not answer the request for the permission: ${describe(cause)}`);
+  }
+  if (permission !== GRANTED) {
+    return failureOutcome("permission", "The browser did not grant the notification permission.");
+  }
+
+  let options;
+  try {
+    options = { userVisibleOnly: true, applicationServerKey: decodeKey(vapidKey) };
+  } catch {
+    return failureOutcome("vapid_key", "The VAPID public key of the gateway is not base64url text.");
+  }
+
+  let subscription;
+  try {
+    subscription = await askSubscription(browser, options);
+  } catch (cause) {
+    return failureOutcome("subscription", `The browser gave no subscription: ${describe(cause)}`);
+  }
+  if (subscription === null) {
+    return failureOutcome("subscription", "The browser gave no subscription for the VAPID key of the gateway.");
+  }
+
+  let body;
+  try {
+    body = JSON.stringify({ device_id: deviceIdentifier(storage), platform: PLATFORM, token: subscription });
+  } catch (cause) {
+    return failureOutcome("subscription", `The subscription cannot be sent: ${describe(cause)}`);
+  }
+
+  let answer;
+  try {
+    answer = await fetchFn(REGISTRATION_PATH, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ device_id: deviceId, platform: PLATFORM, token: subscription }),
+      body,
+      credentials: "same-origin",
+      cache: "no-store",
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
-    return answer.status === 200 || answer.status === 201;
-  } catch {
-    return false;
+  } catch (cause) {
+    return unknownOutcome(`The registration got no answer: ${describe(cause)}`);
   }
+  return successOutcome(answer.status);
+}
+
+/**
+ * Asks the browser for a subscription with the options of the page.
+ *
+ * A refusal of the browser and a subscription that has expired both lead to
+ * the same step: the page removes the subscription that the browser holds and
+ * asks for a new one. The browser gets one second attempt. A second refusal
+ * and a subscription that has expired again give `null`.
+ *
+ * @param {BrowserLike} browser
+ * @param {object} options
+ * @returns {Promise<object | null>}
+ */
+async function askSubscription(browser, options) {
+  let subscription = null;
+  try {
+    subscription = await browser.subscribe(options);
+  } catch {
+    // The browser refuses the subscription.
+    subscription = null;
+  }
+  if (subscription !== null && !isExpired(subscription)) return subscription;
+
+  const held = await browser.getSubscription();
+  if (held !== null) await browser.unsubscribe();
+
+  try {
+    subscription = await browser.subscribe(options);
+  } catch {
+    return null;
+  }
+  return subscription !== null && !isExpired(subscription) ? subscription : null;
+}
+
+/**
+ * Tells whether a subscription has expired: its `expirationTime` is in the
+ * past. A browser that gives no `expirationTime` holds a subscription that
+ * does not expire.
+ *
+ * @param {object} subscription
+ * @returns {boolean}
+ */
+function isExpired(subscription) {
+  if (!("expirationTime" in subscription)) return false;
+  const expiration = subscription.expirationTime;
+  return typeof expiration === "number" && expiration < Date.now();
+}
+
+/**
+ * Decodes the base64url text of the VAPID public key into the bytes that the
+ * Push API takes as the application server key.
+ *
+ * @param {string} vapidKey
+ * @returns {Uint8Array}
+ */
+function decodeKey(vapidKey) {
+  const base64 = vapidKey.replace(/-/g, "+").replace(/_/g, "/");
+  const text = atob(base64 + "=".repeat((4 - (base64.length % 4)) % 4));
+  const bytes = new Uint8Array(text.length);
+  for (let index = 0; index < text.length; index += 1) bytes[index] = text.charCodeAt(index);
+  return bytes;
+}
+
+/**
+ * Gives the text of a cause: the message of an error, or the text of another
+ * value.
+ *
+ * @param {unknown} cause
+ * @returns {string}
+ */
+function describe(cause) {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+/**
+ * Gives the outcome of a registration that the gateway answered with `status`.
+ *
+ * @param {number} status
+ * @returns {PageSuccess}
+ */
+function successOutcome(status) {
+  return { kind: "success", ok: true, value: status };
+}
+
+/**
+ * Gives the outcome of a registration that did not reach the gateway.
+ *
+ * @param {string} reason
+ * @param {string} message
+ * @returns {PageFailure}
+ */
+function failureOutcome(reason, message) {
+  return { kind: "failure", ok: false, reason, message };
+}
+
+/**
+ * Gives the outcome of a registration whose request went out and whose answer
+ * did not come back.
+ *
+ * @param {string} cause
+ * @returns {PageUnknown}
+ */
+function unknownOutcome(cause) {
+  return { kind: "unknown", ok: false, cause };
 }
 
 /**
  * Sends a request of the page to the gateway.
  *
- * Every request of the page goes through this function. It carries the
- * credentials of the origin, so that the browser sends the cookie of the
+ * Every request that `startPage` sends goes through this function. It carries
+ * the credentials of the origin, so that the browser sends the cookie of the
  * sign-in session, and it carries no `Authorization` header: the page holds no
  * connection token (WEB-23). It gives up after ten seconds, so that a request
  * that gets no answer cannot leave the page without a state.
+ * `subscribeAndRegister` sends the registration itself, with the same options.
  *
  * @param {PageView} view
  * @param {string} url
