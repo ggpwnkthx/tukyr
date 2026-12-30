@@ -29,7 +29,7 @@
  *
  * | `kind` | `leaf` | `key_package` |
  * | --- | --- | --- |
- * | `add` | The leaf of the new member. | The identifier of the key package of the new member. |
+ * | `add` | The leaf of the new member: the device identifier of its key package, or `service:<service>` for the key package of the service of a service group. | The identifier of the key package of the new member. |
  * | `remove` | The leaf that leaves the group. | `null`. |
  * | `update` | The new leaf of the committer. | `null`. |
  *
@@ -37,7 +37,8 @@
  * package. The key package pool lists the key packages that a device has
  * taken one account at a time, so a proposal that names its account is
  * checked against the list of that account. A proposal without the key is
- * checked against the list of each account of the group.
+ * checked against the list of each account of the group and, for a service
+ * group, of its service.
  *
  * ## The leaf of a member
  *
@@ -46,9 +47,17 @@
  * client device, or `service:<account>` for a service. The record of a group
  * holds its creator as `Session.member` (M2-S1-T03), the sender of a commit
  * is the leaf of the member of the session, and a remove proposal names a
- * leaf that the record holds in `members`. The leaf of an add proposal is
- * the leaf of the new member, and this module passes it through: the card
- * that accepts a commit appends it to the members.
+ * leaf that the record holds in `members`. Device identifiers are unique
+ * across the accounts, so a leaf names one device.
+ *
+ * The leaf of an add proposal is the leaf of the new member, and it must be
+ * the leaf of the member of the key package of the proposal: the device
+ * identifier of the key package when the key package belongs to an account
+ * of the group, and `service:<service>` when it belongs to the service of a
+ * service group. An add proposal that names another leaf is rejected, so
+ * that a committer cannot add a name of its choice as a member with the key
+ * package of someone else. The card that accepts a commit appends the leaf
+ * of an accepted add proposal to the members.
  *
  * ## The checks
  *
@@ -64,6 +73,7 @@
  * | the member of the session is not a member of the group | `forbidden` |
  * | the key package of an add proposal is not in the taken list of the committer | `forbidden` |
  * | the kind of the group does not permit the member of an add proposal | `forbidden` |
+ * | the leaf of an add proposal is not the leaf of the member of its key package | `forbidden` |
  * | the leaf of a remove proposal is not a member of the group | `bad_request` |
  *
  * The checks of the proposals run in the order of the frame. A frame whose
@@ -86,6 +96,9 @@ export interface CommitProposal {
   leaf: string;
   keyPackage: string | null;
 }
+
+/** The member of the session of a service: the word `service:`, a colon and the account of its token. */
+const SERVICE_MEMBER = "service:";
 
 /** The kinds of the proposals of a commit. */
 const PROPOSAL_KINDS: ReadonlySet<string> = new Set(["add", "remove", "update"]);
@@ -154,13 +167,16 @@ export async function checkCommit(
   const proposals: CommitProposal[] = [];
   for (const proposal of commit.proposals) {
     if (proposal.kind === "add") {
-      const item = await takenKeyPackage(pool, session.member, proposal, record.accounts, lists);
+      const item = await takenKeyPackage(pool, session.member, proposal, record, lists);
       if (!item.ok) return item;
       if (item.value === null) {
         return failure("forbidden", "The key package is not in the taken list of the committer.");
       }
       if (!permitsMember(record, item.value.account)) {
         return failure("forbidden", "The kind of the group does not permit this member.");
+      }
+      if (proposal.leaf !== leafOfMember(record, item.value)) {
+        return failure("forbidden", "The leaf of the add proposal is not the device of the key package.");
       }
     } else if (proposal.kind === "remove") {
       if (!record.members.includes(proposal.leaf)) {
@@ -239,16 +255,17 @@ function readProposal(value: unknown): ReadProposal | null {
  * The pool lists the key packages that a device has taken one account at a
  * time. A proposal that names its account is looked up in the list of that
  * account, and a proposal without an account in the list of each account of
- * the group. A list is read once per commit, at the time of the commit.
+ * the group and, for a service group, of its service. A list is read once
+ * per commit, at the time of the commit.
  */
 async function takenKeyPackage(
   pool: KeyPackagePool,
   taker: string,
   proposal: ReadProposal,
-  accounts: ReadonlyArray<string>,
+  record: GroupRecord,
   lists: Map<string, KeyPackage[]>,
 ): Promise<Outcome<KeyPackage | null>> {
-  const wanted = proposal.account === null ? accounts : [proposal.account];
+  const wanted = proposal.account === null ? accountsOf(record) : [proposal.account];
   for (const account of wanted) {
     let items = lists.get(account);
     if (items === undefined) {
@@ -268,10 +285,35 @@ async function takenKeyPackage(
  *
  * Every kind permits the client devices of the accounts of the group, and
  * the account of a key package is the account of its member. A service group
- * permits in addition the service itself, which holds no key package.
+ * permits in addition the service itself.
  */
 function permitsMember(record: GroupRecord, account: string): boolean {
-  return GROUP_KINDS.has(record.kind) && record.accounts.includes(account);
+  if (!GROUP_KINDS.has(record.kind)) return false;
+  if (record.accounts.includes(account)) return true;
+  return record.kind === "service" && record.service !== null && account === record.service;
+}
+
+/**
+ * The leaf that the member of a key package has in a group.
+ *
+ * The member of a key package of an account of the group is a client device,
+ * whose leaf is its device identifier. The member of a key package of the
+ * service of a service group is the service itself, whose leaf is the member
+ * of its session: the word `service:`, a colon and the name of the service.
+ */
+function leafOfMember(record: GroupRecord, item: KeyPackage): string {
+  return record.accounts.includes(item.account) ? item.deviceId : `${SERVICE_MEMBER}${record.service}`;
+}
+
+/**
+ * The accounts whose key packages a proposal without an account is checked
+ * against: the accounts of the group and, for a service group, its service.
+ */
+function accountsOf(record: GroupRecord): string[] {
+  if (record.kind !== "service" || record.service === null || record.accounts.includes(record.service)) {
+    return record.accounts;
+  }
+  return [...record.accounts, record.service];
 }
 
 /** A name that is a whole segment of the key of a record. */
