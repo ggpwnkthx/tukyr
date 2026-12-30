@@ -1,6 +1,6 @@
 # Roadmap
 
-This file gives the milestones and sprints of the build plan of Tukyr, in the sequence of work.
+This file gives the milestones and sprints of the build plan of Tukyr, in the sequence of acceptance.
 Each requirement of `docs/specs/` is in exactly one sprint or in the section Deferred.
 The plan builds one gateway process that delivers an encrypted message to the Home Screen web app of an iPhone.
 
@@ -8,7 +8,9 @@ How to read a sprint entry:
 
 - `Requirements` uses the short form `REQ 1-9, 40; SYS 20-29`. It means REQ-1 to REQ-9, REQ-40 and SYS-20 to SYS-29.
 - `Specifications` gives the files below `docs/specs/`.
-- `Depends on` names the sprint that must be complete first. Sprints run in the sequence of this file.
+- `Depends on` names the acceptance gate of the sprint, not a start barrier for every card.
+- A card starts when its own `Depends on` entries are complete, including entries in another sprint.
+- Independent cards can run at the same time, and the messaging and notification milestones overlap.
 - A sprint has 3 to 15 numbered task cards.
 - `Deliveries` are statements that a test or a command shows. The sprint file must cover each of them.
 
@@ -16,64 +18,122 @@ How to read a sprint entry:
 
 | Sprint | Title | Requirements |
 | --- | --- | --- |
-| M1-S1 | The gateway, the sessions and the devices | 85 |
-| M1-S2 | The groups, the messages and the receipts | 81 |
-| M1-S3 | The push fallback and the web app | 80 |
-| Total | 3 sprints | 246 |
+| M1-S1 | Foundation and authentication | 44 |
+| M1-S2 | Sessions and devices | 41 |
+| M2-S1 | Key packages and groups | 33 |
+| M2-S2 | Messaging and receipts | 48 |
+| M3-S1 | Push delivery | 38 |
+| M3-S2 | Web application | 42 |
+| Total | 6 sprints | 246 |
 
-## M1 tukyr
+## M1 gateway
 
-Directory: docs/build/m1-tukyr/
-Goal: A gateway accepts authenticated sessions, delivers the encrypted messages of the groups of its accounts and sends a push notification to the web app of an iPhone.
-Exit demonstration: `bun run scripts/demo-s3.ts`
-Expected result: `message alert sent for topic alerts` and `offline alert sent for notifier n1`
+Directory: docs/build/m1-gateway/
+Goal: A gateway starts, authenticates members and operators, opens sessions and registers and removes devices.
+Exit demonstration: `bun run scripts/demo-m1-s2.ts`
+Expected result: `session opened for account a1`, `device d1 registered`, `device d1 removed` and `gateway stopped`
+Exit checks:
 
 1. Run `bun install` in the repository.
 2. Run `bun run check` and read the result of the type check and of the tests.
-3. Run `bun run scripts/demo-s3.ts` and watch the lines of the result.
+3. Run `bun run scripts/demo-m1-s2.ts` and watch the lines of the result.
 
-### M1-S1 The gateway, the sessions and the devices
+### M1-S1 Foundation and authentication
 
-- Goal: A gateway process starts from its environment, checks the connection token of a member, opens a session and registers a device.
-- Requirements: GTW 1-11, 14-17, 21-23, 27-38; SES 1-2, 4-41; PSH 1-13, 15-16
+- Goal: The gateway starts from its environment and checks connection tokens, proofs of possession and operator credentials.
+- Requirements: GTW 1-11, 16-17, 21-23, 27-38; SES 8-22; PSH 11
 - Specifications: docs/specs/gateway/gateway.md, docs/specs/session/session.md, docs/specs/push/push.md
 - Depends on: none
 - Deliveries:
-  - A gateway starts from the environment and answers its health paths.
-  - A request with a valid connection token and proof of possession passes the check, and each invalid token is refused.
-  - A member opens a session that receives a heartbeat, and each limit closes a session with its code.
-  - A client, a notifier and a tokenless device register, and a removed device leaves no pending event.
-  - A signed operator request revokes an account, and the demonstration script shows a session and a registration.
+  - The project stores its configuration and records and answers its health paths.
+  - A valid connection token and proof of possession pass, and each invalid value is refused.
+  - A signed operator request revokes an account, and the demonstration script shows the checks.
 - Carried: None.
 
-### M1-S2 The groups, the messages and the receipts
+### M1-S2 Sessions and devices
 
-- Goal: Members publish key packages, create groups and change them with commits, and a message reaches every member of a group in order.
-- Requirements: GRP 1-35; MSG 1-36, 39-46; GTW 18-19
-- Specifications: docs/specs/groups/groups.md, docs/specs/messaging/messaging.md, docs/specs/gateway/gateway.md
+- Goal: A member opens a bounded session, and each device kind registers and leaves no event after removal.
+- Requirements: GTW 14-15; SES 1-2, 4-7, 23-41; PSH 1-10, 12-13, 15-16
+- Specifications: docs/specs/gateway/gateway.md, docs/specs/session/session.md, docs/specs/push/push.md, docs/specs/messaging/messaging.md
 - Depends on: M1-S1
 - Deliveries:
-  - A member publishes key packages, and the gateway checks each one and keeps a pool.
-  - A member creates a group, and a commit adds and removes members after the check of the key package list.
-  - A service and a member send a message, and each failed check gives its status.
-  - A message gets its identifier, its sequence number and one pending event for each member.
-  - A member receives the events on its session, and its receipts remove them from the queue.
-  - The demonstration script shows an encrypted message from one device to another.
+  - A member opens a session that receives a heartbeat, and each limit closes it with its code.
+  - A client, a notifier and a tokenless device register.
+  - A removed device leaves no session and no pending event.
+  - The gateway stops in order, and the demonstration script shows the sprint.
 - Carried: None.
 
-### M1-S3 The push fallback and the web app
+## M2 messaging
 
-- Goal: A device without a session receives a push notification, and the web app of an iPhone shows it.
-- Requirements: PSH 14, 17-48, 51-52; MSG 37-38, 47; WEB 1-41; GTW 20
-- Specifications: docs/specs/push/push.md, docs/specs/messaging/messaging.md, docs/specs/web-app/web-app.md, docs/specs/gateway/gateway.md
+Directory: docs/build/m2-messaging/
+Goal: Members create groups, publish encrypted messages and receive ordered events with receipts.
+Exit demonstration: `bun run scripts/demo-m2-s2.ts`
+Expected result: `message published for topic alerts` and `event 1 delivered to d2`
+Exit checks:
+
+1. Run `bun run check` and read the result of the type check and of the tests.
+2. Run `bun run scripts/demo-m2-s2.ts` and watch the lines of the result.
+
+### M2-S1 Key packages and groups
+
+- Goal: Members publish key packages, create groups and change them with commits in event order.
+- Requirements: GRP 1-27, 31-35; GTW 18
+- Specifications: docs/specs/groups/groups.md, docs/specs/gateway/gateway.md
+- Depends on: M1-S2
+- Deliveries:
+  - A member publishes key packages, and the gateway checks each one and keeps a pool.
+  - A member creates a group, and a commit adds and removes members after the key package check.
+  - The gateway numbers group events, marks a broken group and shows the sprint.
+- Carried: None.
+
+### M2-S2 Messaging and receipts
+
+- Goal: A service and a member publish messages, and members receive ordered events and remove them with receipts.
+- Requirements: MSG 1-36, 39-46; GRP 28-30; GTW 19
+- Specifications: docs/specs/messaging/messaging.md, docs/specs/groups/groups.md, docs/specs/gateway/gateway.md
+- Depends on: M2-S1
+- Deliveries:
+  - The gateway keeps grants, topic settings, pending events and sequence numbers.
+  - A member receives events on its session, and its receipts remove them from the queue.
+  - A service and a member publish a message, and each failed check gives its status.
+  - A publish frame answers its sender, the last receipt drops the message copy and the script shows delivery.
+- Carried: None.
+
+## M3 notifications
+
+Directory: docs/build/m3-notifications/
+Goal: The gateway sends push alerts and the web app registers a notifier and shows the notification.
+Exit demonstration: `bun run scripts/demo-m3-s2.ts`
+Expected result: `notifier n1 registered`, `message published for topic alerts`, `message alert sent for topic alerts` and `offline alert sent for notifier n1`
+Exit checks:
+
+1. Run `bun run check` and read the result of the type check and of the tests.
+2. Run `bun run scripts/demo-m3-s2.ts` and watch the lines of the result.
+
+### M3-S1 Push delivery
+
+- Goal: A device without a session receives the right alert through a checked endpoint and a retrying adapter.
+- Requirements: PSH 14, 17-48, 51-52; MSG 37-38, 47
+- Specifications: docs/specs/push/push.md, docs/specs/messaging/messaging.md
 - Depends on: M1-S2
 - Deliveries:
   - A member without a session receives a message alert, and a device outside the group receives an offline alert.
-  - The gateway sends a Web Push request that the test push service can decrypt, and it checks the endpoint again before each send.
   - A provider answer gives its result and its reason, and the gateway retries after the configured times.
-  - The gateway serves the files of the web app and signs the person in with a bound connection token.
-  - The page shows its state, subscribes and registers a notifier, and the service worker shows a notification.
-  - The demonstration script shows a message alert and an offline alert.
+  - The gateway checks a web push subscription and its endpoint before each send.
+  - The test push service decrypts the request, and the demonstration script shows both alerts.
+- Carried: None.
+
+### M3-S2 Web application
+
+- Goal: The web app signs a person in, registers a notifier and shows the notification of a published message.
+- Requirements: WEB 1-41; GTW 20
+- Specifications: docs/specs/web-app/web-app.md, docs/specs/push/push.md, docs/specs/gateway/gateway.md
+- Depends on: M3-S1
+- Deliveries:
+  - The gateway serves the files of the web app and signs a person in with a bound connection token.
+  - The gateway registers a notifier for the account of the sign-in session.
+  - The page shows its state, subscribes and registers, and the service worker shows a notification.
+  - The demonstration script registers a notifier, publishes a message and sends its alerts.
 - Carried: None.
 
 ## Deferred
@@ -90,13 +150,13 @@ Expected result: `message alert sent for topic alerts` and `offline alert sent f
 
 | Requirement | Sprint | Part in the plan | Part that is deferred |
 | --- | --- | --- | --- |
-| PSH-17 | M1-S3 | The gateway sends a push notification through the adapter of the platform of a web push device. | The adapters of APNs and FCM are deferred with PSH-49 and PSH-50. |
+| PSH-17 | M3-S1 | The gateway sends a push notification through the adapter of the platform of a web push device. | The adapters of APNs and FCM are deferred with PSH-49 and PSH-50. |
 
 ## Checks by a person
 
 | Requirement | From | What the person does |
 | --- | --- | --- |
-| WEB-25 | M1-S3 | On an iPhone with iOS 16.4 or later, the person opens the page in a Safari tab and reads the message of the state `install`. |
-| WEB-28 | M1-S3 | On an iPhone, the person opens the web app from the Home Screen, sees no permission request and taps `Enable notifications`. |
-| WEB-37 | M1-S3 | On an iPhone, the person sends three push notifications to the web app and counts three notifications. |
-| WEB-40 | M1-S3 | On an iPhone, the person taps a notification and sees the web app come to the front. |
+| WEB-25 | M3-S2 | On an iPhone with iOS 16.4 or later, the person opens the page in a Safari tab and reads the message of the state `install`. |
+| WEB-28 | M3-S2 | On an iPhone, the person opens the web app from the Home Screen, sees no permission request and taps `Enable notifications`. |
+| WEB-37 | M3-S2 | On an iPhone, the person sends three push notifications to the web app and counts three notifications. |
+| WEB-40 | M3-S2 | On an iPhone, the person taps a notification and sees the web app come to the front. |
