@@ -34,8 +34,11 @@
  * A gateway process keeps its sessions in a `SigninSessions`, which
  * `openSigninSessions` creates. The sessions stay in the memory of the
  * process: they go to no file and to no log, so a restart ends every sign-in
- * (GTW-20). `endSignin` answers `POST /auth/logout`: it removes the session
- * of the cookie and sets a cookie that deletes `__Host-session` (WEB-15).
+ * (GTW-20). A session ends earlier when its connection token expires: the
+ * session whose `expiresAt` is not later than the time of the clock is no
+ * session (WEB-18, WEB-21). `endSignin` answers `POST /auth/logout`: it
+ * removes the session of the cookie and sets a cookie that deletes
+ * `__Host-session` (WEB-15).
  *
  * `pageHint` tells the page of `/` whether the request has a session and
  * whether the token request failed (WEB-21, WEB-22). The page reads the hint
@@ -58,7 +61,7 @@
 
 import { createIssuerKeys, type IssuerKeys } from "../auth/issuer.ts";
 import { verifyToken } from "../auth/tokens.ts";
-import type { Clock } from "../clock.ts";
+import { systemClock, type Clock } from "../clock.ts";
 import type { Config } from "../config.ts";
 import { problem, type Readiness } from "../http/answers.ts";
 import { failure, success, unknown, type Failure, type Outcome } from "../result.ts";
@@ -368,9 +371,12 @@ export function signinAnswer(outcome: Outcome<SigninSession>): Response {
  * The sign-in sessions of a gateway process.
  *
  * A session is kept under its identifier, and the cookie of a browser holds
- * that identifier and no token. A session stays in the sessions until
- * `endSignin` removes it or the process ends, so a restart ends every sign-in
- * (GTW-20).
+ * that identifier and no token. A session stays in the sessions until its
+ * connection token expires, `endSignin` removes it or the process ends, so a
+ * restart ends every sign-in (GTW-20).
+ *
+ * A session whose connection token has expired is no session: `get` gives
+ * `null` for it and `size` does not count it (WEB-18, WEB-21).
  */
 export interface SigninSessions {
   add(session: SigninSession): void;
@@ -397,21 +403,52 @@ export interface PageHint {
  * no log, and the data directory of the gateway holds no session. The caller
  * keeps the returned store, and a new call gives new sessions that know
  * nothing of the sessions of an earlier call.
+ *
+ * The time comes from `clock`, which is the clock of the process if the caller
+ * gives none. A session is valid until its `expiresAt`: at `expiresAt` and
+ * after it the session is no session. `get` gives `null` for such a session
+ * and removes it, `add` removes every expired session before it keeps the new
+ * one, so that the memory holds no session whose token has expired for longer
+ * than until the next `add`, and `size` counts the sessions that are valid.
  */
-export function openSigninSessions(): SigninSessions {
+export function openSigninSessions(clock: Clock = systemClock()): SigninSessions {
   const sessions = new Map<string, SigninSession>();
+
+  /** Tells whether the connection token of the session has expired. */
+  function isExpired(session: SigninSession): boolean {
+    return session.expiresAt <= clock.now();
+  }
+
+  /** Removes every session whose connection token has expired. */
+  function removeExpired(): void {
+    for (const [id, session] of sessions) {
+      if (isExpired(session)) sessions.delete(id);
+    }
+  }
+
   return {
     add(session: SigninSession): void {
+      removeExpired();
       sessions.set(session.id, session);
     },
     get(id: string): SigninSession | null {
-      return sessions.get(id) ?? null;
+      const session = sessions.get(id);
+      if (session === undefined) return null;
+      if (isExpired(session)) {
+        sessions.delete(id);
+        return null;
+      }
+      return session;
     },
     remove(id: string): void {
       sessions.delete(id);
     },
     size(): number {
-      return sessions.size;
+      let valid = 0;
+      for (const session of sessions.values()) {
+        if (!isExpired(session)) valid += 1;
+      }
+      return valid;
     },
   };
 }
@@ -441,7 +478,8 @@ export function endSignin(sessions: SigninSessions, request: Request): Outcome<R
  * Gives the hint of the page for a request.
  *
  * `signedIn` is true if the cookie `__Host-session` of the request names a
- * session of `sessions` (WEB-21). `failed` is true if the query of the request
+ * session of `sessions` that is valid, so a cookie whose session has expired
+ * gives `signedIn` false (WEB-21). `failed` is true if the query of the request
  * holds `signin=failed` and the request has no session (WEB-22).
  *
  * The page cannot read the cookie, because the cookie is `HttpOnly`. It reads

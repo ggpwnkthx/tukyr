@@ -180,7 +180,8 @@ let tokenRequests: string[];
  * restart of the gateway.
  */
 function startGateway(): Gateway {
-  const sessions = openSigninSessions();
+  // The sessions read the time of the test, like the token of the test issuer.
+  const sessions = openSigninSessions(clock);
   const router = createRouter();
   webAppRoutes(router, webapp.dir, config, sessions);
 
