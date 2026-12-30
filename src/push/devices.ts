@@ -34,9 +34,17 @@
  * platform `none` needs no adapter, and the registration reads no allowlist of
  * endpoints for it, because a tokenless device has no endpoint.
  *
+ * A removal is a `DELETE` request to `/v1/devices/{device_id}` and it takes
+ * the record, the sessions and the pending events of the device. `removeDevice`
+ * adds that route, the only route of the gateway whose purpose is the removal
+ * of a device. A removal names the device of the account of its connection
+ * token: a device of another account is unknown to it.
+ *
  * The module writes no device token to a log. It keeps one piece of state of
- * its own: the registrations of one device identifier take their turn, so that
- * two requests of two accounts for one identifier cannot both pass the check.
+ * its own: the registrations and the removals of one device identifier take
+ * their turn, so that two requests of two accounts for one identifier cannot
+ * both pass the check, and so that a registration cannot write the record of
+ * a device that a removal has just removed.
  * The checks of a web push subscription belong to the subscription module.
  */
 
@@ -47,6 +55,7 @@ import { problem } from "../http/answers.ts";
 import type { Router } from "../http/router.ts";
 import { removePendingEventsOfDevice } from "../messaging/queue.ts";
 import { failure, success, type Failure, type Outcome } from "../result.ts";
+import { closeSessionsOfDevice, type SessionRegistry } from "../session/registry.ts";
 import type { DeviceRecord, DeviceStore } from "../store/devices.ts";
 import type { RecordStore } from "../store/records.ts";
 
@@ -74,12 +83,12 @@ const NOTIFIER = "notifier";
 const DEVICE_RECORD_KIND = "device";
 
 /**
- * The registrations that wait for their turn, by device identifier.
+ * The requests that wait for their turn, by device identifier.
  *
- * The value of an identifier is the promise that settles when the
- * registration that holds the turn has finished. An identifier leaves the map
- * when its last registration has finished, so the map holds only the
- * identifiers that are being registered.
+ * The value of an identifier is the promise that settles when the request
+ * that holds the turn has finished. An identifier leaves the map when its
+ * last request has finished, so the map holds only the identifiers that are
+ * being registered or removed.
  */
 const turns = new Map<string, Promise<void>>();
 
@@ -191,6 +200,82 @@ async function registerKnownDevice(
 }
 
 /**
+ * Adds the route `DELETE /v1/devices/{device_id}` to the router.
+ *
+ * The request carries the connection token in the `Authorization` header and a
+ * proof of possession in the `DPoP` header. A request without a valid
+ * connection token or without a valid proof of possession gets status 401. A
+ * device that the account of the token does not hold gets status 404. A record
+ * that cannot be read or removed, and pending events that cannot be removed,
+ * get status 500.
+ *
+ * The removal first removes the record of the device, then closes the open
+ * sessions of the device with `closeSessionsOfDevice` and removes the pending
+ * events of the device with `removePendingEventsOfDevice`. The sessions are
+ * closed before the answer leaves the route. The answer is status 200 with an
+ * empty body.
+ *
+ * The removal takes its turn with the registrations of the same device
+ * identifier, so that a registration that waits behind it cannot write the
+ * record of the device after the removal answered.
+ */
+export function removeDevice(
+  router: Router,
+  store: DeviceStore,
+  check: TokenCheck,
+  proof: ProofCheck,
+  registry: SessionRegistry,
+  records: RecordStore,
+): void {
+  router.add("DELETE", "/v1/devices/{device_id}", async (request, params) => {
+    const claims = await check(request);
+    if (!claims.ok) return problem(401, "Unauthorized", "The request has no valid connection token.");
+    const possession = await proof(request);
+    if (!possession.ok) return problem(401, "Unauthorized", "The request has no valid proof of possession.");
+
+    const deviceId = params.device_id ?? "";
+    return inTurn(deviceId, () => removeKnownDevice(claims.value.subject, deviceId, store, registry, records));
+  });
+}
+
+/**
+ * Removes a device of an account, one request of the identifier at a time.
+ *
+ * The account is the subject of the connection token, so the key of the record
+ * names a device of that account only. A device identifier that holds the
+ * character `/` names no device, whatever its encoding in the path.
+ */
+async function removeKnownDevice(
+  account: string,
+  deviceId: string,
+  store: DeviceStore,
+  registry: SessionRegistry,
+  records: RecordStore,
+): Promise<Response> {
+  if (deviceId === "" || deviceId.includes("/")) {
+    return problem(404, "Not Found", "The account has no device with this identifier.");
+  }
+
+  const key = deviceKey(account, deviceId);
+  const known = await store.read(key);
+  if (!known.ok) {
+    if (isMissing(known)) return problem(404, "Not Found", "The account has no device with this identifier.");
+    return problem(500, "Internal Server Error", "The record of the device cannot be read.");
+  }
+
+  const removed = await store.remove(key);
+  if (!removed.ok) return problem(500, "Internal Server Error", "The record of the device cannot be removed.");
+
+  closeSessionsOfDevice(registry, account, deviceId);
+  const events = await removePendingEventsOfDevice(records, account, deviceId);
+  if (!events.ok) {
+    return problem(500, "Internal Server Error", "The pending events of the device cannot be removed.");
+  }
+
+  return new Response(null, { status: 200 });
+}
+
+/**
  * The record of a tokenless device of an account.
  *
  * The record has the platform `none`, the kind `notifier`, no device token
@@ -276,6 +361,9 @@ function parseRegistration(text: string): Outcome<DeviceRegistration> {
  *
  * The step runs whether the step before it succeeded or failed, so a
  * registration that threw does not hold up the registrations behind it.
+ *
+ * The turn of an identifier is a promise that never rejects, so a step that
+ * throws settles its turn at once for the steps behind it.
  */
 async function inTurn<T>(deviceId: string, step: () => Promise<T>): Promise<T> {
   const before = turns.get(deviceId) ?? Promise.resolve();
@@ -288,7 +376,7 @@ async function inTurn<T>(deviceId: string, step: () => Promise<T>): Promise<T> {
   try {
     return await result;
   } finally {
-    // The identifier leaves the map when no registration waits behind this one.
+    // The identifier leaves the map when no request waits behind this one.
     if (turns.get(deviceId) === finished) turns.delete(deviceId);
   }
 }
