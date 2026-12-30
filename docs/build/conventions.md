@@ -80,3 +80,16 @@ The specifications and this plan are a draft for review.
 No command of this plan was run, and no result of a command is a fact.
 The project owner decides the rows of `docs/specs/decisions.md` with the status `Needs the project owner`.
 Reason: a passing static check of the documents is not a proof that the product works.
+
+## 10. Scheduling and file ownership
+
+- The sprint field `Depends on` is an acceptance gate for completion and not a start barrier for every card.
+  Reason: independent cards can start as soon as their own prerequisites are complete.
+- A card starts when each card in its `Depends on` field is complete, including a card in another sprint.
+  Reason: cross-sprint work stays dependency driven and the messaging and notification milestones can overlap.
+- A card that changes a file after another card depends on the earlier writer of that file.
+  Reason: two cards cannot safely change one file at the same time.
+- A demonstration card depends on every card that supplies its registration, publication, delivery or display path.
+  Reason: a runnable demonstration needs each integration that it claims to show.
+- Each milestone exit check runs `bun run check` and the demonstration of the milestone.
+  Reason: the exit gate shows the state of the whole project and the behavior of the milestone.
