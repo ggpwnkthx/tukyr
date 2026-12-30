@@ -46,9 +46,30 @@
  * account that is revoked while the session is open closes with its next
  * frame.
  *
- * The registry keeps no connection token: a token is in the frame that
- * `authenticateSession` checks, and it is in no field of the registry, of a
- * session or of a frame that the gateway sends.
+ * An open session follows the lifetime of its connection token and the limits
+ * of the gateway:
+ *
+ * | Check before the gateway reads a frame of an open session | Code |
+ * | --- | --- |
+ * | the token of the session is expired | 4401 |
+ * | the session sends more than 120 frames in a minute | 4429 |
+ *
+ * | Check after the gateway authenticated a new session | Code |
+ * | --- | --- |
+ * | the account has 10 open sessions | 4429 |
+ *
+ * The registry keeps the claims of the token of each open session, and never
+ * the token: a token is in the frame that `authenticateSession` checks, and it
+ * is in no field of the registry, of a session or of a frame that the gateway
+ * sends. `replaceToken` keeps the claims of a new token of the member of a
+ * session, and the route compares the expiry time of the claims with the clock
+ * before it reads a frame of the session (SES-28, SES-29, SES-32). A session
+ * whose token expired closes with its next frame, whatever that frame is: the
+ * member sends a new `authenticate` frame before the token expires.
+ *
+ * The frame counter of a session starts with the first frame after its
+ * authentication: the route counts no frame of a session in the state
+ * `waiting`.
  *
  * The module starts no timer. A session that sends no first frame stays
  * `waiting` until its caller closes it.
@@ -56,14 +77,16 @@
 
 import { createHash } from "node:crypto";
 import type { IssuerKeys } from "../auth/issuer.ts";
+import type { TokenClaims } from "../auth/tokens.ts";
 import type { Clock } from "../clock.ts";
 import type { Config } from "../config.ts";
 import { problem } from "../http/answers.ts";
 import type { Router } from "../http/router.ts";
-import { failure, unknown, type Failure, type Outcome, type Unknown } from "../result.ts";
+import { failure, success, unknown, type Failure, type Outcome, type Unknown } from "../result.ts";
 import type { DeviceStore } from "../store/devices.ts";
 import type { RevocationStore } from "../store/revocations.ts";
-import { acceptSession, authenticateSession, type Session } from "./handshake.ts";
+import { acceptSession, authenticateSession, tokenClaimsOf, type Session } from "./handshake.ts";
+import { checkFrameRate, DEFAULT_SESSION_LIMITS } from "./limits.ts";
 
 export interface SessionRegistry {
   add(session: Session): void;
@@ -82,8 +105,12 @@ const CONNECT_PATH = "/v1/connect";
 
 /** The code of a close for a check that cannot tell whether it succeeded. */
 const CLOSE_INTERNAL = 1011;
+/** The code of a close for a connection token that is absent or not valid. */
+const CLOSE_TOKEN = 4401;
 /** The code of a close for an account that is not permitted. */
 const CLOSE_MEMBER = 4403;
+/** The code of a close for a session that exceeds a rate limit. */
+const CLOSE_RATE_LIMIT = 4429;
 
 /** The key of RFC 6455 that turns the key of a request into the key of the answer. */
 const WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -118,6 +145,13 @@ const readers = new WeakMap<Session, (text: string) => Promise<Outcome<Session>>
 
 /** The frame that a session is reading, by the session. */
 const reading = new WeakMap<Session, Promise<unknown>>();
+
+/**
+ * The claims of the connection token of each open session of a route.
+ *
+ * The claims hold no token. They go when the registry forgets the session.
+ */
+const tokens = new WeakMap<Session, TokenClaims>();
 
 /**
  * Creates a registry that keeps the open sessions.
@@ -180,6 +214,43 @@ export function closeSessionsOfAccount(registry: SessionRegistry, account: strin
 }
 
 /**
+ * Gives the number of open sessions of an account.
+ *
+ * A session that ended is not counted, whether the registry removed it or
+ * not, and the session of a service is a session of the account of its token.
+ */
+export function countOpenSessions(registry: SessionRegistry, account: string): number {
+  return registry.ofAccount(account).length;
+}
+
+/**
+ * Keeps the claims of a new connection token for a session.
+ *
+ * The claims must name the member of the session: the subject of the claims
+ * is the account of the session, whose member is a device of that account or
+ * the service of that account. The claims of another member close the session
+ * with code 4401, and the registry forgets the session (SES-32). A session
+ * that is not open gets no token.
+ *
+ * The caller checks the token before it calls this function: the claims are
+ * the claims of a token that `verifyToken` accepted, and a token that is not
+ * valid closes the session with code 4401 in `authenticateSession`. The route
+ * of the sessions calls this function for the first token of a session as
+ * well, so that the registry knows the expiry time of the token of every open
+ * session.
+ */
+export function replaceToken(registry: SessionRegistry, session: Session, claims: TokenClaims): Outcome<Session> {
+  if (session.state !== "open") return failure("protocol", "The session is not open.");
+  if (claims.subject !== session.account) {
+    session.close(CLOSE_TOKEN);
+    forget(registry, session);
+    return failure("forbidden", "The authenticate frame names another member.");
+  }
+  tokens.set(session, claims);
+  return success(session);
+}
+
+/**
  * Adds the route `GET /v1/connect` to a router.
  *
  * The handler calls `acceptSession`, and the route reads the frames of the
@@ -203,27 +274,60 @@ export function sessionRoutes(
   /** Closes a session whose account is not permitted and gives the failure of the check. */
   function refuse(session: Session): Failure {
     session.close(CLOSE_MEMBER);
-    registry.remove(session);
+    forget(registry, session);
     return failure("forbidden", "The account of the session is not permitted.");
+  }
+
+  /** Closes a session whose connection token is expired and gives the failure of the check. */
+  function refuseExpired(session: Session): Failure {
+    session.close(CLOSE_TOKEN);
+    forget(registry, session);
+    return failure("expired", "The connection token of the session has expired.");
   }
 
   /** Reads one frame of a session of the route. */
   async function read(session: Session, text: string): Promise<Outcome<Session>> {
     try {
-      if (session.state === "open" && (await revoked(session.account))) return refuse(session);
-      const outcome = await authenticateSession(session, frameOf(text), config, keys, clock, devices);
+      const frame = frameOf(text);
+      const waiting = session.state === "waiting";
+      if (session.state === "open") {
+        if (await revoked(session.account)) return refuse(session);
+        // A session without known claims has no valid token.
+        const claims = tokens.get(session);
+        if (claims === undefined || clock.now() >= claims.expiresAt) return refuseExpired(session);
+        const rate = checkFrameRate(session, DEFAULT_SESSION_LIMITS, clock, kindOf(frame));
+        if (!rate.ok) {
+          // The session closed with code 4429.
+          forget(registry, session);
+          return rate;
+        }
+      }
+
+      const outcome = await authenticateSession(session, frame, config, keys, clock, devices);
       if (!outcome.ok) {
         // The session closed with the code of its failed check.
-        registry.remove(session);
+        forget(registry, session);
         return outcome;
       }
-      if (await revoked(session.account)) return refuse(session);
+      // The account of a new session is known only now, after the check of its token.
+      if (waiting && countOpenSessions(registry, session.account) >= DEFAULT_SESSION_LIMITS.maxSessionsPerAccount) {
+        session.close(CLOSE_RATE_LIMIT);
+        return failure("rate_limit", "The account of the session has too many open sessions.");
+      }
+      // The count and the addition are one step: two sessions of one account that
+      // authenticate at the same time cannot both pass the limit of the account.
       registry.add(session);
+      if (await revoked(session.account)) return refuse(session);
+      const claims = tokenClaimsOf(session);
+      if (claims !== null) {
+        const replaced = replaceToken(registry, session, claims);
+        if (!replaced.ok) return replaced;
+      }
       return outcome;
     } catch {
       // A check that throws cannot tell whether it succeeded: the session ends with an internal error.
       session.close(CLOSE_INTERNAL);
-      registry.remove(session);
+      forget(registry, session);
       return unknown("The gateway cannot read a frame of the session.");
     }
   }
@@ -315,9 +419,21 @@ export function readSessionFrame(session: Session, text: string): Promise<Outcom
 function closeAll(registry: SessionRegistry, sessions: Session[]): number {
   for (const session of sessions) {
     session.close(CLOSE_MEMBER);
-    registry.remove(session);
+    forget(registry, session);
   }
   return sessions.length;
+}
+
+/** Removes a session from the registry and forgets the claims of its token. */
+function forget(registry: SessionRegistry, session: Session): void {
+  registry.remove(session);
+  tokens.delete(session);
+}
+
+/** The type of a frame, or the empty text if the frame has no type that is a text. */
+function kindOf(frame: object): string {
+  const type = (frame as Record<string, unknown>).type;
+  return typeof type === "string" ? type : "";
 }
 
 /** The answer to an upgrade request that `acceptSession` refused. */

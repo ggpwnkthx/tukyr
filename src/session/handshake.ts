@@ -39,19 +39,28 @@
  *
  * The function keeps no connection token: the token of a frame goes to
  * `verifyToken` and is in no field of the session and in no frame that the
- * session sends.
+ * session sends. The record of a session holds the claims of the token that
+ * passed every check, which `tokenClaimsOf` gives to the registry. The claims
+ * go when the session closes.
  *
  * The module checks no proof of possession, starts no timer and counts no
  * frame. A session that sends no frame at all stays `waiting` until its
  * caller closes it.
+ *
+ * A session closes with code 1013 when its unsent data exceeds
+ * `maxUnsentBytes`: the data that the session handed to a socket that reports
+ * its `bufferedAmount` and that the socket did not send yet, or the frames
+ * that wait for a socket (SES-39). The close of a session tells the module of
+ * the limits to forget the counter of frames of that session.
  */
 
 import type { IssuerKeys } from "../auth/issuer.ts";
-import { verifyToken } from "../auth/tokens.ts";
+import { verifyToken, type TokenClaims } from "../auth/tokens.ts";
 import type { Clock } from "../clock.ts";
 import type { Config, PublishPolicy } from "../config.ts";
 import { failure, success, type Failure, type Outcome, type Unknown } from "../result.ts";
 import type { DeviceStore } from "../store/devices.ts";
+import { DEFAULT_SESSION_LIMITS, forgetSession } from "./limits.ts";
 
 export type SessionState = "waiting" | "open" | "closed";
 
@@ -63,6 +72,9 @@ export type SessionState = "waiting" | "open" | "closed";
  * empty string until `authenticateSession` binds it. `send` sends a frame
  * only in the state `open`, and `close` ends the session with a code. A
  * closed session stays closed: a later `send` and a later `close` do nothing.
+ *
+ * `send` closes the session with code 1013 when the unsent data of the
+ * session exceeds 1 MiB after the frame.
  */
 export interface Session {
   id: string;
@@ -73,10 +85,17 @@ export interface Session {
   close(code: number): void;
 }
 
-/** The part of a WebSocket that a session uses. A `ServerWebSocket` of Bun is one. */
+/**
+ * The part of a WebSocket that a session uses. A `ServerWebSocket` of Bun is one.
+ *
+ * `bufferedAmount` is the number of bytes that the socket holds and did not
+ * send yet. A socket that does not report it tells the session nothing about
+ * its unsent data, and the session never closes it for unsent data.
+ */
 export interface SessionSocket {
   send(text: string): void;
   close(code: number): void;
+  readonly bufferedAmount?: number;
 }
 
 /** The path of the upgrade request of a session. */
@@ -90,6 +109,8 @@ const HEARTBEAT_INTERVAL_SECONDS = 30;
 
 /** The code of a close for a check that cannot tell whether it succeeded. */
 const CLOSE_INTERNAL = 1011;
+/** The code of a close for a session that receives data too slowly. */
+const CLOSE_SLOW = 1013;
 /** The code of a close for a frame that is not valid. */
 const CLOSE_NOT_VALID = 4400;
 /** The code of a close for a connection token that is absent or not valid. */
@@ -115,6 +136,10 @@ interface SessionRecord {
   socket: SessionSocket | null;
   /** The frames that the session sent while it had no socket. */
   pending: string[];
+  /** The bytes of the frames that the session sent while it had no socket. */
+  pendingBytes: number;
+  /** The claims of the token that the session presented last and that passed every check. */
+  claims: TokenClaims | null;
   /** The code of the close, once the session is closed. */
   closeCode: number | null;
 }
@@ -122,8 +147,8 @@ interface SessionRecord {
 /**
  * The records of the sessions that `acceptSession` created.
  *
- * A record holds no connection token and no claim of a token. It goes when
- * its session is gone, and a closed session keeps only the code of its close.
+ * A record holds no connection token. It goes when its session is gone, and a
+ * closed session keeps only the code of its close.
  */
 const records = new WeakMap<Session, SessionRecord>();
 
@@ -154,7 +179,14 @@ export async function acceptSession(request: Request, config: Config, clock: Clo
     return failure("bad_request", "The session request is not on an encrypted connection.");
   }
 
-  const record: SessionRecord = { acceptedAt: clock.now(), socket: null, pending: [], closeCode: null };
+  const record: SessionRecord = {
+    acceptedAt: clock.now(),
+    socket: null,
+    pending: [],
+    pendingBytes: 0,
+    claims: null,
+    closeCode: null,
+  };
   const session: Session = {
     id: crypto.randomUUID(),
     state: "waiting",
@@ -166,9 +198,11 @@ export async function acceptSession(request: Request, config: Config, clock: Clo
       const text = JSON.stringify(frame);
       if (record.socket === null) {
         record.pending.push(text);
-        return;
+        record.pendingBytes += Buffer.byteLength(text, "utf8");
+      } else {
+        record.socket.send(text);
       }
-      record.socket.send(text);
+      if (unsentBytes(record) > DEFAULT_SESSION_LIMITS.maxUnsentBytes) session.close(CLOSE_SLOW);
     },
 
     close(code: number): void {
@@ -176,6 +210,9 @@ export async function acceptSession(request: Request, config: Config, clock: Clo
       session.state = "closed";
       record.closeCode = code;
       record.pending = [];
+      record.pendingBytes = 0;
+      record.claims = null;
+      forgetSession(session);
       record.socket?.close(code);
     },
   };
@@ -188,7 +225,8 @@ export async function acceptSession(request: Request, config: Config, clock: Clo
  *
  * The frames that the session sent while it had no socket are sent on the
  * socket in their order. A session that is closed already closes its socket
- * at once with the code of its close.
+ * at once with the code of its close. A session whose unsent data exceeds
+ * 1 MiB after the frames closes with code 1013.
  *
  * @throws if the session was not created by `acceptSession`.
  */
@@ -204,6 +242,21 @@ export function attachSocket(session: Session, socket: SessionSocket): void {
   record.socket = socket;
   for (const text of record.pending) socket.send(text);
   record.pending = [];
+  record.pendingBytes = 0;
+  if (unsentBytes(record) > DEFAULT_SESSION_LIMITS.maxUnsentBytes) session.close(CLOSE_SLOW);
+}
+
+/**
+ * Gives the claims of the connection token that a session presented last and
+ * that passed every check, or `null` if the session is not authenticated or is
+ * closed.
+ *
+ * The claims hold no token: they are the subject, the audience, the scopes,
+ * the times of validity and the thumbprint of the key of the member. The
+ * registry keeps them for the lifetime of the token of an open session.
+ */
+export function tokenClaimsOf(session: Session): TokenClaims | null {
+  return records.get(session)?.claims ?? null;
 }
 
 /**
@@ -272,6 +325,8 @@ export async function authenticateSession(
   session.state = "open";
   session.account = account;
   session.member = member;
+  const record = records.get(session);
+  if (record !== undefined) record.claims = verified.value;
   session.send({
     type: "authenticated",
     heartbeat_interval: HEARTBEAT_INTERVAL_SECONDS,
@@ -280,6 +335,12 @@ export async function authenticateSession(
     device_id: deviceId,
   });
   return success(session);
+}
+
+/** The bytes that a session handed to its socket and that the socket did not send yet. */
+function unsentBytes(record: SessionRecord): number {
+  if (record.socket === null) return record.pendingBytes;
+  return record.socket.bufferedAmount ?? 0;
 }
 
 /** Closes a session with the code of a failed check and gives the failure of the check. */
