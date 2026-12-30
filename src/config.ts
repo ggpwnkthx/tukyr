@@ -53,11 +53,21 @@ export interface Config {
   vapidPrivateKeyFile: string;
   vapidPrivateKey: string;
   webpushEndpointAllowlist: string[];
+  pushAdapters: string[];
 }
 
 const DEFAULT_PORT = 8080;
 const DEFAULT_TOKEN_MAX_LIFETIME_SECONDS = 3600;
 const DEFAULT_OIDC_ALGORITHMS = ["ES256"];
+
+/**
+ * The platforms whose adapter the gateway configures when `PUSH_ADAPTERS` is
+ * absent. The first slice of the gateway delivers through Web Push only.
+ */
+const DEFAULT_PUSH_ADAPTERS = ["webpush"];
+
+/** The platforms that can have an adapter. */
+const PUSH_PLATFORMS = new Set(["apns", "fcm", "webpush"]);
 
 /** The asymmetric signature algorithms of the JSON Web Signature registry. */
 const OIDC_ALGORITHMS = new Set([
@@ -118,6 +128,7 @@ export function loadConfig(env: Record<string, string | undefined>): Outcome<Con
   const vapidPublicKey = text(env, "VAPID_PUBLIC_KEY");
   const vapidPrivateKeyFile = text(env, "VAPID_PRIVATE_KEY_FILE");
   const webpushEndpointAllowlist = list(env, "WEBPUSH_ENDPOINT_ALLOWLIST", parseHostPattern, invalid);
+  const pushAdapters = list(env, "PUSH_ADAPTERS", parsePushPlatform, invalid, DEFAULT_PUSH_ADAPTERS);
 
   // A secret file that cannot be read makes its setting invalid, and a secret
   // file with a wrong mode stops the start with the failure of the mode.
@@ -169,6 +180,7 @@ export function loadConfig(env: Record<string, string | undefined>): Outcome<Con
     vapidPrivateKeyFile,
     vapidPrivateKey,
     webpushEndpointAllowlist,
+    pushAdapters,
   });
 }
 
@@ -331,6 +343,11 @@ function parseOrigin(entry: string): string | null {
 
 function parseAlgorithm(entry: string): string | null {
   return OIDC_ALGORITHMS.has(entry) ? entry : null;
+}
+
+/** A platform that can have an adapter. */
+function parsePushPlatform(entry: string): string | null {
+  return PUSH_PLATFORMS.has(entry) ? entry : null;
 }
 
 /** A host name, or a pattern that starts with `*.`. */
