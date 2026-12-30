@@ -12,6 +12,15 @@
  * with status 201, and a registration with a device identifier that the
  * account knows replaces the record of the device and answers with status 200.
  *
+ * A device identifier names one device in the whole gateway: a session names
+ * its member by the bare device identifier and a group lists its members by
+ * the same identifier, so a device identifier that two accounts share would
+ * name two devices (PSH-33). A registration whose device identifier is already
+ * registered to another account gets status 409 and writes nothing. The check
+ * comes before every write and before the step that removes the devices of
+ * other accounts, and it holds for every platform, the platform `none`
+ * included.
+ *
  * A device token belongs to one device of one account: a registration whose
  * token is the token of a device of another account removes that device and
  * its pending events. The record of the new device is written before the
@@ -25,7 +34,9 @@
  * platform `none` needs no adapter, and the registration reads no allowlist of
  * endpoints for it, because a tokenless device has no endpoint.
  *
- * The module writes no device token to a log and keeps no state of its own.
+ * The module writes no device token to a log. It keeps one piece of state of
+ * its own: the registrations of one device identifier take their turn, so that
+ * two requests of two accounts for one identifier cannot both pass the check.
  * The checks of a web push subscription belong to the subscription module.
  */
 
@@ -59,13 +70,27 @@ const CLIENT = "client";
 /** The kind of a device that holds no key package. */
 const NOTIFIER = "notifier";
 
+/** The kind of the record of a device in the record store. */
+const DEVICE_RECORD_KIND = "device";
+
+/**
+ * The registrations that wait for their turn, by device identifier.
+ *
+ * The value of an identifier is the promise that settles when the
+ * registration that holds the turn has finished. An identifier leaves the map
+ * when its last registration has finished, so the map holds only the
+ * identifiers that are being registered.
+ */
+const turns = new Map<string, Promise<void>>();
+
 /**
  * Adds the route `POST /v1/devices` to the router.
  *
  * A request without a valid connection token or without a valid proof of
  * possession gets status 401. A body whose device identifier, platform or
  * token is not valid, and a platform without a configured adapter, get status
- * 400. A record that cannot be read or written gets status 500.
+ * 400. A device identifier that is registered to another account gets status
+ * 409. A record that cannot be read or written gets status 500.
  */
 export function registerDevice(
   router: Router,
@@ -94,46 +119,75 @@ export function registerDevice(
     }
 
     const account = claims.value.subject;
-    const key = deviceKey(account, registration.deviceId);
-    const known = await store.read(key);
-    if (!known.ok && !isMissing(known)) {
-      return problem(500, "Internal Server Error", "The record of the device cannot be read.");
-    }
+    // The registrations of one device identifier take their turn, so that two
+    // requests of two accounts for one identifier cannot both pass the check.
+    return inTurn(registration.deviceId, () => registerKnownDevice(account, registration, store, records));
+  });
+}
 
-    // A device of the platform `none` gets the record that holds no token,
-    // whatever the body of the request carried.
-    const record: DeviceRecord =
-      registration.platform === TOKENLESS_PLATFORM
-        ? tokenlessRecord(account, registration.deviceId)
-        : {
-            account,
-            deviceId: registration.deviceId,
-            platform: registration.platform,
-            kind: registration.keyPackages.length > 0 ? CLIENT : NOTIFIER,
-            token: registration.token,
-            keyPackages: registration.keyPackages,
-          };
-    const saved = await store.save(record);
-    if (!saved.ok) return problem(500, "Internal Server Error", "The record of the device cannot be written.");
+/**
+ * Registers a device for an account, one registration of the identifier at a
+ * time.
+ *
+ * The registration first looks for an account that already holds the device
+ * identifier. A holder of another account refuses the registration with status
+ * 409 before anything is written. Then the registration reads the record of
+ * the device, writes the new record, and removes the devices of other accounts
+ * that hold the token of the new record.
+ */
+async function registerKnownDevice(
+  account: string,
+  registration: DeviceRegistration,
+  store: DeviceStore,
+  records: RecordStore,
+): Promise<Response> {
+  const keys = await records.list(DEVICE_RECORD_KIND);
+  // A store whose keys cannot be listed refuses the registration: it cannot
+  // tell whether the identifier belongs to another account.
+  if (!keys.ok) return problem(500, "Internal Server Error", "The records of the devices cannot be read.");
+  if (keys.value.some((key) => isHeldByAnotherAccount(key, account, registration.deviceId))) {
+    return problem(409, "Conflict", "The device identifier belongs to another account.");
+  }
 
-    // Only a record that holds a token can take a token from a device of
-    // another account. A tokenless record is never looked up by a token.
-    if (record.token !== null) {
-      const holders = await store.byToken(record.token);
-      if (!holders.ok) return problem(500, "Internal Server Error", "The devices of a token cannot be read.");
-      for (const holder of holders.value) {
-        if (holder.account === account) continue;
-        const removed = await store.remove(deviceKey(holder.account, holder.deviceId));
-        if (!removed.ok) return problem(500, "Internal Server Error", "A device of another account cannot be removed.");
-        const events = await removePendingEventsOfDevice(records, holder.account, holder.deviceId);
-        if (!events.ok) {
-          return problem(500, "Internal Server Error", "The pending events of a device of another account cannot be removed.");
-        }
+  const key = deviceKey(account, registration.deviceId);
+  const known = await store.read(key);
+  if (!known.ok && !isMissing(known)) {
+    return problem(500, "Internal Server Error", "The record of the device cannot be read.");
+  }
+
+  // A device of the platform `none` gets the record that holds no token,
+  // whatever the body of the request carried.
+  const record: DeviceRecord =
+    registration.platform === TOKENLESS_PLATFORM
+      ? tokenlessRecord(account, registration.deviceId)
+      : {
+          account,
+          deviceId: registration.deviceId,
+          platform: registration.platform,
+          kind: registration.keyPackages.length > 0 ? CLIENT : NOTIFIER,
+          token: registration.token,
+          keyPackages: registration.keyPackages,
+        };
+  const saved = await store.save(record);
+  if (!saved.ok) return problem(500, "Internal Server Error", "The record of the device cannot be written.");
+
+  // Only a record that holds a token can take a token from a device of
+  // another account. A tokenless record is never looked up by a token.
+  if (record.token !== null) {
+    const holders = await store.byToken(record.token);
+    if (!holders.ok) return problem(500, "Internal Server Error", "The devices of a token cannot be read.");
+    for (const holder of holders.value) {
+      if (holder.account === account) continue;
+      const removed = await store.remove(deviceKey(holder.account, holder.deviceId));
+      if (!removed.ok) return problem(500, "Internal Server Error", "A device of another account cannot be removed.");
+      const events = await removePendingEventsOfDevice(records, holder.account, holder.deviceId);
+      if (!events.ok) {
+        return problem(500, "Internal Server Error", "The pending events of a device of another account cannot be removed.");
       }
     }
+  }
 
-    return deviceAnswer(known.ok ? 200 : 201, record.kind, record.deviceId);
-  });
+  return deviceAnswer(known.ok ? 200 : 201, record.kind, record.deviceId);
 }
 
 /**
@@ -215,6 +269,40 @@ function parseRegistration(text: string): Outcome<DeviceRegistration> {
   }
 
   return success({ deviceId, platform, token: deviceToken, keyPackages: packages });
+}
+
+/**
+ * Runs a step after the steps that wait for the same device identifier.
+ *
+ * The step runs whether the step before it succeeded or failed, so a
+ * registration that threw does not hold up the registrations behind it.
+ */
+async function inTurn<T>(deviceId: string, step: () => Promise<T>): Promise<T> {
+  const before = turns.get(deviceId) ?? Promise.resolve();
+  const result = before.then(step, step);
+  const finished = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  turns.set(deviceId, finished);
+  try {
+    return await result;
+  } finally {
+    // The identifier leaves the map when no registration waits behind this one.
+    if (turns.get(deviceId) === finished) turns.delete(deviceId);
+  }
+}
+
+/**
+ * Tells whether the key of a record of a device is the key of the device
+ * identifier in an account other than the given account.
+ *
+ * The key of a device is `<account>/<deviceId>`, and neither part holds the
+ * character `/`. A key with another shape is not the key of a device.
+ */
+function isHeldByAnotherAccount(key: string, account: string, deviceId: string): boolean {
+  const parts = key.split("/");
+  return parts.length === 2 && parts[0] !== account && parts[1] === deviceId;
 }
 
 /** The key of the record of a device: the account, the character `/` and the device identifier. */
