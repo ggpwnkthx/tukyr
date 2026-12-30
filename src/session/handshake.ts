@@ -1,0 +1,328 @@
+/**
+ * The handshake of a session and the authentication of its first frame.
+ *
+ * `acceptSession` accepts an upgrade request to the path `/v1/connect` on an
+ * encrypted connection whose `Origin` header is absent or in the allowlist,
+ * and it gives a session in the state `waiting` (SES-1, SES-2). It negotiates
+ * no extension: a request that offers `permessage-deflate` is accepted, and
+ * the extension is not in the answer of the handshake (SES-4).
+ *
+ * `authenticateSession` reads a frame of a session. The first frame of a
+ * session must be an `authenticate` frame, and it must arrive in
+ * `AUTHENTICATE_TIMEOUT_SECONDS` (SES-5, SES-6, SES-7). The function checks
+ * the connection token with `verifyToken` and binds the session to the
+ * account of the token and to the device of the frame, which the device store
+ * must know as a device of that account. A frame without a device identifier
+ * binds the session to the service of the token.
+ *
+ * A session that passes every check becomes `open` and sends its
+ * `authenticated` frame. A session that fails a check is closed with the code
+ * of the check and sends no frame:
+ *
+ * | Check | Code |
+ * | --- | --- |
+ * | the first frame is late | 4408 |
+ * | the frame is not an `authenticate` frame, or its device identifier is not a string | 4400 |
+ * | the connection token is absent or not valid | 4401 |
+ * | the device is not a device of the account of the token | 4403 |
+ * | a check cannot tell whether it succeeded | 1011 |
+ *
+ * An open session that sends a new `authenticate` frame keeps its member: a
+ * valid token of the same member leaves the session open, and a token that is
+ * not valid or a frame that names another member closes it with code 4401
+ * (SES-29, SES-32). A frame of another type on an open session is not for
+ * this function, and the function gives the open session back.
+ *
+ * The function keeps no connection token: the token of a frame goes to
+ * `verifyToken` and is in no field of the session and in no frame that the
+ * session sends.
+ *
+ * The module checks no proof of possession, starts no timer and counts no
+ * frame. A session that sends no frame at all stays `waiting` until its
+ * caller closes it.
+ */
+
+import type { IssuerKeys } from "../auth/issuer.ts";
+import { verifyToken } from "../auth/tokens.ts";
+import type { Clock } from "../clock.ts";
+import type { Config } from "../config.ts";
+import { failure, success, type Failure, type Outcome, type Unknown } from "../result.ts";
+import type { DeviceStore } from "../store/devices.ts";
+
+export type SessionState = "waiting" | "open" | "closed";
+
+/**
+ * A session is the WebSocket connection of one member, from its upgrade to
+ * its close.
+ *
+ * A session in the state `waiting` has no account and no member: both are the
+ * empty string until `authenticateSession` binds it. `send` sends a frame
+ * only in the state `open`, and `close` ends the session with a code. A
+ * closed session stays closed: a later `send` and a later `close` do nothing.
+ */
+export interface Session {
+  id: string;
+  state: SessionState;
+  account: string;
+  member: string;
+  send(frame: object): void;
+  close(code: number): void;
+}
+
+/** The part of a WebSocket that a session uses. A `ServerWebSocket` of Bun is one. */
+export interface SessionSocket {
+  send(text: string): void;
+  close(code: number): void;
+}
+
+/** The path of the upgrade request of a session. */
+const CONNECT_PATH = "/v1/connect";
+
+/** The seconds in which the first frame of a session must arrive (SES-6). */
+const AUTHENTICATE_TIMEOUT_SECONDS = 5;
+
+/** The seconds between two heartbeat frames, which the `authenticated` frame carries. */
+const HEARTBEAT_INTERVAL_SECONDS = 30;
+
+/** The code of a close for a check that cannot tell whether it succeeded. */
+const CLOSE_INTERNAL = 1011;
+/** The code of a close for a frame that is not valid. */
+const CLOSE_NOT_VALID = 4400;
+/** The code of a close for a connection token that is absent or not valid. */
+const CLOSE_TOKEN = 4401;
+/** The code of a close for a device that is not permitted. */
+const CLOSE_MEMBER = 4403;
+/** The code of a close for a first frame that is late. */
+const CLOSE_TIMEOUT = 4408;
+
+/** The member of a session without a device, and the account of its token. */
+interface Member {
+  account: string;
+  member: string;
+  /** The device of the session, or `null` for the session of a service. */
+  deviceId: string | null;
+}
+
+/** What a session keeps besides the fields of `Session`. */
+interface SessionRecord {
+  /** The time of the clock at which the gateway accepted the session. */
+  acceptedAt: number;
+  /** The socket of the session, once it is attached. */
+  socket: SessionSocket | null;
+  /** The frames that the session sent while it had no socket. */
+  pending: string[];
+  /** The code of the close, once the session is closed. */
+  closeCode: number | null;
+}
+
+/**
+ * The records of the sessions that `acceptSession` created.
+ *
+ * A record holds no connection token and no claim of a token. It goes when
+ * its session is gone, and a closed session keeps only the code of its close.
+ */
+const records = new WeakMap<Session, SessionRecord>();
+
+/**
+ * Accepts the upgrade request of a session.
+ *
+ * The request must be a `GET` request to `/v1/connect` with the header
+ * `Upgrade: websocket` on an encrypted connection. Its `Origin` header must be
+ * absent or in the allowlist of the configuration: an empty allowlist permits
+ * no origin. The header `X-Forwarded-Proto` is not read, because the gateway
+ * cannot tell whether a proxy that it trusts set it.
+ *
+ * The session has no socket until `attachSocket` gives it one.
+ */
+export async function acceptSession(request: Request, config: Config, clock: Clock): Promise<Outcome<Session>> {
+  const url = new URL(request.url);
+  const upgrade = request.headers.get("upgrade");
+  if (url.pathname !== CONNECT_PATH || request.method !== "GET" || upgrade?.toLowerCase() !== "websocket") {
+    return failure("bad_request", "The session request is not an upgrade of /v1/connect.");
+  }
+
+  const origin = request.headers.get("origin");
+  if (origin !== null && !config.originAllowlist.includes(origin)) {
+    return failure("forbidden", "The origin of the session is not permitted.");
+  }
+
+  if (url.protocol !== "https:") {
+    return failure("bad_request", "The session request is not on an encrypted connection.");
+  }
+
+  const record: SessionRecord = { acceptedAt: clock.now(), socket: null, pending: [], closeCode: null };
+  const session: Session = {
+    id: crypto.randomUUID(),
+    state: "waiting",
+    account: "",
+    member: "",
+
+    send(frame: object): void {
+      if (session.state !== "open") return;
+      const text = JSON.stringify(frame);
+      if (record.socket === null) {
+        record.pending.push(text);
+        return;
+      }
+      record.socket.send(text);
+    },
+
+    close(code: number): void {
+      if (session.state === "closed") return;
+      session.state = "closed";
+      record.closeCode = code;
+      record.pending = [];
+      record.socket?.close(code);
+    },
+  };
+  records.set(session, record);
+  return success(session);
+}
+
+/**
+ * Attaches the socket of a session.
+ *
+ * The frames that the session sent while it had no socket are sent on the
+ * socket in their order. A session that is closed already closes its socket
+ * at once with the code of its close.
+ *
+ * @throws if the session was not created by `acceptSession`.
+ */
+export function attachSocket(session: Session, socket: SessionSocket): void {
+  const record = records.get(session);
+  if (record === undefined) {
+    throw new Error("The socket belongs to a session that acceptSession did not create.");
+  }
+  if (record.closeCode !== null) {
+    socket.close(record.closeCode);
+    return;
+  }
+  record.socket = socket;
+  for (const text of record.pending) socket.send(text);
+  record.pending = [];
+}
+
+/**
+ * Authenticates a session with a frame.
+ *
+ * The frame of a session in the state `waiting` is its first frame: it must
+ * be an `authenticate` frame that arrives in `AUTHENTICATE_TIMEOUT_SECONDS`.
+ * The frame carries the connection token in `token` and the device in
+ * `device_id`; a frame without `device_id` is the frame of a service.
+ *
+ * The function gives the open session, or the failure of the first check that
+ * failed. A failure closes the session with the code of the check.
+ */
+export async function authenticateSession(
+  session: Session,
+  frame: object,
+  config: Config,
+  keys: IssuerKeys,
+  clock: Clock,
+  devices: DeviceStore,
+): Promise<Outcome<Session>> {
+  if (session.state === "closed") return failure("protocol", "The session is closed.");
+
+  const fields = isRecord(frame) ? frame : {};
+  const isAuthenticate = fields.type === "authenticate";
+  if (session.state === "open") {
+    // A frame of another type needs no authentication.
+    if (!isAuthenticate) return success(session);
+  } else {
+    // A session that acceptSession did not create has no time of acceptance:
+    // its first frame is in time.
+    const acceptedAt = records.get(session)?.acceptedAt ?? clock.now();
+    if (clock.now() - acceptedAt > AUTHENTICATE_TIMEOUT_SECONDS) {
+      return refused(session, failure("timeout", "The authenticate frame did not arrive in time."), CLOSE_TIMEOUT);
+    }
+    if (!isAuthenticate) {
+      return refused(
+        session,
+        failure("protocol", "The first frame of a session must be an authenticate frame."),
+        CLOSE_NOT_VALID,
+      );
+    }
+  }
+
+  const token = fields.token;
+  if (typeof token !== "string" || token === "") {
+    return refused(session, failure("missing", "The authenticate frame has no connection token."), CLOSE_TOKEN);
+  }
+  const verified = await verifyToken(token, config, keys, clock);
+  if (!verified.ok) {
+    return refused(session, verified, verified.kind === "unknown" ? CLOSE_INTERNAL : CLOSE_TOKEN);
+  }
+
+  // An open session keeps its member: a frame that names another member is
+  // refused before the device store is read (SES-32).
+  const subject = verified.value.subject;
+  const named = fields.device_id;
+  if (session.state === "open" && !namesMemberOf(session, subject, named)) {
+    return refused(session, failure("forbidden", "The authenticate frame names another member."), CLOSE_TOKEN);
+  }
+
+  const bound = await bindMember(subject, named, devices);
+  if (!bound.ok) return refused(session, bound, closeCodeOf(bound));
+
+  const { account, member, deviceId } = bound.value;
+  session.state = "open";
+  session.account = account;
+  session.member = member;
+  session.send({
+    type: "authenticated",
+    heartbeat_interval: HEARTBEAT_INTERVAL_SECONDS,
+    session_id: session.id,
+    account,
+    device_id: deviceId,
+  });
+  return success(session);
+}
+
+/** Closes a session with the code of a failed check and gives the failure of the check. */
+function refused(session: Session, outcome: Failure | Unknown, code: number): Failure | Unknown {
+  session.close(code);
+  return outcome;
+}
+
+/** The code of the close for a check of the member of a session that failed. */
+function closeCodeOf(outcome: Failure | Unknown): number {
+  if (outcome.kind === "unknown") return CLOSE_INTERNAL;
+  return outcome.reason === "protocol" ? CLOSE_NOT_VALID : CLOSE_MEMBER;
+}
+
+/**
+ * Tells whether an `authenticate` frame names the member of an open session.
+ *
+ * A frame without a device identifier names the service of its token.
+ */
+function namesMemberOf(session: Session, subject: string, deviceId: unknown): boolean {
+  if (session.account !== subject) return false;
+  if (deviceId === undefined || deviceId === null) return session.member === `service:${subject}`;
+  return deviceId === session.member;
+}
+
+/**
+ * Binds a session to the account of its token and to the device of its frame.
+ *
+ * A device identifier that is absent or `null` names the service of the token.
+ * A device identifier of another type is not valid, and a device that the
+ * store does not hold as a device of the account is not permitted.
+ */
+async function bindMember(account: string, deviceId: unknown, devices: DeviceStore): Promise<Outcome<Member>> {
+  if (deviceId === undefined || deviceId === null) {
+    return success({ account, member: `service:${account}`, deviceId: null });
+  }
+  if (typeof deviceId !== "string" || deviceId === "") {
+    return failure("protocol", "The device identifier of the authenticate frame is not valid.");
+  }
+  const found = await devices.read(`${account}/${deviceId}`);
+  if (!found.ok) return found;
+  if (found.value.account !== account || found.value.deviceId !== deviceId) {
+    return failure("forbidden", "The device of the session is not registered to the account of the token.");
+  }
+  return success({ account, member: deviceId, deviceId });
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
