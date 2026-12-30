@@ -39,6 +39,10 @@ export interface Config {
   oidcClientId: string;
   oidcClientSecretFile: string;
   oidcClientSecret: string;
+  // The sign-in of the web app.
+  oidcAuthorizationEndpoint: string;
+  oidcTokenEndpoint: string;
+  oidcRedirectUri: string;
   // The policy, the keys and the providers.
   publishPolicy: PublishPolicy;
   operatorKeys: Record<string, string>;
@@ -104,6 +108,9 @@ export function loadConfig(env: Record<string, string | undefined>): Outcome<Con
   );
   const oidcClientId = text(env, "OIDC_CLIENT_ID");
   const oidcClientSecretFile = text(env, "OIDC_CLIENT_SECRET_FILE");
+  const oidcAuthorizationEndpoint = optionalUrl(env, "OIDC_AUTHORIZATION_ENDPOINT", invalid);
+  const oidcTokenEndpoint = optionalUrl(env, "OIDC_TOKEN_ENDPOINT", invalid);
+  const oidcRedirectUri = optionalUrl(env, "OIDC_REDIRECT_URI", invalid);
   const publishRules = json(env, "PUBLISH_POLICY", parsePublishRules, invalid);
   const operatorKeys = json(env, "OPERATOR_KEYS", parseOperatorKeys, invalid);
   const dataKeyFile = text(env, "DATA_KEY_FILE");
@@ -150,6 +157,9 @@ export function loadConfig(env: Record<string, string | undefined>): Outcome<Con
     oidcClientId,
     oidcClientSecretFile,
     oidcClientSecret,
+    oidcAuthorizationEndpoint,
+    oidcTokenEndpoint,
+    oidcRedirectUri,
     publishPolicy: createPublishPolicy(publishRules ?? []),
     operatorKeys: operatorKeys ?? {},
     dataKeyFile,
