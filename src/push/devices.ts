@@ -51,7 +51,20 @@
  * their turn, so that two requests of two accounts for one identifier cannot
  * both pass the check, and so that a registration cannot write the record of
  * a device that a removal has just removed.
- * The checks of a web push subscription belong to the subscription module.
+ * The checks of a web push subscription belong to the subscription module,
+ * and the check of the addresses of its endpoint belongs to the endpoint
+ * module.
+ *
+ * The registration of a web push device resolves the host of the endpoint
+ * through the `lookup` argument of `registerDevice`, and it refuses a host
+ * that resolves to a private, loopback or link-local address (PSH-38). The
+ * wiring of the gateway process MUST pass `systemDnsLookup` of
+ * `src/push/endpoint.ts` as that argument: a caller that passes no lookup
+ * skips the check of the addresses, which keeps the registrations of the
+ * tests of the other cards independent of a name server, and such a caller
+ * gets no protection against a host that resolves to an address of the
+ * private network. The adapter of Web Push needs the same lookup, so that the
+ * check runs again before each send (PSH-39).
  */
 
 import type { ProofCheck } from "../auth/dpop.ts";
@@ -60,13 +73,14 @@ import type { Config } from "../config.ts";
 import { problem } from "../http/answers.ts";
 import type { Router } from "../http/router.ts";
 import { removePendingEventsOfDevice } from "../messaging/queue.ts";
+import { checkEndpointBeforeSend, type DnsLookup } from "./endpoint.ts";
 import {
   checkSubscription,
   matchDeviceBySubscription,
   parseSubscription,
   subscriptionToken,
 } from "./subscription.ts";
-import { failure, success, type Failure, type Outcome } from "../result.ts";
+import { failure, success, type Failure, type Outcome, type Unknown } from "../result.ts";
 import { closeSessionsOfDevice, type SessionRegistry } from "../session/registry.ts";
 import type { DeviceRecord, DeviceStore } from "../store/devices.ts";
 import type { RecordStore } from "../store/records.ts";
@@ -116,6 +130,13 @@ const turns = new Map<string, Promise<void>>();
  * subscription that fails a check get status 400. A device identifier that is
  * registered to another account gets status 409. A record that cannot be read
  * or written gets status 500.
+ *
+ * `lookup` resolves the host of the endpoint of a web push subscription. The
+ * wiring of the gateway process must pass `systemDnsLookup` of
+ * `src/push/endpoint.ts`: a caller without a lookup registers a web push
+ * device without the check of the addresses of its host, and a host whose
+ * addresses cannot be resolved gets status 500. A test passes a lookup that
+ * gives the addresses of its choice.
  */
 export function registerDevice(
   router: Router,
@@ -124,6 +145,7 @@ export function registerDevice(
   proof: ProofCheck,
   config: Config,
   records: RecordStore,
+  lookup?: DnsLookup,
 ): void {
   router.add("POST", "/v1/devices", async (request) => {
     const claims = await check(request);
@@ -149,11 +171,20 @@ export function registerDevice(
     // status 400.
     let token = registration.token;
     if (registration.platform === WEBPUSH_PLATFORM) {
-      const checked = checkWebPushToken(token, config.webpushEndpointAllowlist);
-      if (!checked.ok) {
-        return problem(400, "Invalid subscription", checked.kind === "failure" ? checked.message : checked.cause);
+      if (token === null) {
+        return problem(400, "Invalid subscription", "The registration of a web push device has no token.");
       }
-      token = checked.value;
+      const subscription = parseSubscription(token);
+      if (!subscription.ok) return problem(400, "Invalid subscription", detail(subscription));
+      const checked = checkSubscription(subscription.value, config.webpushEndpointAllowlist);
+      if (!checked.ok) return problem(400, "Invalid subscription", detail(checked));
+      // The whole check runs again with the addresses of the host. A caller
+      // without a lookup registers the device without this last step.
+      if (lookup !== undefined) {
+        const endpoint = await checkEndpointBeforeSend(subscription.value, config.webpushEndpointAllowlist, lookup);
+        if (!endpoint.ok) return endpointProblem(endpoint);
+      }
+      token = subscriptionToken(subscription.value);
     }
 
     const account = claims.value.subject;
@@ -241,21 +272,19 @@ async function registerKnownDevice(
 }
 
 /**
- * Checks the token of a registration of the platform `webpush` and gives the
- * device token that the gateway stores.
+ * Gives the problem of a registration whose endpoint check failed.
  *
- * The token of such a registration is the JSON text of a web push
- * subscription. The message of a failure is the detail of the problem of the
- * answer: a token that is not a subscription, and a subscription that fails a
- * check, get status 400.
+ * A host that resolves to a private, loopback or link-local address, or to
+ * something that is no IP address, gets status 400 with the title `Blocked
+ * endpoint`. A lookup that cannot resolve the host gets status 500: the
+ * gateway cannot tell whether the host is safe, and the registration writes
+ * nothing.
  */
-function checkWebPushToken(token: string | null, allowlist: string[]): Outcome<string> {
-  if (token === null) return failure("invalid", "The registration of a web push device has no token.");
-  const subscription = parseSubscription(token);
-  if (!subscription.ok) return subscription;
-  const checked = checkSubscription(subscription.value, allowlist);
-  if (!checked.ok) return checked;
-  return success(subscriptionToken(subscription.value));
+function endpointProblem(checked: Failure | Unknown): Response {
+  if (checked.kind === "failure" && (checked.reason === "blocked" || checked.reason === "address")) {
+    return problem(400, "Blocked endpoint", checked.message);
+  }
+  return problem(500, "Internal Server Error", "The host of the endpoint of the subscription cannot be resolved.");
 }
 
 /**
@@ -478,6 +507,11 @@ function isMissing(outcome: Outcome<unknown>): boolean {
 
 function invalid(message: string): Failure {
   return failure("invalid", message);
+}
+
+/** The detail of the problem of an outcome that is not a success. */
+function detail(outcome: Failure | Unknown): string {
+  return outcome.kind === "failure" ? outcome.message : outcome.cause;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
