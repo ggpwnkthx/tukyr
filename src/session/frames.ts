@@ -18,9 +18,28 @@
  * nothing about the content of a message, of a commit or of a group event.
  * `fields` holds the own properties of the frame besides `type`, and a
  * property of the prototype of an object is not a field of a frame.
+ *
+ * ## The table of the frames of a session
+ *
+ * `createFrameTable` gives the table of the handlers of the frames that an
+ * open session sends. `set` gives a type of frame its handler, and a later
+ * `set` of the same type replaces the earlier handler. `handle` reads the
+ * `type` of a frame and calls the handler of that type with the session and
+ * the frame:
+ *
+ * | Outcome of the handler | Answer of `handle` |
+ * | --- | --- |
+ * | a success with a frame | the frame of the success |
+ * | a failure | a success with the `error` frame `{ type, code, message }`, whose `code` is the reason of the failure |
+ * | an unknown | the unknown, which the caller of `handle` answers with a close of the session |
+ *
+ * A frame whose type has no handler gives
+ * `failure("bad_request", "The type of the frame has no handler.")`. The
+ * table sends no frame: the caller sends the frame of a success to the
+ * session. The table closes no session.
  */
 
-import { failure, success, type Failure, type Outcome, type Unknown } from "../result.ts";
+import { failure, success, unknown, type Failure, type Outcome, type Unknown } from "../result.ts";
 import type { Session } from "./handshake.ts";
 
 /**
@@ -39,6 +58,15 @@ interface SessionLimits {
 
 /** A frame of a session after its parse. */
 type Frame = { type: string; fields: Record<string, unknown> };
+
+/** The handler of a type of frame: it reads the session and the frame and gives the frame of the answer. */
+export type FrameHandler = (session: Session, frame: object) => Promise<Outcome<object>>;
+
+/** The handlers of the types of frames that a session sends. */
+export interface FrameTable {
+  set(type: string, handler: FrameHandler): void;
+  handle(session: Session, frame: object): Promise<Outcome<object>>;
+}
 
 /** The code of a close for a frame that is not valid. */
 const CLOSE_NOT_VALID = 4400;
@@ -133,6 +161,47 @@ export function readFrame(session: Session, message: string | Uint8Array, limits
   const outcome = parseFrame(message, limits);
   if (outcome.kind !== "success") return refused(session, outcome);
   return outcome;
+}
+
+/**
+ * Creates a table of frames with no handler.
+ *
+ * The table holds one handler for each type of frame. A handler that gives a
+ * failure becomes an `error` frame with the reason of the failure as its
+ * code, and a handler that throws becomes an unknown.
+ */
+export function createFrameTable(): FrameTable {
+  const handlers = new Map<string, FrameHandler>();
+  return {
+    set(type: string, handler: FrameHandler): void {
+      handlers.set(type, handler);
+    },
+
+    async handle(session: Session, frame: object): Promise<Outcome<object>> {
+      const type = frameType(frame);
+      const handler = type === null ? undefined : handlers.get(type);
+      if (handler === undefined) {
+        return failure("bad_request", "The type of the frame has no handler.");
+      }
+      let outcome: Outcome<object>;
+      try {
+        outcome = await handler(session, frame);
+      } catch {
+        return unknown("The handler of the frame did not finish.");
+      }
+      if (outcome.kind === "failure") {
+        return success({ type: "error", code: outcome.reason, message: outcome.message });
+      }
+      return outcome;
+    },
+  };
+}
+
+/** The own `type` field of a frame, or `null` if the frame has no such field or its value is not a text. */
+function frameType(frame: object): string | null {
+  if (!Object.hasOwn(frame, "type")) return null;
+  const type = (frame as Record<string, unknown>).type;
+  return typeof type === "string" && type !== "" ? type : null;
 }
 
 /** Closes a session with the code of a failed check and gives the failure of the check. */
