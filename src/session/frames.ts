@@ -1,0 +1,154 @@
+/**
+ * The frames of a session.
+ *
+ * Every frame of a session is a JSON text frame with a `type` field, and a
+ * binary frame is not valid. `parseFrame` checks a frame and gives its type
+ * and its fields. `readFrame` checks a frame that a session sent and closes
+ * the session with the code of the failed check:
+ *
+ * | Check | Code |
+ * | --- | --- |
+ * | the frame is larger than `maxFrameBytes` | 4413 |
+ * | the frame is binary, is not a JSON object with a `type` field, or has an unknown type | 4400 |
+ *
+ * A frame that is larger than 1 MiB does not reach this module: the runtime
+ * closes the session with code 1009 before the gateway reads the frame.
+ *
+ * The module reads the `type` field of a frame and no other field: it tells
+ * nothing about the content of a message, of a commit or of a group event.
+ * `fields` holds the own properties of the frame besides `type`, and a
+ * property of the prototype of an object is not a field of a frame.
+ */
+
+import { failure, success, type Failure, type Outcome, type Unknown } from "../result.ts";
+import type { Session } from "./handshake.ts";
+
+/**
+ * The limits of a session.
+ *
+ * This is the shape of `SessionLimits` of `src/session/limits.ts`
+ * (M1-S2-T03). That module is not a dependency of this card, so the shape is
+ * declared here: a later merge replaces it with an import of that module.
+ */
+interface SessionLimits {
+  maxSessionsPerAccount: number;
+  framesPerMinute: number;
+  maxFrameBytes: number;
+  maxUnsentBytes: number;
+}
+
+/** A frame of a session after its parse. */
+type Frame = { type: string; fields: Record<string, unknown> };
+
+/** The code of a close for a frame that is not valid. */
+const CLOSE_NOT_VALID = 4400;
+/** The code of a close for a frame that is too large. */
+const CLOSE_TOO_LARGE = 4413;
+/** The code of a close for a check that cannot tell whether it succeeded. */
+const CLOSE_INTERNAL = 1011;
+
+/** The types of the frames of a session, in both directions. */
+const FRAME_TYPES: ReadonlySet<string> = new Set([
+  "authenticate",
+  "authenticated",
+  "heartbeat",
+  "heartbeat_ack",
+  "publish",
+  "published",
+  "create_group",
+  "group_created",
+  "commit",
+  "commit_result",
+  "event",
+  "receipt",
+  "group_sync",
+  "commit_invalid",
+  "error",
+]);
+
+/**
+ * Parses the text of a frame of a session.
+ *
+ * The text must be at most `maxFrameBytes` bytes long, and it must be a JSON
+ * object with a `type` field whose value is a known type of frame. The
+ * function gives the type of the frame and its other fields, or the failure
+ * of the first check that failed: `too_large` for a frame above the limit,
+ * and `protocol` for every other frame that is not valid.
+ *
+ * The function closes no session and sends no frame: `readFrame` does that
+ * for a frame that a session sent.
+ */
+export function parseFrame(text: string, limits: SessionLimits): Outcome<{ type: string; fields: Record<string, unknown> }> {
+  if (Buffer.byteLength(text, "utf8") > limits.maxFrameBytes) {
+    return tooLargeFailure();
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return notValid("The frame is not a JSON object with a type field.");
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return notValid("The frame is not a JSON object with a type field.");
+  }
+
+  // The entries of an object are its own enumerable properties: a property
+  // of its prototype is not a field of the frame.
+  const entries = Object.entries(parsed);
+  const type = entries.find(([key]) => key === "type")?.[1];
+  if (typeof type !== "string" || type === "") {
+    return notValid("The frame is not a JSON object with a type field.");
+  }
+  if (!FRAME_TYPES.has(type)) {
+    return notValid("The type of the frame is not known.");
+  }
+
+  // `Object.fromEntries` defines each field as an own property of the
+  // object: a field with the name `__proto__` changes no prototype.
+  const fields: Record<string, unknown> = Object.fromEntries(entries.filter(([key]) => key !== "type"));
+  return success({ type, fields });
+}
+
+/**
+ * Reads a frame that a session sent.
+ *
+ * The message is the frame as the runtime gives it: the text of a text
+ * frame, or the bytes of a binary frame. A frame that fails a check closes
+ * the session with the code of the check, and the function gives the failure
+ * of the check. A closed session stays closed.
+ *
+ * This function is not in the `Gives` of the card M1-S2-T04: `parseFrame`
+ * takes the text of a frame only, so it can neither close a session nor see
+ * that a frame is binary.
+ */
+export function readFrame(session: Session, message: string | Uint8Array, limits: SessionLimits): Outcome<Frame> {
+  const bytes = typeof message === "string" ? Buffer.byteLength(message, "utf8") : message.byteLength;
+  if (bytes > limits.maxFrameBytes) {
+    return refused(session, tooLargeFailure());
+  }
+  if (typeof message !== "string") {
+    return refused(session, notValid("A binary frame is not valid."));
+  }
+  const outcome = parseFrame(message, limits);
+  if (outcome.kind !== "success") return refused(session, outcome);
+  return outcome;
+}
+
+/** Closes a session with the code of a failed check and gives the failure of the check. */
+function refused(session: Session, outcome: Failure | Unknown): Failure | Unknown {
+  if (outcome.kind === "unknown") {
+    session.close(CLOSE_INTERNAL);
+    return outcome;
+  }
+  session.close(outcome.reason === "too_large" ? CLOSE_TOO_LARGE : CLOSE_NOT_VALID);
+  return outcome;
+}
+
+function tooLargeFailure(): Failure {
+  return failure("too_large", "The frame is larger than the limit of a frame of a session.");
+}
+
+function notValid(message: string): Failure {
+  return failure("protocol", message);
+}
