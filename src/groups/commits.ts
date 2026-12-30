@@ -1,5 +1,6 @@
 /**
- * The checks of a commit against its group and the pool of the key packages.
+ * The checks of a commit against its group and the pool of the key packages,
+ * and the acceptance of a commit that passed every check.
  *
  * A commit is the message that changes the members or the keys of a group.
  * The gateway holds no ratchet tree and no key of a group, so it verifies no
@@ -8,9 +9,10 @@
  * signature. This module reads the epoch, the sender and the proposals of a
  * commit and checks each of them against the record of the group and against
  * the key packages that the committer has taken at the time of the commit.
- * It writes nothing: a check that fails leaves the group and the pool as they
- * were, and the card that accepts a commit (M2-S1-T05) writes the record of
- * the group and the state of each key package.
+ * `checkCommit` writes nothing: a check that fails leaves the group and the
+ * pool as they were. `acceptCommit` applies the proposals of a commit that
+ * passed every check: it sets the state of each added key package to `used`
+ * and writes the record of the group with the epoch plus one.
  *
  * ## The `commit` frame
  *
@@ -84,9 +86,45 @@
  *
  * The taken list of the committer is read from the pool at every commit, and
  * the pool keeps no copy of it from an earlier request.
+ *
+ * ## The acceptance of a commit
+ *
+ * `acceptCommit` applies the proposals of a commit that passed every check to
+ * the record of its group and increases the epoch by one. An add proposal
+ * sets the state of its key package to `used` in the pool and appends its
+ * leaf to the members, a remove proposal takes its leaf out of the members,
+ * and an update proposal changes nothing in the record, because the gateway
+ * holds no ratchet tree. The record of the group is written after the key
+ * packages, and a key package that was set to `used` is set back to `taken`
+ * when the record cannot be written: a commit is accepted as a whole or it
+ * leaves the group and the pool as they were.
+ *
+ * A `CommitProposal` names neither the account nor the taker of its key
+ * package, so `acceptCommit` looks for the key package in the taken lists of
+ * the members of the group, over the accounts of the group and, for a service
+ * group, its service. `checkCommit` has checked that the committer, a member
+ * of the group, holds it.
+ *
+ * ## The handler of the `commit` frame
+ *
+ * `commitHandler` gives the `FrameTable` its handler of the type `commit`.
+ * The handler reads the group of the frame, checks the commit with
+ * `checkCommit` and accepts it with `acceptCommit`. A commit for a known
+ * group is answered with a `commit_result` frame: the new epoch of an
+ * accepted commit, or the epoch of the group and the code of the check that
+ * failed. A commit for an unknown group and a malformed frame give a failure,
+ * which the table turns into an `error` frame, and so does a commit whose
+ * acceptance fails after the checks.
+ *
+ * The commits of one group run one after the other, so that the first valid
+ * commit of an epoch wins and a later commit for the same epoch reads the
+ * epoch that the first one wrote. The marking of one key package runs one
+ * after the other as well, so that two commits of two groups cannot both use
+ * a key package that the committer has taken.
  */
 
 import { failure, success, type Outcome } from "../result.ts";
+import type { FrameHandler } from "../session/frames.ts";
 import type { Session } from "../session/handshake.ts";
 import type { GroupRecord, GroupStore } from "./groups.ts";
 import type { KeyPackage, KeyPackagePool } from "./keypackages.ts";
@@ -188,6 +226,172 @@ export async function checkCommit(
     proposals.push({ kind: proposal.kind, leaf: proposal.leaf, keyPackage: proposal.keyPackage });
   }
   return success(proposals);
+}
+
+/**
+ * Applies the proposals of a commit that passed every check to the record of
+ * its group and increases the epoch by one.
+ *
+ * An add proposal sets the state of its key package to `used` in the pool and
+ * appends its leaf to the members, a remove proposal takes its leaf out of
+ * the members, and an update proposal changes nothing in the record. The
+ * proposals are applied in their order. The record of the group is written
+ * after the key packages, and the function gives the record that it wrote.
+ *
+ * A commit is accepted as a whole: when a key package is not in the taken
+ * list of a member of the group any more, or when the pool or the store
+ * cannot be written, the key packages that this call set to `used` are set
+ * back to `taken` and the function gives the failure of the first step that
+ * failed.
+ *
+ * The caller has checked the commit with `checkCommit`, and the record is the
+ * record that the check read. Two calls that use the same key package run one
+ * after the other, so that a key package enters one group only.
+ */
+export async function acceptCommit(
+  groups: GroupStore,
+  pool: KeyPackagePool,
+  record: GroupRecord,
+  proposals: CommitProposal[],
+): Promise<Outcome<GroupRecord>> {
+  let members = [...record.members];
+  const marked: KeyPackage[] = [];
+  for (const proposal of proposals) {
+    if (proposal.kind === "add") {
+      const item = await serialized(markings, proposal.keyPackage ?? "", () => markUsed(pool, record, proposal.keyPackage));
+      if (!item.ok) {
+        await restore(pool, marked);
+        return item;
+      }
+      marked.push(item.value);
+      // A leaf enters the members one time: a commit that names a leaf that
+      // is a member already keeps the list of the members as it is.
+      if (!members.includes(proposal.leaf)) members.push(proposal.leaf);
+    } else if (proposal.kind === "remove") {
+      members = members.filter((member) => member !== proposal.leaf);
+    }
+  }
+
+  const next: GroupRecord = { ...record, epoch: record.epoch + 1, members };
+  const saved = await groups.save(next);
+  if (!saved.ok) {
+    await restore(pool, marked);
+    return saved;
+  }
+  return success(next);
+}
+
+/**
+ * Gives the `FrameTable` its handler of the type `commit`.
+ *
+ * The handler binds the store of the groups and the pool of the key packages.
+ * It reads the group of the `group_id` of the frame, and a commit for a group
+ * that does not exist gives the failure of the store, which the table turns
+ * into an `error` frame. It then checks the commit with `checkCommit` and
+ * accepts it with `acceptCommit`, and the answer is a `commit_result` frame:
+ *
+ * | Outcome | `commit_result` frame |
+ * | --- | --- |
+ * | the commit is accepted | `group_id` and the new `epoch` |
+ * | a check of the commit failed | `group_id`, the `epoch` of the group and the `code` of the failure |
+ * | the frame is malformed, or the acceptance failed | a failure, which becomes an `error` frame |
+ *
+ * The commits of one group run one after the other: the second commit of an
+ * epoch reads the record that the first one wrote.
+ */
+export function commitHandler(groups: GroupStore, pool: KeyPackagePool): FrameHandler {
+  return async (session: Session, frame: object): Promise<Outcome<object>> => {
+    const fields = isRecord(frame) ? frame : {};
+    const groupId = typeof fields.group_id === "string" ? fields.group_id : "";
+    return serialized(commits, groupId, async () => {
+      const known = await groups.read(groupId);
+      if (!known.ok) return known;
+
+      const checked = await checkCommit(groups, pool, session, frame);
+      if (!checked.ok) {
+        if (checked.kind === "failure" && checked.reason !== "protocol") {
+          return success({ type: "commit_result", group_id: known.value.id, epoch: known.value.epoch, code: checked.reason });
+        }
+        return checked;
+      }
+
+      const accepted = await acceptCommit(groups, pool, known.value, checked.value);
+      if (!accepted.ok) return accepted;
+      return success({ type: "commit_result", group_id: accepted.value.id, epoch: accepted.value.epoch });
+    });
+  };
+}
+
+/** The commits of each group that run at this moment, by the identifier of the group. */
+const commits = new Map<string, Promise<void>>();
+
+/** The markings of each key package that run at this moment, by the identifier of the key package. */
+const markings = new Map<string, Promise<void>>();
+
+/**
+ * Runs the operations of one key one after the other.
+ *
+ * The entry of a key stays in the map while an operation of that key runs,
+ * and a later operation waits for the operation before it. An operation that
+ * ends with a failure does not keep the operations behind it from running.
+ */
+function serialized<T>(locks: Map<string, Promise<void>>, key: string, run: () => Promise<Outcome<T>>): Promise<Outcome<T>> {
+  const result = (locks.get(key) ?? Promise.resolve()).then(run);
+  const done = result.then(settled, settled);
+  locks.set(key, done);
+  void done.then(() => {
+    // A later operation has its own entry, which stays until that operation is done.
+    if (locks.get(key) === done) locks.delete(key);
+  });
+  return result;
+}
+
+/** The value of an operation that is done, whatever its result. */
+function settled(): undefined {
+  return undefined;
+}
+
+/**
+ * Sets the state of the key package of an add proposal to `used`.
+ *
+ * The function looks for the key package in the taken lists of the members of
+ * the group, over the accounts of the group and, for a service group, of its
+ * service, and it reads each list from the pool. It gives the key package as
+ * it was in the state `taken`, or the failure of the pool, or
+ * `failure("forbidden", "The key package is not in the taken list of the committer.")`
+ * when no member of the group has taken a key package of that identifier.
+ */
+async function markUsed(pool: KeyPackagePool, record: GroupRecord, id: string | null): Promise<Outcome<KeyPackage>> {
+  if (id !== null) {
+    for (const account of accountsOf(record)) {
+      for (const member of record.members) {
+        const listed = await pool.taken(account, member);
+        if (!listed.ok) return listed;
+        const item = listed.value.find((entry) => entry.id === id);
+        if (item === undefined) continue;
+        const marked = await pool.setState({ ...item, state: "used" });
+        if (!marked.ok) return marked;
+        return success(item);
+      }
+    }
+  }
+  return failure("forbidden", "The key package is not in the taken list of the committer.");
+}
+
+/**
+ * Sets the key packages that an acceptance marked back to the state `taken`.
+ *
+ * The restoration runs under the lock of each key package, like the marking.
+ * A key package that cannot be set back stays in the state `used`, which is
+ * the safe side: a used key package enters no group a second time.
+ */
+async function restore(pool: KeyPackagePool, marked: KeyPackage[]): Promise<void> {
+  for (const item of [...marked].reverse()) {
+    await serialized(markings, item.id, async () => {
+      const restored = await pool.setState(item);
+      return restored.ok ? success(undefined) : restored;
+    });
+  }
 }
 
 /**
