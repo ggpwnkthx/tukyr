@@ -355,7 +355,10 @@ test("PSH-38: a private address gets 400", async () => {
   expect(await deviceIds(gateway, "a1")).toEqual([]);
 
   // One address of a private range is enough, whatever the other addresses are.
-  for (const address of ["10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.1.1", "127.1.2.3", "::1", "fe80::1", "fd00::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "64:ff9b::7f00:1", "2002:7f00:1::"]) {
+  for (const address of [
+    "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.1.1", "127.1.2.3", "::1", "fe80::1", "fd00::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "64:ff9b::7f00:1", "2002:7f00:1::",
+    "0.0.0.0", "100.64.0.1", "192.0.0.1", "198.18.0.1", "224.0.0.1", "240.0.0.1", "255.255.255.255", "::", "ff02::1", "::ffff:100.64.0.1",
+  ]) {
     addresses = [PUBLIC_ADDRESS, address];
     const refused = await register(gateway, "a1", clientDevice("d1", validSubscription()));
     expect(refused.status).toBe(400);
@@ -371,7 +374,21 @@ test("PSH-38: a private address gets 400", async () => {
 
   // The checks of the module give the same answers as the registration.
   const allowlist = config.webpushEndpointAllowlist;
-  for (const address of ["10.0.0.0", "10.255.255.255", "172.16.0.0", "172.31.0.0", "192.168.0.0", "192.168.255.255", "127.0.0.1", "127.255.255.255", "169.254.0.0", "169.254.255.255", "::1", "fe80::", "febf::1", "fc00::", "fdff::1", "::ffff:192.168.0.1", "::127.0.0.1", "0:0:0:0:0:ffff:a9fe:1"]) {
+  for (const address of [
+    "10.0.0.0", "10.255.255.255", "172.16.0.0", "172.31.0.0", "192.168.0.0", "192.168.255.255", "127.0.0.1", "127.255.255.255", "169.254.0.0", "169.254.255.255", "::1", "fe80::", "febf::1", "fc00::", "fdff::1", "::ffff:192.168.0.1", "::127.0.0.1", "0:0:0:0:0:ffff:a9fe:1",
+    // The first and the last address of every range that is not public.
+    "0.0.0.0", "0.255.255.255", // 0.0.0.0/8
+    "100.64.0.0", "100.127.255.255", // 100.64.0.0/10
+    "192.0.0.0", "192.0.0.255", // 192.0.0.0/24
+    "198.18.0.0", "198.19.255.255", // 198.18.0.0/15
+    "224.0.0.0", "239.255.255.255", // 224.0.0.0/4
+    "240.0.0.0", "255.255.255.255", // 240.0.0.0/4
+    "::", "::0.0.0.0", // the unspecified address
+    "ff00::", "ff02::1", "ffff::1", // ff00::/8
+    // The same ranges carried in an IPv6 address.
+    "::ffff:0.0.0.0", "::ffff:100.64.0.1", "::ffff:192.0.0.1", "::ffff:198.18.0.1", "::ffff:224.0.0.1", "::ffff:240.0.0.1", "::ffff:255.255.255.255",
+    "::100.64.0.1", "64:ff9b::6440:1", "64:ff9b:1::6440:1", "2002:6440:1::", "2002:c000:1::", "2002:c612:1::", "2002:e000:1::", "2002:f000:1::", "2002:ffff:ffff::",
+  ]) {
     addresses = [address];
     const checked = await checkEndpointBeforeSend(validSubscription(), allowlist, lookup);
     expect(checked.ok).toBe(false);
@@ -379,7 +396,12 @@ test("PSH-38: a private address gets 400", async () => {
     expect(checked.reason).toBe("blocked");
     expect(checked.message).toBe(BLOCKED);
   }
-  for (const address of ["9.255.255.255", "11.0.0.0", "172.15.255.255", "172.32.0.0", "192.167.255.255", "192.169.0.0", "126.255.255.255", "128.0.0.0", "169.253.255.255", "169.255.0.0", "203.0.113.5", "8.8.8.8", "2606:4700:4700::1111", "2001:db8::1", "::ffff:203.0.113.5", "fe7f::1", "fbff::1"]) {
+  for (const address of [
+    "9.255.255.255", "11.0.0.0", "172.15.255.255", "172.32.0.0", "192.167.255.255", "192.169.0.0", "126.255.255.255", "128.0.0.0", "169.253.255.255", "169.255.0.0", "203.0.113.5", "8.8.8.8", "2606:4700:4700::1111", "2001:db8::1", "::ffff:203.0.113.5", "fe7f::1", "fbff::1",
+    // The addresses beside the ranges that are not public.
+    "1.0.0.0", "100.63.255.255", "100.128.0.0", "192.0.1.0", "198.17.255.255", "198.20.0.0", "223.255.255.255", "feff::1",
+    "::ffff:100.128.0.1", "64:ff9b::cb00:7105", "2002:cb00:7105::",
+  ]) {
     addresses = [address];
     expect((await checkEndpointBeforeSend(validSubscription(), allowlist, lookup)).ok).toBe(true);
   }
@@ -397,6 +419,17 @@ test("PSH-38: a private address gets 400", async () => {
   expect((await register(gateway, "a1", clientDevice("d2", validSubscription()))).status).toBe(400);
   addresses = ["push.test"];
   expect((await register(gateway, "a1", clientDevice("d2", validSubscription()))).status).toBe(400);
+
+  // A lookup that gives no address at all is refused as well.
+  addresses = [];
+  const empty = await register(gateway, "a1", clientDevice("d2", validSubscription()));
+  expect(empty.status).toBe(400);
+  expect(await empty.json()).toEqual({
+    type: "about:blank",
+    title: "Blocked endpoint",
+    status: 400,
+    detail: "The endpoint resolves to no address.",
+  });
   expect(await deviceIds(gateway, "a1")).toEqual(["d1"]);
 
   // The host is checked against the allowlist and its scheme before it is resolved.
@@ -422,7 +455,7 @@ test("PSH-38: a private address gets 400", async () => {
   expect(await checkEndpointBeforeSend(validSubscription(), allowlist, failing)).toEqual(failure("not_found", "The host of the endpoint cannot be resolved."));
   expect(await checkEndpointBeforeSend(validSubscription(), allowlist, unknownLookup)).toEqual(unknown("The resolver does not answer."));
   const noAddress: DnsLookup = async () => success([]);
-  expect((await checkEndpointBeforeSend(validSubscription(), allowlist, noAddress)).ok).toBe(true);
+  expect(await checkEndpointBeforeSend(validSubscription(), allowlist, noAddress)).toEqual(failure("address", "The endpoint resolves to no address."));
   expect(await resolveEndpoint({ ...validSubscription(), endpoint: "push.test/e1" }, lookup)).toEqual(failure("scheme", "The endpoint of the subscription is not an https address."));
 
   // A registration whose host is in the allowlist and cannot be resolved writes nothing and gets status 500.

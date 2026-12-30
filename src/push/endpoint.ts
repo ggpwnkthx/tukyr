@@ -5,8 +5,8 @@
  * to it. The subscription module checks the shape of the subscription, the
  * scheme of the endpoint and the host of the endpoint against the allowlist.
  * This module adds the last part of the check: the host of the endpoint is
- * resolved, and no address to which it resolves may be a private, a loopback
- * or a link-local address. A host can resolve to another address after the
+ * resolved, and no address to which it resolves may be an address of a range
+ * that is not public. A host can resolve to another address after the
  * registration of a device, so the gateway runs the whole check again before
  * each send.
  *
@@ -44,6 +44,9 @@ const BLOCKED = "The endpoint resolves to a private, loopback or link-local addr
 /** The detail of the problem of an endpoint whose host resolves to something that is no IP address. */
 const NOT_AN_ADDRESS = "The endpoint resolves to an address that is not an IP address.";
 
+/** The detail of the problem of an endpoint whose host resolves to no address at all. */
+const NO_ADDRESS = "The endpoint resolves to no address.";
+
 /** The errors of the resolver that tell that the host has no address. */
 const ABSENT_HOST = new Set(["ENOTFOUND", "ENODATA", "EAI_NONAME", "EAI_NODATA"]);
 
@@ -79,8 +82,8 @@ export async function resolveEndpoint(
  *
  * The function runs the whole check: `checkSubscription` checks the shape of
  * the subscription, the scheme of the endpoint and the host against the
- * allowlist, and then `resolveEndpoint` resolves the host. An address that is
- * private, loopback or link-local gives
+ * allowlist, and then `resolveEndpoint` resolves the host. An address of a
+ * range that is not public gives
  * `failure("blocked", "The endpoint resolves to a private, loopback or link-local address.")`,
  * and an answer of the lookup that is no IP address gives
  * `failure("address", "The endpoint resolves to an address that is not an IP address.")`,
@@ -88,8 +91,10 @@ export async function resolveEndpoint(
  *
  * A failure or an unknown of the lookup is the outcome of the check: the
  * gateway sends no request to a host whose addresses it does not know. A
- * lookup that gives no address at all passes the check, because no address of
- * the host is then private, loopback or link-local.
+ * lookup that gives no address at all fails the check as well, with
+ * `failure("address", "The endpoint resolves to no address.")`: a host
+ * without an address is no destination for a request, and the gateway cannot
+ * tell which address a later request to that host would reach.
  *
  * The function checks the endpoint as it is given. It reads no address that an
  * earlier check has resolved, because the host can resolve to another address
@@ -105,6 +110,7 @@ export async function checkEndpointBeforeSend(
 
   const addresses = await resolveEndpoint(subscription, lookup);
   if (!addresses.ok) return addresses;
+  if (addresses.value.length === 0) return failure("address", NO_ADDRESS);
 
   let unreadable = false;
   for (const address of addresses.value) {
@@ -151,13 +157,14 @@ function addressKind(address: string): AddressKind {
   const groups = ipv6Groups(address);
   if (groups === null) return "unknown";
   const [g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0, g7 = 0] = groups;
+  const firstSevenZero = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0;
 
-  // The loopback address `::1`.
-  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 1) {
-    return "blocked";
-  }
+  // The loopback address `::1` and the unspecified address `::`.
+  if (firstSevenZero && (g7 === 1 || g7 === 0)) return "blocked";
   // The link-local addresses `fe80::/10` and the unique local addresses `fc00::/7`.
   if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xfe00) === 0xfc00) return "blocked";
+  // The multicast addresses `ff00::/8`.
+  if ((g0 & 0xff00) === 0xff00) return "blocked";
 
   // An IPv6 address that carries an IPv4 address reaches that IPv4 address,
   // so the check looks at the address that it carries.
@@ -189,19 +196,35 @@ function carriedIpv4(groups: number[]): number | null {
 }
 
 /**
- * Tells whether an IPv4 address is private, loopback or link-local.
+ * Tells whether an IPv4 address belongs to a range that is not public.
  *
- * The ranges are the private ranges of RFC 1918 (`10.0.0.0/8`,
- * `172.16.0.0/12`, `192.168.0.0/16`), the loopback range `127.0.0.0/8` and
- * the link-local range `169.254.0.0/16`.
+ * The ranges are:
+ *
+ * - the private ranges of RFC 1918, the loopback range and the link-local
+ *   range, which the specification names;
+ * - `0.0.0.0/8`, because a connection to an address of that range reaches the
+ *   local host on Linux;
+ * - the shared address space of CGNAT `100.64.0.0/10`, the protocol
+ *   assignments `192.0.0.0/24` and the benchmarking range `198.18.0.0/15`,
+ *   which are no addresses of the public internet;
+ * - the multicast range `224.0.0.0/4` and the reserved range `240.0.0.0/4`
+ *   with the broadcast address `255.255.255.255`, which belong to no host.
+ *
+ * A range is the value of its first address, divided by the size of the range.
  */
 function isBlockedIpv4(value: number): boolean {
   return (
+    Math.floor(value / 0x1000000) === 0 || // 0.0.0.0/8
     Math.floor(value / 0x1000000) === 10 || // 10.0.0.0/8
-    Math.floor(value / 0x100000) === 0xac1 || // 172.16.0.0/12
-    Math.floor(value / 0x10000) === 0xc0a8 || // 192.168.0.0/16
+    Math.floor(value / 0x400000) === 0x191 || // 100.64.0.0/10
     Math.floor(value / 0x1000000) === 127 || // 127.0.0.0/8
-    Math.floor(value / 0x10000) === 0xa9fe // 169.254.0.0/16
+    Math.floor(value / 0x10000) === 0xa9fe || // 169.254.0.0/16
+    Math.floor(value / 0x100000) === 0xac1 || // 172.16.0.0/12
+    Math.floor(value / 0x100) === 0xc00000 || // 192.0.0.0/24
+    Math.floor(value / 0x10000) === 0xc0a8 || // 192.168.0.0/16
+    Math.floor(value / 0x20000) === 0x6309 || // 198.18.0.0/15
+    Math.floor(value / 0x10000000) === 0xe || // 224.0.0.0/4
+    Math.floor(value / 0x10000000) === 0xf // 240.0.0.0/4
   );
 }
 
