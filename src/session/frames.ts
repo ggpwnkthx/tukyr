@@ -38,11 +38,20 @@
  * table sends no frame: the caller sends the frame of a success to the
  * session. The table closes no session.
  *
- * The caller binds the handler of the type `commit` to the store of the
- * groups and the pool of the key packages (M2-S1-T04). The handler answers a
- * commit for a known group with a `commit_result` frame, and it gives a
- * failure for a commit for an unknown group or for a malformed frame, which
- * becomes an `error` frame.
+ * The caller binds the handlers of the groups with `set`:
+ *
+ * | Type | Handler | Answer |
+ * | --- | --- | --- |
+ * | `create_group` | `createGroup` of `src/groups/groups.ts` (M2-S1-T03) | a `group_created` frame |
+ * | `commit` | `commitHandler` of `src/groups/commits.ts` (M2-S1-T05) | a `commit_result` frame for a known group |
+ * | `publish` | `publishHandler` of `src/groups/messages.ts` (M2-S1-T05) | a `published` frame |
+ *
+ * `commitHandler` binds the store of the groups and the pool of the key
+ * packages: it answers a commit for a known group with a `commit_result`
+ * frame, and it gives a failure for a commit for an unknown group or for a
+ * malformed frame, which becomes an `error` frame. `publishHandler` binds the
+ * store of the groups and the record store: it checks the application message
+ * of the frame, stores it and answers a `published` frame.
  */
 
 import { failure, success, unknown, type Failure, type Outcome, type Unknown } from "../result.ts";
