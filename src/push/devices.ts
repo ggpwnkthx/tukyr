@@ -18,6 +18,13 @@
  * device of the other account is removed, so that a failed registration leaves
  * the device of the other account in its account.
  *
+ * A tokenless device is a device of the platform `none`, and it sends no
+ * token. Its record comes from `tokenlessRecord`, which holds no device token,
+ * so its registration looks for no holder of a token: it removes no device of
+ * another account and it replaces no device token of another device. The
+ * platform `none` needs no adapter, and the registration reads no allowlist of
+ * endpoints for it, because a tokenless device has no endpoint.
+ *
  * The module writes no device token to a log and keeps no state of its own.
  * The checks of a web push subscription belong to the subscription module.
  */
@@ -93,19 +100,26 @@ export function registerDevice(
       return problem(500, "Internal Server Error", "The record of the device cannot be read.");
     }
 
-    const record: DeviceRecord = {
-      account,
-      deviceId: registration.deviceId,
-      platform: registration.platform,
-      kind: registration.keyPackages.length > 0 ? CLIENT : NOTIFIER,
-      token: registration.token,
-      keyPackages: registration.keyPackages,
-    };
+    // A device of the platform `none` gets the record that holds no token,
+    // whatever the body of the request carried.
+    const record: DeviceRecord =
+      registration.platform === TOKENLESS_PLATFORM
+        ? tokenlessRecord(account, registration.deviceId)
+        : {
+            account,
+            deviceId: registration.deviceId,
+            platform: registration.platform,
+            kind: registration.keyPackages.length > 0 ? CLIENT : NOTIFIER,
+            token: registration.token,
+            keyPackages: registration.keyPackages,
+          };
     const saved = await store.save(record);
     if (!saved.ok) return problem(500, "Internal Server Error", "The record of the device cannot be written.");
 
-    if (registration.token !== null) {
-      const holders = await store.byToken(registration.token);
+    // Only a record that holds a token can take a token from a device of
+    // another account. A tokenless record is never looked up by a token.
+    if (record.token !== null) {
+      const holders = await store.byToken(record.token);
       if (!holders.ok) return problem(500, "Internal Server Error", "The devices of a token cannot be read.");
       for (const holder of holders.value) {
         if (holder.account === account) continue;
@@ -119,6 +133,25 @@ export function registerDevice(
     }
 
     return deviceAnswer(known.ok ? 200 : 201, record.kind, record.deviceId);
+  });
+}
+
+/**
+ * The record of a tokenless device of an account.
+ *
+ * The record has the platform `none`, the kind `notifier`, no device token
+ * and no key package. The record is frozen: its `token` is `null` and no
+ * caller can fill a device token into it afterwards, so a tokenless device
+ * stays a device that no token matches and that no push notification reaches.
+ */
+export function tokenlessRecord(account: string, deviceId: string): DeviceRecord {
+  return Object.freeze<DeviceRecord>({
+    account,
+    deviceId,
+    platform: TOKENLESS_PLATFORM,
+    kind: NOTIFIER,
+    token: null,
+    keyPackages: [],
   });
 }
 
