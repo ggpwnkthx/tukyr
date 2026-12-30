@@ -24,7 +24,9 @@
  * `signature_key` is the base64url of the 32 raw bytes of the Ed25519 public
  * key of the leaf. `credential` is a connection token that binds the identity
  * of the member to that key: its `cnf.jkt` is the RFC 7638 thumbprint of the
- * key, and its subject is the account of the member.
+ * key, and its subject is the account of the member. The credential is a
+ * document and not a request: it carries no proof of possession, and the
+ * route verifies it with the check of the connection token alone.
  *
  * The signature covers the UTF-8 bytes of the JSON text of the key package
  * without its `signature` member, with the members in the order of the table
@@ -209,8 +211,20 @@ export function openKeyPackagePool(records: RecordStore): KeyPackagePool {
  * device holds. A key package that passes every check is stored in the state
  * `available` without a taker, and the answer has status 201 and an empty
  * body.
+ *
+ * `check` checks the connection token of the caller of the request, which is
+ * a bound check when the gateway wires one. `credentialCheck` checks the
+ * credential of the leaf of the key package: it is the check of the
+ * connection token alone, because a credential is a token as a document and
+ * comes with no proof of possession. Without the argument the route takes the
+ * credential with `check`.
  */
-export function serviceKeyPackages(router: Router, pool: KeyPackagePool, check: TokenCheck): void {
+export function serviceKeyPackages(
+  router: Router,
+  pool: KeyPackagePool,
+  check: TokenCheck,
+  credentialCheck: TokenCheck = check,
+): void {
   router.add("POST", "/v1/services/{service}/key-packages", async (request: Request): Promise<Response> => {
     const caller = await check(request);
     if (!caller.ok) return problem(401, "Unauthorized", "The connection token is absent or not valid.");
@@ -229,7 +243,7 @@ export function serviceKeyPackages(router: Router, pool: KeyPackagePool, check: 
       return problem(400, "Invalid key package", "The signature of the key package is not valid.");
     }
 
-    const credential = await check(credentialRequest(request.url, published.leaf.credential));
+    const credential = await credentialCheck(credentialRequest(request.url, published.leaf.credential));
     if (!credential.ok || credential.value.jkt !== (await thumbprint(published.leaf.signatureKey))) {
       return problem(403, "Unbound credential", "The credential of the leaf does not bind the signature key.");
     }
@@ -306,6 +320,9 @@ export function takeKeyPackage(
  * token may read the directory of every account and take a key package of
  * every account, because a member adds the device of another account to a
  * conversation group.
+ *
+ * `check` checks the connection token of the caller of each request, which is
+ * a bound check when the gateway wires one.
  *
  * The directory answers the key packages of the account that are in the state
  * `available`, read from the pool at the time of the request.

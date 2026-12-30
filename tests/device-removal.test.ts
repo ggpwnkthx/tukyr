@@ -291,8 +291,8 @@ function recordingSocket(): RecordingSocket {
  * Opens a session of a device of an account and keeps it in the registry.
  *
  * The session goes through `acceptSession` and `authenticateSession` with the
- * connection token of the account, and its socket records what it sends and
- * how it closes.
+ * connection token of the account and a proof of possession for the upgrade
+ * request, and its socket records what it sends and how it closes.
  */
 async function openSession(gateway: Gateway, account: string, deviceId: string): Promise<OpenSession> {
   const request = new Request(CONNECT_URL, { headers: { upgrade: "websocket", "sec-websocket-key": WEBSOCKET_KEY } });
@@ -303,7 +303,7 @@ async function openSession(gateway: Gateway, account: string, deviceId: string):
   attachSocket(session, socket);
   const authenticated = await authenticateSession(
     session,
-    { type: "authenticate", token: tokenOf(account), device_id: deviceId },
+    { type: "authenticate", token: tokenOf(account), device_id: deviceId, proof: await proofOf(account, "GET", CONNECT_URL) },
     config,
     keys,
     clock,

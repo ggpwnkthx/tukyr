@@ -22,10 +22,11 @@ import { openRecordStore } from "../src/store/records.ts";
 import { openRevocationStore, type RevocationStore } from "../src/store/revocations.ts";
 import { createTestEnv, TEST_DATA_KEY, type TestEnv } from "./fixtures/env.ts";
 import { createTestIssuer, type TestIssuer } from "./fixtures/issuer.ts";
+import { createMemberKey, type MemberKey } from "./fixtures/member.ts";
 
 const NOW = 1_700_000_000;
-const THUMBPRINT = "c2h0dW1wcmludC1vZi10aGUta2V5LW9mLXRoZS1tZW1iZXI";
 const GATEWAY = "https://gateway.test";
+const CONNECT_URL = `${GATEWAY}/v1/connect`;
 
 /** The key of the upgrade requests of the tests. */
 const WEBSOCKET_KEY = "dGhlLWtleS1vZi10aGUtdGVzdHM=";
@@ -86,6 +87,7 @@ let clock: ManualClock;
 let issuer: TestIssuer;
 let keys: IssuerKeys;
 let gateway: Gateway;
+let member: MemberKey;
 const opened: Gateway[] = [];
 
 beforeEach(async () => {
@@ -94,6 +96,7 @@ beforeEach(async () => {
   const readiness: Readiness = { alive: true, ready: false, issuerReadable: false };
   keys = createIssuerKeys(issuer.url, fetch, clock, readiness);
   expect((await keys.refresh()).ok).toBe(true);
+  member = await createMemberKey();
   gateway = await openGateway();
 });
 
@@ -146,14 +149,14 @@ async function openGateway(overrides: Record<string, string | undefined> = {}): 
   return each;
 }
 
-/** The claims of a valid token of account `a1`. */
+/** The claims of a valid token of account `a1`, which is bound to the key of the member. */
 function validClaims(overrides: Record<string, unknown> = {}): Record<string, unknown> {
-  return { sub: "a1", aud: "tukyr", scope: "tukyr", cnf: { jkt: THUMBPRINT }, ...overrides };
+  return { sub: "a1", aud: "tukyr", scope: "tukyr", cnf: { jkt: member.thumbprint }, ...overrides };
 }
 
 /** The claims that a checked token of a subject gives. */
 function claimsOf(subject: string, lifetimeSeconds = 3600): TokenClaims {
-  return { subject, audience: "tukyr", scopes: ["tukyr"], expiresAt: clock.now() + lifetimeSeconds, notBefore: clock.now(), jkt: THUMBPRINT };
+  return { subject, audience: "tukyr", scopes: ["tukyr"], expiresAt: clock.now() + lifetimeSeconds, notBefore: clock.now(), jkt: member.thumbprint };
 }
 
 /** An upgrade request to the gateway on an encrypted connection. */
@@ -229,9 +232,15 @@ function read(target: TestSession | Session, frame: object): Promise<Outcome<Ses
   return readSessionFrame(session, JSON.stringify(frame));
 }
 
+/** An `authenticate` frame with a valid proof of possession for its connection token. */
+async function authenticateFrame(fields: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const token = typeof fields.token === "string" ? fields.token : "";
+  return { type: "authenticate", ...fields, proof: await member.proof({ method: "GET", url: CONNECT_URL, token }, clock) };
+}
+
 /** Reads an `authenticate` frame on a session, as the route of the gateway reads it. */
-function authenticate(target: TestSession, fields: Record<string, unknown>): Promise<Outcome<Session>> {
-  return read(target, { type: "authenticate", ...fields });
+async function authenticate(target: TestSession, fields: Record<string, unknown>): Promise<Outcome<Session>> {
+  return read(target, await authenticateFrame(fields));
 }
 
 /** Opens a session of the client device `d1` of the account `a1` through the route of the gateway. */
@@ -507,7 +516,7 @@ test("SES-39: unsent data above 1 MiB closes the session", async () => {
 
   // The frames of a session that waits for its socket are unsent data too.
   const pending = await acceptedSession();
-  expectSession(await read(pending, { type: "authenticate", token: await issuer.token(validClaims()), device_id: "d1" }));
+  expectSession(await read(pending, await authenticateFrame({ token: await issuer.token(validClaims()), device_id: "d1" })));
   for (let index = 0; index < 10; index++) {
     pending.send({ type: "event", event_id: "e", data: "x".repeat(100_000) });
   }
