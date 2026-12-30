@@ -30,6 +30,10 @@ const CALLBACK_PATH = "/auth/callback";
 /** The number of seconds a sign-in request waits for its callback. */
 const SIGNIN_REQUEST_SECONDS = 600;
 
+/** The paths of the metadata and of the keys of the test issuer. */
+const AUTHORIZATION_SERVER_PATH = "/.well-known/oauth-authorization-server";
+const KEYS_PATH = "/keys.json";
+
 /** A clock that only a test moves. */
 interface ManualClock extends Clock {
   advance(seconds: number): void;
@@ -130,6 +134,8 @@ let pending: Map<string, SigninRequest>;
 let sessions: SigninSession[];
 let router: Router;
 let tokenRequests: RecordedTokenRequest[];
+/** The paths of the issuer that the sign-in read, without the token endpoint. */
+let issuerReads: string[];
 /** Tells whether the test token endpoint binds its connection token to the key of the proof. */
 let bindsToken: boolean;
 
@@ -151,13 +157,17 @@ beforeEach(async () => {
   pending = new Map();
   sessions = [];
   tokenRequests = [];
+  issuerReads = [];
   bindsToken = true;
 
   // The token endpoint is a test endpoint that records its request. Every
   // other address, the metadata of the issuer and its keys, is the test issuer.
   const fetchFn = ((input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : input.toString());
-    if (url.href !== config.oidcTokenEndpoint) return fetch(input, init);
+    if (url.href !== config.oidcTokenEndpoint) {
+      issuerReads.push(url.pathname);
+      return fetch(input, init);
+    }
     const recorded: RecordedTokenRequest = {
       url: url.href,
       method: init?.method ?? "GET",
@@ -269,7 +279,7 @@ async function startSigninRequest(): Promise<StartedSignin> {
 async function signIn(): Promise<FinishedSignin> {
   const started = await startSigninRequest();
   const answer = await router.handle(callbackRequest(started.request.state));
-  const session = sessions[0];
+  const session = sessions[sessions.length - 1];
   if (session === undefined) throw new Error("The sign-in created no session.");
   return { answer, session, request: started.request };
 }
@@ -280,6 +290,10 @@ test("WEB-7: the login path redirects to the issuer", async () => {
   expect(answer.status).toBe(302);
   const location = new URL(answer.headers.get("location") ?? "about:blank");
   expect(`${location.origin}${location.pathname}`).toBe(`${issuer.url}/authorize`);
+
+  // The request is an authorization code request for the configured scope.
+  expect(location.searchParams.get("response_type")).toBe("code");
+  expect(location.searchParams.get("scope")).toBe(config.oidcScope);
 
   // The redirect sets no cookie: the session starts at the callback.
   expect(answer.headers.get("set-cookie")).toBeNull();
@@ -296,8 +310,12 @@ test("WEB-8: the redirect carries its six parameters", async () => {
     "code_challenge_method",
     "nonce",
     "redirect_uri",
+    "response_type",
+    "scope",
     "state",
   ]);
+  expect(query.get("response_type")).toBe("code");
+  expect(query.get("scope")).toBe(config.oidcScope);
   expect(query.get("client_id")).toBe(config.oidcClientId);
   expect(query.get("redirect_uri")).toBe(CALLBACK);
   expect(query.get("code_challenge_method")).toBe("S256");
@@ -320,7 +338,15 @@ test("WEB-8: the redirect carries its six parameters", async () => {
   expect(second.request.state).not.toBe(first.request.state);
   expect(second.request.nonce).not.toBe(first.request.nonce);
   expect(second.request.verifier).not.toBe(first.request.verifier);
-  expect(pending.size).toBe(2);
+
+  // A gateway without a configured scope sends no scope, and it sends the
+  // response type.
+  const withoutScope = startSignin({ ...config, oidcScope: "" }, clock, keys, pending);
+  if (!withoutScope.ok) throw new Error("The sign-in did not start.");
+  const location = new URL(withoutScope.value.headers.get("location") ?? "about:blank");
+  expect(location.searchParams.get("response_type")).toBe("code");
+  expect(location.searchParams.has("scope")).toBe(false);
+  expect(pending.size).toBe(3);
 });
 
 test("WEB-9 WEB-11: the token request carries the verifier and a proof", async () => {
@@ -428,6 +454,26 @@ test("WEB-12: a token without a binding creates no session", async () => {
   expect(sessions).toHaveLength(0);
   expect(tokenRequests).toHaveLength(1);
   expect(pending.size).toBe(0);
+});
+
+test("WEB-12: a second sign-in reads the keys of the issuer one time", async () => {
+  const first = await signIn();
+  expect(first.answer.status).toBe(303);
+  expect(sessions).toHaveLength(1);
+  expect(tokenRequests).toHaveLength(1);
+  expect(issuerReads.filter((path) => path === AUTHORIZATION_SERVER_PATH)).toHaveLength(1);
+  expect(issuerReads.filter((path) => path === KEYS_PATH)).toHaveLength(1);
+
+  const second = await signIn();
+  expect(second.answer.status).toBe(303);
+  expect(sessions).toHaveLength(2);
+  expect(second.session.id).not.toBe(first.session.id);
+
+  // The second sign-in sends its own token request and reads neither the
+  // metadata of the issuer nor its keys again.
+  expect(tokenRequests).toHaveLength(2);
+  expect(issuerReads.filter((path) => path === AUTHORIZATION_SERVER_PATH)).toHaveLength(1);
+  expect(issuerReads.filter((path) => path === KEYS_PATH)).toHaveLength(1);
 });
 
 test("WEB-13: the cookie has its four attributes", async () => {

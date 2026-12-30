@@ -5,7 +5,9 @@
  * `startSignin` answers a redirect to the authorization endpoint of the issuer.
  * The redirect carries the six parameters `client_id`, `redirect_uri`, `state`,
  * `nonce`, `code_challenge` and `code_challenge_method` with the value `S256`
- * (WEB-7, WEB-8).
+ * (WEB-7, WEB-8). It carries `response_type` with the value `code`, which every
+ * authorization endpoint requires, and `scope` with the configured scope, which
+ * the token needs for `verifyToken`.
  *
  * `startSignin` keeps the `SigninRequest` in the map `pending` for 600 seconds.
  * The code verifier stays in that map, and it leaves the gateway only in the
@@ -31,11 +33,15 @@
  * issuer binds the connection token to the thumbprint of its public key. The
  * key pair is the same for the request of `/auth/login` and for its callback.
  *
- * This module writes nothing to a file and to no log, and it keeps no state
- * besides the maps that the caller passes to it.
+ * The keys of the issuer for `verifyToken` come from one client per issuer and
+ * per fetch function, so that the callbacks after the first one read neither
+ * the metadata of the issuer nor its keys again.
+ *
+ * This module writes nothing to a file and to no log. It keeps no state besides
+ * the maps that the caller passes to it and the clients of the issuer keys.
  */
 
-import { createIssuerKeys } from "../auth/issuer.ts";
+import { createIssuerKeys, type IssuerKeys } from "../auth/issuer.ts";
 import { verifyToken } from "../auth/tokens.ts";
 import type { Clock } from "../clock.ts";
 import type { Config } from "../config.ts";
@@ -87,13 +93,22 @@ const PROBLEMS: Record<string, { status: number; title: string }> = {
 };
 
 /**
- * The readiness of the read of the issuer keys of one sign-in.
+ * The readiness of the client of the issuer keys of the sign-in.
  *
  * The sign-in reads the keys of the issuer for its own check of the connection
  * token. That read tells nothing about the keys that the gateway keeps for the
  * sessions of its members, so it does not change the readiness of the process.
  */
 const SIGNIN_READINESS: Readiness = { alive: false, ready: false, issuerReadable: false };
+
+/**
+ * The clients of the keys of an issuer, by the address of the issuer, for each
+ * fetch function.
+ *
+ * A client holds the keys of its last successful read. The entry of a fetch
+ * function goes when nothing refers to that function any more.
+ */
+const issuerClients = new WeakMap<typeof fetch, Map<string, IssuerKeys>>();
 
 const MESSAGES = {
   not_configured: "The gateway has no configuration for the sign-in.",
@@ -111,6 +126,9 @@ const MESSAGES = {
  * The `SigninRequest` is kept in `pending` under its `state`. An entry that is
  * 600 seconds old or older is removed from `pending` and cannot be used. The
  * verifier of the code challenge stays in `pending` and is in no answer.
+ *
+ * The query of the redirect holds `response_type` with the value `code`, and it
+ * holds `scope` with the configured scope if that setting is not empty.
  *
  * The outcome is a failure with the reason `not_configured` if the gateway has
  * no client identifier, no authorization endpoint, no token endpoint or no
@@ -141,6 +159,8 @@ export function startSignin(
   url.searchParams.set("nonce", nonce);
   url.searchParams.set("code_challenge", codeChallenge(verifier));
   url.searchParams.set("code_challenge_method", "S256");
+  url.searchParams.set("response_type", "code");
+  if (config.oidcScope !== "") url.searchParams.set("scope", config.oidcScope);
   return success(new Response(null, { status: 302, headers: { location: url.href } }));
 }
 
@@ -154,7 +174,9 @@ export function startSignin(
  *
  * The token request is one `POST` request to the token endpoint, and a failed
  * request is not repeated. The connection token of the answer goes through
- * `verifyToken` with the keys of the issuer.
+ * `verifyToken` with the keys of the issuer. The client of those keys is created
+ * at the first callback and is kept, so that the callbacks that follow read no
+ * key again.
  *
  * The outcome is a success with the `SigninSession` of the account, or a
  * failure with one of these reasons:
@@ -229,12 +251,7 @@ export async function finishSignin(
   const token = await readToken(response);
   if (token === null) return refused("token_request");
 
-  const claims = await verifyToken(
-    token,
-    config,
-    createIssuerKeys(config.oidcIssuer, fetchFn, clock, SIGNIN_READINESS),
-    clock,
-  );
+  const claims = await verifyToken(token, config, issuerKeys(config.oidcIssuer, fetchFn, clock), clock);
   if (!claims.ok) {
     if (claims.kind === "unknown") return unknown(claims.cause);
     if (claims.reason === "unbound") return refused("unbound_token");
@@ -312,6 +329,27 @@ export function signinAnswer(outcome: Outcome<SigninSession>): Response {
     return problem(500, "Internal Server Error", "The gateway could not finish the sign-in.");
   }
   return problem(answer.status, answer.title, outcome.message);
+}
+
+/**
+ * The client of the keys of an issuer for a fetch function.
+ *
+ * The client of an issuer is created at its first callback and is kept for the
+ * callbacks that follow, so that they reuse the keys of its last read. The
+ * client keeps the clock of its first callback.
+ */
+function issuerKeys(issuer: string, fetchFn: typeof fetch, clock: Clock): IssuerKeys {
+  let clients = issuerClients.get(fetchFn);
+  if (clients === undefined) {
+    clients = new Map();
+    issuerClients.set(fetchFn, clients);
+  }
+  let client = clients.get(issuer);
+  if (client === undefined) {
+    client = createIssuerKeys(issuer, fetchFn, clock, SIGNIN_READINESS);
+    clients.set(issuer, client);
+  }
+  return client;
 }
 
 /** The failure of a reason of `MESSAGES`. */
