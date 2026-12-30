@@ -40,6 +40,12 @@
  * of a device. A removal names the device of the account of its connection
  * token: a device of another account is unknown to it.
  *
+ * A device of the platform `webpush` sends a web push subscription as its
+ * token. The registration parses the subscription, checks it against the
+ * allowlist of endpoints of the configuration and stores the token that the
+ * subscription module gives. A subscription that fails a check gets status
+ * 400 and writes nothing.
+ *
  * The module writes no device token to a log. It keeps one piece of state of
  * its own: the registrations and the removals of one device identifier take
  * their turn, so that two requests of two accounts for one identifier cannot
@@ -54,6 +60,12 @@ import type { Config } from "../config.ts";
 import { problem } from "../http/answers.ts";
 import type { Router } from "../http/router.ts";
 import { removePendingEventsOfDevice } from "../messaging/queue.ts";
+import {
+  checkSubscription,
+  matchDeviceBySubscription,
+  parseSubscription,
+  subscriptionToken,
+} from "./subscription.ts";
 import { failure, success, type Failure, type Outcome } from "../result.ts";
 import { closeSessionsOfDevice, type SessionRegistry } from "../session/registry.ts";
 import type { DeviceRecord, DeviceStore } from "../store/devices.ts";
@@ -72,6 +84,9 @@ const PLATFORMS = new Set(["apns", "fcm", "webpush", "none"]);
 
 /** The platform of a device that sends no token and needs no adapter. */
 const TOKENLESS_PLATFORM = "none";
+
+/** The platform of a device whose token is a web push subscription. */
+const WEBPUSH_PLATFORM = "webpush";
 
 /** The kind of a device that holds key packages. */
 const CLIENT = "client";
@@ -97,9 +112,10 @@ const turns = new Map<string, Promise<void>>();
  *
  * A request without a valid connection token or without a valid proof of
  * possession gets status 401. A body whose device identifier, platform or
- * token is not valid, and a platform without a configured adapter, get status
- * 400. A device identifier that is registered to another account gets status
- * 409. A record that cannot be read or written gets status 500.
+ * token is not valid, a platform without a configured adapter and a web push
+ * subscription that fails a check get status 400. A device identifier that is
+ * registered to another account gets status 409. A record that cannot be read
+ * or written gets status 500.
  */
 export function registerDevice(
   router: Router,
@@ -127,10 +143,23 @@ export function registerDevice(
       return problem(400, "Bad Request", "The platform of the device has no configured adapter.");
     }
 
+    // A web push device is checked and gets its token before anything is
+    // written: the registration of such a device stores the token that the
+    // subscription module gives, and a subscription that fails a check gets
+    // status 400.
+    let token = registration.token;
+    if (registration.platform === WEBPUSH_PLATFORM) {
+      const checked = checkWebPushToken(token, config.webpushEndpointAllowlist);
+      if (!checked.ok) {
+        return problem(400, "Invalid subscription", checked.kind === "failure" ? checked.message : checked.cause);
+      }
+      token = checked.value;
+    }
+
     const account = claims.value.subject;
     // The registrations of one device identifier take their turn, so that two
     // requests of two accounts for one identifier cannot both pass the check.
-    return inTurn(registration.deviceId, () => registerKnownDevice(account, registration, store, records));
+    return inTurn(registration.deviceId, () => registerKnownDevice(account, registration, token, store, records));
   });
 }
 
@@ -143,10 +172,14 @@ export function registerDevice(
  * 409 before anything is written. Then the registration reads the record of
  * the device, writes the new record, and removes the devices of other accounts
  * that hold the token of the new record.
+ *
+ * The token is the token of the registration, or the token that the checks of
+ * a web push subscription gave.
  */
 async function registerKnownDevice(
   account: string,
   registration: DeviceRegistration,
+  token: string | null,
   store: DeviceStore,
   records: RecordStore,
 ): Promise<Response> {
@@ -174,7 +207,7 @@ async function registerKnownDevice(
           deviceId: registration.deviceId,
           platform: registration.platform,
           kind: registration.keyPackages.length > 0 ? CLIENT : NOTIFIER,
-          token: registration.token,
+          token,
           keyPackages: registration.keyPackages,
         };
   const saved = await store.save(record);
@@ -183,10 +216,18 @@ async function registerKnownDevice(
   // Only a record that holds a token can take a token from a device of
   // another account. A tokenless record is never looked up by a token.
   if (record.token !== null) {
-    const holders = await store.byToken(record.token);
-    if (!holders.ok) return problem(500, "Internal Server Error", "The devices of a token cannot be read.");
-    for (const holder of holders.value) {
-      if (holder.account === account) continue;
+    // The token of a web push device is a subscription, which the subscription
+    // module matches; the token of another platform is matched by the store.
+    // One holder is removed at a time, until no device of another account
+    // holds the token.
+    for (;;) {
+      const matched =
+        record.platform === WEBPUSH_PLATFORM
+          ? await matchDeviceBySubscription(store, record.token, account)
+          : await firstHolderOfOtherAccount(store, record.token, account);
+      if (!matched.ok) return problem(500, "Internal Server Error", "The devices of a token cannot be read.");
+      const holder = matched.value;
+      if (holder === null) break;
       const removed = await store.remove(deviceKey(holder.account, holder.deviceId));
       if (!removed.ok) return problem(500, "Internal Server Error", "A device of another account cannot be removed.");
       const events = await removePendingEventsOfDevice(records, holder.account, holder.deviceId);
@@ -197,6 +238,38 @@ async function registerKnownDevice(
   }
 
   return deviceAnswer(known.ok ? 200 : 201, record.kind, record.deviceId);
+}
+
+/**
+ * Checks the token of a registration of the platform `webpush` and gives the
+ * device token that the gateway stores.
+ *
+ * The token of such a registration is the JSON text of a web push
+ * subscription. The message of a failure is the detail of the problem of the
+ * answer: a token that is not a subscription, and a subscription that fails a
+ * check, get status 400.
+ */
+function checkWebPushToken(token: string | null, allowlist: string[]): Outcome<string> {
+  if (token === null) return failure("invalid", "The registration of a web push device has no token.");
+  const subscription = parseSubscription(token);
+  if (!subscription.ok) return subscription;
+  const checked = checkSubscription(subscription.value, allowlist);
+  if (!checked.ok) return checked;
+  return success(subscriptionToken(subscription.value));
+}
+
+/**
+ * Gives the first device of another account that holds the token, or `null`
+ * when no device of another account holds it.
+ */
+async function firstHolderOfOtherAccount(
+  store: DeviceStore,
+  token: string,
+  account: string,
+): Promise<Outcome<DeviceRecord | null>> {
+  const holders = await store.byToken(token);
+  if (!holders.ok) return holders;
+  return success(holders.value.find((holder) => holder.account !== account) ?? null);
 }
 
 /**
