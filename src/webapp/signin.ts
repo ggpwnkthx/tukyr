@@ -27,7 +27,20 @@
  *
  * `signinAnswer` is the answer of `/auth/callback`: a redirect to `/` that
  * sets the cookie `__Host-session` with the identifier of the session, or the
- * problem document of a failure (WEB-13).
+ * problem document of a failure (WEB-13). A failed token request is no
+ * problem document: the answer redirects the person to `/?signin=failed` and
+ * creates no session (WEB-16, WEB-17).
+ *
+ * A gateway process keeps its sessions in a `SigninSessions`, which
+ * `openSigninSessions` creates. The sessions stay in the memory of the
+ * process: they go to no file and to no log, so a restart ends every sign-in
+ * (GTW-20). `endSignin` answers `POST /auth/logout`: it removes the session
+ * of the cookie and sets a cookie that deletes `__Host-session` (WEB-15).
+ *
+ * `pageHint` tells the page of `/` whether the request has a session and
+ * whether the token request failed (WEB-21, WEB-22). The page reads the hint
+ * from the answer of `/`; the header comment of `src/webapp/files.ts` tells
+ * how.
  *
  * The key pair of the sign-in is the key of the proof of possession, and the
  * issuer binds the connection token to the thumbprint of its public key. The
@@ -39,6 +52,8 @@
  *
  * This module writes nothing to a file and to no log. It keeps no state besides
  * the maps that the caller passes to it and the clients of the issuer keys.
+ * `openSigninSessions` creates one map for the caller and holds no reference
+ * to it.
  */
 
 import { createIssuerKeys, type IssuerKeys } from "../auth/issuer.ts";
@@ -73,6 +88,18 @@ const SIGNIN_REQUEST_SECONDS = 600;
 /** The name of the cookie of a sign-in session. */
 const SESSION_COOKIE = "__Host-session";
 
+/** The path of the page that tells the person that the token request failed. */
+const SIGNIN_FAILED_PATH = "/?signin=failed";
+
+/** The value of the query parameter `signin` of a failed token request. */
+const SIGNIN_FAILED = "failed";
+
+/** The attributes of the cookie of a sign-in session. */
+const SESSION_COOKIE_ATTRIBUTES = "Path=/; Secure; HttpOnly; SameSite=Lax";
+
+/** The date at which a cookie that deletes a cookie expires. */
+const COOKIE_EPOCH = "Thu, 01 Jan 1970 00:00:00 GMT";
+
 /** The algorithm of the proof of possession of the sign-in. */
 const PROOF_ALGORITHM = { name: "ECDSA", namedCurve: "P-256" } as const;
 
@@ -88,7 +115,6 @@ const PROBLEMS: Record<string, { status: number; title: string }> = {
   invalid_callback: { status: 400, title: "Invalid callback" },
   unbound_token: { status: 401, title: "Unbound token" },
   invalid_token: { status: 401, title: "Invalid token" },
-  token_request: { status: 502, title: "Bad Gateway" },
   not_configured: { status: 503, title: "Sign-in unavailable" },
 };
 
@@ -311,24 +337,126 @@ export async function signinProof(
  * identifier of the session and with the attributes `Secure`, `HttpOnly`,
  * `SameSite=Lax` and `Path=/`. The cookie holds no token.
  *
- * A failure is a problem document with the status and the title of its reason:
- * `400 Invalid state`, `400 Invalid callback`, `401 Unbound token`,
- * `401 Invalid token`, `502 Bad Gateway` or `503 Sign-in unavailable`. A
- * failure of another reason, and an `unknown` outcome, give the status 500.
+ * A failure of the reason `token_request` is the failed token request of
+ * WEB-17: the answer is a redirect to `/?signin=failed` that sets no cookie
+ * and creates no session, whatever the answer of the token endpoint was.
+ *
+ * Every other failure is a problem document with the status and the title of
+ * its reason: `400 Invalid state`, `400 Invalid callback`, `401 Unbound token`,
+ * `401 Invalid token` or `503 Sign-in unavailable`. A failure of another
+ * reason, and an `unknown` outcome, give the status 500.
  */
 export function signinAnswer(outcome: Outcome<SigninSession>): Response {
   if (outcome.ok) {
-    const cookie = `${SESSION_COOKIE}=${outcome.value.id}; Path=/; Secure; HttpOnly; SameSite=Lax`;
+    const cookie = `${SESSION_COOKIE}=${outcome.value.id}; ${SESSION_COOKIE_ATTRIBUTES}`;
     return new Response(null, { status: 303, headers: { location: "/", "set-cookie": cookie } });
   }
   if (outcome.kind === "unknown") {
     return problem(500, "Internal Server Error", "The gateway could not finish the sign-in.");
+  }
+  if (outcome.reason === "token_request") {
+    return new Response(null, { status: 303, headers: { location: SIGNIN_FAILED_PATH } });
   }
   const answer = PROBLEMS[outcome.reason];
   if (answer === undefined) {
     return problem(500, "Internal Server Error", "The gateway could not finish the sign-in.");
   }
   return problem(answer.status, answer.title, outcome.message);
+}
+
+/**
+ * The sign-in sessions of a gateway process.
+ *
+ * A session is kept under its identifier, and the cookie of a browser holds
+ * that identifier and no token. A session stays in the sessions until
+ * `endSignin` removes it or the process ends, so a restart ends every sign-in
+ * (GTW-20).
+ */
+export interface SigninSessions {
+  add(session: SigninSession): void;
+  get(id: string): SigninSession | null;
+  remove(id: string): void;
+  size(): number;
+}
+
+/**
+ * What the gateway tells the page at `/`.
+ *
+ * The hint holds no connection token and no identifier of a session, because
+ * the page never receives one (WEB-14, WEB-21, WEB-22).
+ */
+export interface PageHint {
+  signedIn: boolean;
+  failed: boolean;
+}
+
+/**
+ * Creates the sign-in sessions of a gateway process.
+ *
+ * The sessions are kept in memory: the store writes nothing to a file and to
+ * no log, and the data directory of the gateway holds no session. The caller
+ * keeps the returned store, and a new call gives new sessions that know
+ * nothing of the sessions of an earlier call.
+ */
+export function openSigninSessions(): SigninSessions {
+  const sessions = new Map<string, SigninSession>();
+  return {
+    add(session: SigninSession): void {
+      sessions.set(session.id, session);
+    },
+    get(id: string): SigninSession | null {
+      return sessions.get(id) ?? null;
+    },
+    remove(id: string): void {
+      sessions.delete(id);
+    },
+    size(): number {
+      return sessions.size;
+    },
+  };
+}
+
+/**
+ * Ends the sign-in of the request: the answer of `POST /auth/logout`.
+ *
+ * The session that the cookie `__Host-session` of the request names is removed
+ * from `sessions`. The answer is a redirect to `/` that sets a cookie which
+ * deletes `__Host-session`: its value is empty, its `Max-Age` is `0` and its
+ * `Expires` is in the past, and it has the attributes `Secure`, `HttpOnly`,
+ * `SameSite=Lax` and `Path=/` (WEB-15). The answer holds no token.
+ *
+ * A request without a cookie, and a cookie that names no session, get the same
+ * answer: the end of a sign-in that is not there succeeds. The request needs
+ * no body, and its body is not read.
+ */
+export function endSignin(sessions: SigninSessions, request: Request): Outcome<Response> {
+  const id = sessionId(request);
+  if (id !== null) sessions.remove(id);
+
+  const cookie = `${SESSION_COOKIE}=; ${SESSION_COOKIE_ATTRIBUTES}; Max-Age=0; Expires=${COOKIE_EPOCH}`;
+  return success(new Response(null, { status: 303, headers: { location: "/", "set-cookie": cookie } }));
+}
+
+/**
+ * Gives the hint of the page for a request.
+ *
+ * `signedIn` is true if the cookie `__Host-session` of the request names a
+ * session of `sessions` (WEB-21). `failed` is true if the query of the request
+ * holds `signin=failed` and the request has no session (WEB-22).
+ *
+ * The page cannot read the cookie, because the cookie is `HttpOnly`. It reads
+ * the hint from the answer of `/` instead: `webAppRoutes` of
+ * `src/webapp/files.ts` puts the JSON of the hint into the header
+ * `X-Tukyr-Page-Hint` of that answer. The page fetches its own address,
+ * `location.pathname + location.search`, with the credentials of its origin
+ * and reads the header of the answer, because `failed` depends on the query
+ * of the address.
+ */
+export function pageHint(request: Request, sessions: SigninSessions): PageHint {
+  const id = sessionId(request);
+  const signedIn = id !== null && sessions.get(id) !== null;
+  const signin = new URL(request.url).searchParams.get("signin");
+  return { signedIn, failed: !signedIn && signin === SIGNIN_FAILED };
 }
 
 /**
@@ -355,6 +483,25 @@ function issuerKeys(issuer: string, fetchFn: typeof fetch, clock: Clock): Issuer
 /** The failure of a reason of `MESSAGES`. */
 function refused(reason: keyof typeof MESSAGES): Failure {
   return failure(reason, MESSAGES[reason]);
+}
+
+/**
+ * The identifier of the session of the cookie `__Host-session` of a request, or `null`.
+ *
+ * A request without the header `Cookie`, without that cookie, or with an empty
+ * value for it names no session. A browser sends several cookies in one header,
+ * so every pair of the header is read.
+ */
+function sessionId(request: Request): string | null {
+  const header = request.headers.get("cookie");
+  if (header === null) return null;
+  for (const pair of header.split(";")) {
+    const separator = pair.indexOf("=");
+    if (separator === -1 || pair.slice(0, separator).trim() !== SESSION_COOKIE) continue;
+    const value = pair.slice(separator + 1).trim();
+    return value === "" ? null : value;
+  }
+  return null;
 }
 
 /** Tells whether the gateway has every setting of the sign-in. */
