@@ -43,6 +43,28 @@
  * packages are published. This module binds no rule to that segment: the
  * function `serviceKeyPackages` gets no publish policy, and `KeyPackage` has
  * no field for a service.
+ *
+ * ## The take route and the directory
+ *
+ * `GET /v1/accounts/{account}/key-packages` answers the key packages of the
+ * account that are in the state `available`. It reads the pool at every
+ * request and keeps no copy of the list. An entry is a JSON object with the
+ * keys `id`, `device_id`, `leaf` and `signature_key`, so the answer holds
+ * nothing of a device besides its identifier and its key: no device token, no
+ * platform and no subscription. `leaf` is the text of the record,
+ * `{"signature_key":"…"}`.
+ *
+ * `POST /v1/accounts/{account}/key-packages/{package_id}/take` gives a key
+ * package to a device. The body of the request is the JSON object
+ * `{"device_id":"…"}`. The device identifier comes from that body, because a
+ * connection token names the account of a member and its key, and no device:
+ * the route checks the token and takes the device of the body as the taker
+ * without a check against the device store. A key package that exists and is
+ * not available gives status 409, and a key package that does not exist gives
+ * status 404.
+ *
+ * The route is the only place of the gateway that sets the state `taken`, and
+ * it sets it through `takeKeyPackage`.
  */
 
 import type { TokenCheck } from "../auth/tokens.ts";
@@ -88,6 +110,23 @@ const SIGNATURE_KEY_BYTES = 32;
 
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
 
+/**
+ * The record store of every pool that `openKeyPackagePool` opened.
+ *
+ * `KeyPackagePool` tells whether a key package is available, and that is all
+ * a member of a group needs. The take route must also tell a key package that
+ * does not exist from one that is taken or used, and only the store knows
+ * that. The map holds no key package: it lets the take route ask the store
+ * whether one record exists.
+ */
+const stores = new WeakMap<KeyPackagePool, RecordStore>();
+
+/**
+ * The takes of each key package that run at this moment, by the key of its
+ * record. An entry exists while a take of that key package runs.
+ */
+const takes = new Map<string, Promise<void>>();
+
 /** The members of the body of a request, in the order of the signature. */
 const BODY_MEMBERS = ["id", "device_id", "protocol_version", "cipher_suite", "leaf", "signature"];
 
@@ -111,7 +150,7 @@ interface PublishedKeyPackage {
  * the store, so a restart of the gateway keeps the pool.
  */
 export function openKeyPackagePool(records: RecordStore): KeyPackagePool {
-  return {
+  const pool: KeyPackagePool = {
     async add(item: KeyPackage): Promise<Outcome<void>> {
       if (!isStorable(item)) {
         return failure(
@@ -156,6 +195,8 @@ export function openKeyPackagePool(records: RecordStore): KeyPackagePool {
       return records.write(RECORD_KIND, key, JSON.stringify({ ...stored.value, state: item.state, taker: item.taker }));
     },
   };
+  stores.set(pool, records);
+  return pool;
 }
 
 /**
@@ -223,6 +264,147 @@ export function serviceKeyPackages(router: Router, pool: KeyPackagePool, check: 
     }
     return new Response(null, { status: 201 });
   });
+}
+
+/**
+ * Takes a key package of an account for a device.
+ *
+ * The function reads the key package from the pool, sets its state to `taken`
+ * and records the device as its taker. It gives the key package in the state
+ * `taken` back. A key package that the pool does not hold in the state
+ * `available`, because it does not exist, because a member has taken it or
+ * because a commit has used it, gives
+ * `failure("conflict", "The key package is not available.")`.
+ *
+ * The takes of one key package run one after the other: the second take of a
+ * key package reads the pool after the first one wrote its state. Two requests
+ * that arrive at the same moment cannot both take the same key package.
+ */
+export function takeKeyPackage(
+  pool: KeyPackagePool,
+  account: string,
+  packageId: string,
+  deviceId: string,
+): Promise<Outcome<KeyPackage>> {
+  const key = recordKey(account, packageId);
+  const result = (takes.get(key) ?? Promise.resolve()).then(() => takeFromPool(pool, account, packageId, deviceId));
+  const done = result.then(settled, settled);
+  takes.set(key, done);
+  void done.then(() => {
+    // A later take has its own entry, which stays until that take is done.
+    if (takes.get(key) === done) takes.delete(key);
+  });
+  return result;
+}
+
+/**
+ * Adds the routes of the key packages of the accounts to a router:
+ * `GET /v1/accounts/{account}/key-packages` and
+ * `POST /v1/accounts/{account}/key-packages/{package_id}/take`.
+ *
+ * A request without a valid connection token gets status 401. Every valid
+ * token may read the directory of every account and take a key package of
+ * every account, because a member adds the device of another account to a
+ * conversation group.
+ *
+ * The directory answers the key packages of the account that are in the state
+ * `available`, read from the pool at the time of the request.
+ *
+ * The take route reads the device of the body of the request and gives the
+ * key package to that device: status 200 and the entry of the key package,
+ * status 400 if the body is not `{"device_id":"…"}` with a device identifier
+ * that is not empty and holds no `/`, status 404 if the key package does not
+ * exist, and status 409 if it exists and is not available.
+ */
+export function keyPackageRoutes(router: Router, pool: KeyPackagePool, check: TokenCheck): void {
+  router.add("GET", "/v1/accounts/{account}/key-packages", async (request: Request, params: Record<string, string>): Promise<Response> => {
+    const caller = await check(request);
+    if (!caller.ok) return problem(401, "Unauthorized", "The connection token is absent or not valid.");
+
+    const available = await pool.available(params.account ?? "");
+    if (!available.ok) {
+      return problem(500, "Internal Server Error", "The gateway could not read the key packages of the account.");
+    }
+    return Response.json(available.value.map(directoryEntry));
+  });
+
+  router.add(
+    "POST",
+    "/v1/accounts/{account}/key-packages/{package_id}/take",
+    async (request: Request, params: Record<string, string>): Promise<Response> => {
+      const caller = await check(request);
+      if (!caller.ok) return problem(401, "Unauthorized", "The connection token is absent or not valid.");
+
+      const deviceId = await readDeviceId(request);
+      if (deviceId === null) {
+        return problem(400, "Invalid request", "The body of the request is not a take request.");
+      }
+      const account = params.account ?? "";
+      const packageId = params.package_id ?? "";
+      if (!isName(account) || !isName(packageId)) return problem(404, "Not Found", "The key package does not exist.");
+
+      const taken = await takeKeyPackage(pool, account, packageId, deviceId);
+      if (taken.ok) return Response.json(directoryEntry(taken.value));
+      if (taken.kind === "failure" && taken.reason === "conflict") {
+        return (await keyPackageExists(pool, account, packageId))
+          ? problem(409, "Key package not available", "The key package is not available.")
+          : problem(404, "Not Found", "The key package does not exist.");
+      }
+      return problem(500, "Internal Server Error", "The gateway could not take the key package.");
+    },
+  );
+}
+
+/** The entry of a key package in an answer: its identifier, its device, its leaf and its signature key. */
+function directoryEntry(item: KeyPackage): { id: string; device_id: string; leaf: string; signature_key: string } {
+  return { id: item.id, device_id: item.deviceId, leaf: item.leaf, signature_key: item.signatureKey };
+}
+
+/** Reads the key package of the pool and sets its state to `taken` for the device. */
+async function takeFromPool(
+  pool: KeyPackagePool,
+  account: string,
+  packageId: string,
+  deviceId: string,
+): Promise<Outcome<KeyPackage>> {
+  const available = await pool.available(account);
+  if (!available.ok) return available;
+  const found = available.value.find((item) => item.id === packageId);
+  if (found === undefined) return failure("conflict", "The key package is not available.");
+  const taken: KeyPackage = { ...found, state: "taken", taker: deviceId };
+  const stored = await pool.setState(taken);
+  if (!stored.ok) return stored;
+  return success(taken);
+}
+
+/** The value of a take that is done, whatever its result. */
+function settled(): undefined {
+  return undefined;
+}
+
+/**
+ * Tells whether a key package exists, in any state.
+ *
+ * A pool that `openKeyPackagePool` did not open cannot tell a key package that
+ * does not exist from one that is not available: the answer is `true`.
+ */
+async function keyPackageExists(pool: KeyPackagePool, account: string, packageId: string): Promise<boolean> {
+  const records = stores.get(pool);
+  if (records === undefined) return true;
+  return (await records.read(RECORD_KIND, recordKey(account, packageId))).ok;
+}
+
+/** Reads the device identifier of the body of a take request, or `null` if the body is not one. */
+async function readDeviceId(request: Request): Promise<string | null> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await request.text());
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed) || !hasExactMembers(parsed, ["device_id"])) return null;
+  const deviceId = parsed.device_id;
+  return typeof deviceId === "string" && isName(deviceId) ? deviceId : null;
 }
 
 /** The key of the record of a key package: the account, the character `/` and the identifier. */
