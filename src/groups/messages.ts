@@ -32,6 +32,7 @@
  * | --- | --- |
  * | the frame is not a `publish` frame | `bad_request` |
  * | there is no group of the identifier | the failure of the store, `not_found` |
+ * | the group is broken | `conflict` |
  * | the epoch of the message is not the epoch of the group | `conflict` |
  * | the member of the session is not a member of the group | `forbidden` |
  * | the text of the message is longer than `maxChars` characters | `too_large` |
@@ -53,18 +54,36 @@
  * ## The handler of the `publish` frame
  *
  * `publishHandler` gives the `FrameTable` its handler of the type `publish`.
- * The handler checks the message of the frame with `checkApplicationMessage`,
- * stores it with `storeApplicationMessage` under an identifier that the
- * gateway chooses, and answers a `published` frame with the keys `group_id`,
- * `epoch` and `message_id`. A message that fails a check is not stored, and
- * the failure becomes an `error` frame.
+ * The handler binds the store of the groups, the record store and, when the
+ * caller gives it, the log of the group events. It checks the message of the
+ * frame with `checkApplicationMessage`, stores it with
+ * `storeApplicationMessage` under an identifier that the gateway chooses,
+ * and answers a `published` frame with the keys `group_id`, `epoch` and
+ * `message_id`. A message that fails a check is not stored, and the failure
+ * becomes an `error` frame.
+ *
+ * An accepted message is an event of its group: when the handler has a log,
+ * it appends a `message` event with the epoch of the group, the member of the
+ * session as sender and the text of the message as payload. The record of the
+ * message is written before the event, and a log that cannot write the event
+ * gives the failure of the store, while the record of the message is removed
+ * again: a message that has no number is not accepted. A handler without a
+ * log stores a message that no member receives, so the wiring of the gateway
+ * binds the log.
+ *
+ * The messages of one group take the turn of the group (`withGroupLock` of
+ * `src/groups/groups.ts`), together with the commits of the group: a message
+ * of an epoch gets its number before the commit that ends the epoch, so that
+ * a member processes the events of an epoch before it processes the commit
+ * that ends it.
  */
 
 import { failure, success, type Outcome } from "../result.ts";
 import type { FrameHandler } from "../session/frames.ts";
 import type { Session } from "../session/handshake.ts";
 import type { RecordStore } from "../store/records.ts";
-import type { GroupRecord, GroupStore } from "./groups.ts";
+import type { EventLog } from "./events.ts";
+import { withGroupLock, type GroupRecord, type GroupStore } from "./groups.ts";
 
 /** The kind of the record of an application message in the record store. */
 const RECORD_KIND = "application-message";
@@ -77,10 +96,12 @@ const BASE64URL = /^[A-Za-z0-9_-]+$/;
  *
  * The function reads the group of the frame from `groups` and gives its
  * record when the message passes every check: the frame is a `publish` frame,
- * the group exists, the epoch of the message is the epoch of the group, the
- * member of the session is a member of the group, and the text of the message
- * is at most `maxChars` characters long. It writes no record, and it reads no
- * byte of the content of the message.
+ * the group exists and is not broken, the epoch of the message is the epoch
+ * of the group, the member of the session is a member of the group, and the
+ * text of the message is at most `maxChars` characters long. A message for a
+ * group that is broken gives `failure("conflict", "The group is broken.")`,
+ * whatever its epoch is. The function writes no record, and it reads no byte
+ * of the content of the message.
  */
 export async function checkApplicationMessage(
   groups: GroupStore,
@@ -100,6 +121,7 @@ export async function checkApplicationMessage(
   if (!found.ok) return found;
   const record = found.value;
 
+  if (record.broken) return brokenGroup();
   if (epoch !== record.epoch) {
     return failure("conflict", "The epoch of the message is not the epoch of the group.");
   }
@@ -135,25 +157,43 @@ export async function storeApplicationMessage(
 /**
  * Gives the `FrameTable` its handler of the type `publish`.
  *
- * The handler binds the store of the groups and the record store, and
- * `maxChars` is the largest number of characters of the text of a message.
- * The message of a frame that passes every check is stored under an
- * identifier that the gateway chooses, and the answer is a `published` frame
- * with the keys `group_id`, `epoch` and `message_id`. The answer carries no
- * part of the message. A frame that fails a check stores nothing and gives
- * the failure, which the table turns into an `error` frame.
+ * The handler binds the store of the groups, the record store and, when the
+ * caller gives it, the log of the group events, and `maxChars` is the largest
+ * number of characters of the text of a message. The message of a frame that
+ * passes every check is stored under an identifier that the gateway chooses,
+ * and the answer is a `published` frame with the keys `group_id`, `epoch` and
+ * `message_id`. The answer carries no part of the message. A frame that fails
+ * a check stores nothing and gives the failure, which the table turns into an
+ * `error` frame.
+ *
+ * The messages of one group take the turn of the group, so that a message
+ * that passed the check of its epoch is numbered before a commit that ends
+ * that epoch.
  */
-export function publishHandler(groups: GroupStore, records: RecordStore, maxChars: number): FrameHandler {
-  return async (session: Session, frame: object): Promise<Outcome<object>> => {
-    const checked = await checkApplicationMessage(groups, session, frame, maxChars);
-    if (!checked.ok) return checked;
+export function publishHandler(groups: GroupStore, records: RecordStore, maxChars: number, log?: EventLog): FrameHandler {
+  return (session: Session, frame: object): Promise<Outcome<object>> => {
+    const fields = isRecord(frame) ? frame : {};
+    const groupId = typeof fields.group_id === "string" ? fields.group_id : "";
+    return withGroupLock(groupId, async () => {
+      const checked = await checkApplicationMessage(groups, session, frame, maxChars);
+      if (!checked.ok) return checked;
 
-    const message = messageOf(frame);
-    if (message === null) return malformed();
-    const messageId = crypto.randomUUID();
-    const stored = await storeApplicationMessage(records, checked.value.id, messageId, message);
-    if (!stored.ok) return stored;
-    return success({ type: "published", group_id: checked.value.id, epoch: checked.value.epoch, message_id: messageId });
+      const message = messageOf(frame);
+      if (message === null) return malformed();
+      const messageId = crypto.randomUUID();
+      const stored = await storeApplicationMessage(records, checked.value.id, messageId, message);
+      if (!stored.ok) return stored;
+
+      if (log !== undefined) {
+        const event = await log.append(checked.value.id, "message", checked.value.epoch, session.member, message);
+        if (!event.ok) {
+          // The message has no number, so it is not accepted: its record goes.
+          await records.remove(RECORD_KIND, `${checked.value.id}/${messageId}`);
+          return event;
+        }
+      }
+      return success({ type: "published", group_id: checked.value.id, epoch: checked.value.epoch, message_id: messageId });
+    });
   };
 }
 
@@ -171,6 +211,10 @@ function isName(value: string): boolean {
 
 function malformed(): ReturnType<typeof failure> {
   return failure("bad_request", "The publish frame is not valid.");
+}
+
+function brokenGroup(): ReturnType<typeof failure> {
+  return failure("conflict", "The group is broken.");
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

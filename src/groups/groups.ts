@@ -58,6 +58,16 @@
  * An accepted frame gives a `group_created` frame with the keys `group_id`
  * and `epoch`, and the record of the group holds the creator as its only
  * member at the epoch 0.
+ *
+ * ## The turn of a group
+ *
+ * `withGroupLock` runs the operations of one group that read its record and
+ * then write the record or an event of it: the marking of a broken group, the
+ * handler of a commit and the handler of a `publish` frame. The operations of
+ * a group take their turn, so that a commit that ends an epoch gets its number
+ * after every message of that epoch that the gateway accepted, and so that a
+ * commit cannot write its record over the flag of a group that was marked
+ * broken while the commit ran.
  */
 
 import type { PublishPolicy } from "../config.ts";
@@ -101,6 +111,12 @@ const BASE64URL = /^[A-Za-z0-9_-]+$/;
  * An entry exists while a creation of a group of that key runs.
  */
 const creations = new Map<string, Promise<void>>();
+
+/**
+ * The operations of each group that run at this moment, by the identifier of
+ * the group. An entry exists while an operation of that group runs.
+ */
+const operations = new Map<string, Promise<void>>();
 
 /**
  * Opens the store of the groups over a record store.
@@ -179,7 +195,49 @@ export function createGroup(
 ): Promise<Outcome<object>> {
   const wanted = wantedGroup(policy, session, frame);
   if (!wanted.ok) return Promise.resolve(wanted);
-  return serialized(wanted.value.key, () => createUnbrokenGroup(groups, wanted.value));
+  return serialized(creations, wanted.value.key, () => createUnbrokenGroup(groups, wanted.value));
+}
+
+/**
+ * Runs an operation of one group, one operation of a group at a time.
+ *
+ * The entry of a group stays in the map while an operation of that group
+ * runs, and a later operation waits for the operation before it. An operation
+ * that ends with a failure does not keep the operations behind it from
+ * running.
+ *
+ * The caller holds the turn of a group while it reads the record of the group
+ * and writes it, or writes an event of it. It must not call this function
+ * again for the same group before its operation is done.
+ */
+export function withGroupLock<T>(id: string, run: () => Promise<Outcome<T>>): Promise<Outcome<T>> {
+  return serialized(operations, id, run);
+}
+
+/**
+ * Marks a group as broken and gives its record.
+ *
+ * A member can find that a commit that the gateway accepted is not valid, and
+ * the gateway then accepts no commit and no application message for the group
+ * (GRP-34). The record keeps the epoch and the members of the group, and a
+ * group that is broken is not in the answer of `find`, so a member creates a
+ * new group of the same kind and accounts in its place (GRP-35). A group that
+ * is broken already is given as it is.
+ *
+ * The function takes the turn of the group, so that a commit which is accepted
+ * at the same moment cannot write its record over the flag.
+ */
+export function markGroupBroken(groups: GroupStore, id: string): Promise<Outcome<GroupRecord>> {
+  return withGroupLock(id, async () => {
+    const found = await groups.read(id);
+    if (!found.ok) return found;
+    if (found.value.broken) return found;
+
+    const record: GroupRecord = { ...found.value, broken: true };
+    const saved = await groups.save(record);
+    if (!saved.ok) return saved;
+    return success(record);
+  });
 }
 
 /** The group that a frame asks for, after the checks that read no store. */
@@ -270,18 +328,18 @@ async function createUnbrokenGroup(groups: GroupStore, wanted: WantedGroup): Pro
 }
 
 /**
- * Runs the creations of the groups of one key one after the other.
+ * Runs the operations of one key of a map one after the other.
  *
- * The entry of a key stays in the map while a creation of that key runs, and
- * a later creation waits for the creation before it.
+ * The entry of a key stays in the map while an operation of that key runs,
+ * and a later operation waits for the operation before it.
  */
-function serialized<T>(key: string, run: () => Promise<Outcome<T>>): Promise<Outcome<T>> {
-  const result = (creations.get(key) ?? Promise.resolve()).then(run);
+function serialized<T>(locks: Map<string, Promise<void>>, key: string, run: () => Promise<Outcome<T>>): Promise<Outcome<T>> {
+  const result = (locks.get(key) ?? Promise.resolve()).then(run);
   const done = result.then(settled, settled);
-  creations.set(key, done);
+  locks.set(key, done);
   void done.then(() => {
-    // A later creation has its own entry, which stays until that creation is done.
-    if (creations.get(key) === done) creations.delete(key);
+    // A later operation has its own entry, which stays until that operation is done.
+    if (locks.get(key) === done) locks.delete(key);
   });
   return result;
 }

@@ -70,6 +70,7 @@
  * | --- | --- |
  * | the frame is not a `commit` frame | `protocol` |
  * | there is no group of the identifier | the failure of the store, `not_found` |
+ * | the group is broken | `conflict` |
  * | the epoch of the commit is not the epoch of the group | `conflict` |
  * | the sender is not the leaf of the member of the session | `forbidden` |
  * | the member of the session is not a member of the group | `forbidden` |
@@ -90,8 +91,9 @@
  * ## The acceptance of a commit
  *
  * `acceptCommit` applies the proposals of a commit that passed every check to
- * the record of its group and increases the epoch by one. An add proposal
- * sets the state of its key package to `used` in the pool and appends its
+ * the record of its group and increases the epoch by one. It refuses a record
+ * whose group is broken. An add proposal sets the state of its key package
+ * to `used` in the pool and appends its
  * leaf to the members, a remove proposal takes its leaf out of the members,
  * and an update proposal changes nothing in the record, because the gateway
  * holds no ratchet tree. The record of the group is written after the key
@@ -108,17 +110,29 @@
  * ## The handler of the `commit` frame
  *
  * `commitHandler` gives the `FrameTable` its handler of the type `commit`.
- * The handler reads the group of the frame, checks the commit with
- * `checkCommit` and accepts it with `acceptCommit`. A commit for a known
- * group is answered with a `commit_result` frame: the new epoch of an
- * accepted commit, or the epoch of the group and the code of the check that
- * failed. A commit for an unknown group and a malformed frame give a failure,
- * which the table turns into an `error` frame, and so does a commit whose
- * acceptance fails after the checks.
+ * The handler binds the store of the groups, the pool of the key packages
+ * and, when the caller gives it, the log of the group events. It reads the
+ * group of the frame, checks the commit with `checkCommit` and accepts it
+ * with `acceptCommit`. A commit for a known group is answered with a
+ * `commit_result` frame: the new epoch of an accepted commit, or the epoch of
+ * the group and the code of the check that failed. A commit for an unknown
+ * group and a malformed frame give a failure, which the table turns into an
+ * `error` frame, and so does a commit whose acceptance fails after the
+ * checks.
  *
- * The commits of one group run one after the other, so that the first valid
- * commit of an epoch wins and a later commit for the same epoch reads the
- * epoch that the first one wrote. The marking of one key package runs one
+ * An accepted commit is an event of its group: when the handler has a log, it
+ * appends a `commit` event with the new epoch, the member of the session as
+ * sender and the payload of the frame, which it forwards without reading it.
+ * The record of the group is written before the event, so a log that cannot
+ * write the event gives the failure of the store, while the group stays at
+ * its new epoch. A handler without a log accepts a commit that no member
+ * receives, so the wiring of the gateway binds the log.
+ *
+ * The commits of one group take the turn of the group (`withGroupLock` of
+ * `src/groups/groups.ts`), so that the first valid commit of an epoch wins, a
+ * later commit for the same epoch reads the epoch that the first one wrote,
+ * and a commit that ends an epoch gets its number after every message of that
+ * epoch that the gateway accepted. The marking of one key package runs one
  * after the other as well, so that two commits of two groups cannot both use
  * a key package that the committer has taken.
  */
@@ -126,7 +140,8 @@
 import { failure, success, type Outcome } from "../result.ts";
 import type { FrameHandler } from "../session/frames.ts";
 import type { Session } from "../session/handshake.ts";
-import type { GroupRecord, GroupStore } from "./groups.ts";
+import type { EventLog } from "./events.ts";
+import { withGroupLock, type GroupRecord, type GroupStore } from "./groups.ts";
 import type { KeyPackage, KeyPackagePool } from "./keypackages.ts";
 
 export interface CommitProposal {
@@ -169,9 +184,11 @@ interface CommitFrame {
  * The function reads the group of the frame from `groups` and the taken list
  * of the committer from `pool` at the time of the call. It gives the
  * proposals of a valid commit in the order of the frame, or the failure of
- * the first check that failed. It verifies no signature, because the gateway
- * holds no ratchet tree, and it writes no record: a commit that fails a
- * check leaves the group and the pool unchanged.
+ * the first check that failed: a commit for a group that is broken gives
+ * `failure("conflict", "The group is broken.")`, whatever its epoch is. It
+ * verifies no signature, because the gateway holds no ratchet tree, and it
+ * writes no record: a commit that fails a check leaves the group and the pool
+ * unchanged.
  */
 export async function checkCommit(
   groups: GroupStore,
@@ -187,6 +204,7 @@ export async function checkCommit(
   if (!found.ok) return found;
   const record = found.value;
 
+  if (record.broken) return brokenGroup();
   if (commit.epoch !== record.epoch) {
     return failure("conflict", "The epoch of the commit is not the epoch of the group.");
   }
@@ -230,7 +248,8 @@ export async function checkCommit(
 
 /**
  * Applies the proposals of a commit that passed every check to the record of
- * its group and increases the epoch by one.
+ * its group and increases the epoch by one. A record whose group is broken
+ * gives `failure("conflict", "The group is broken.")` and writes nothing.
  *
  * An add proposal sets the state of its key package to `used` in the pool and
  * appends its leaf to the members, a remove proposal takes its leaf out of
@@ -247,6 +266,12 @@ export async function checkCommit(
  * The caller has checked the commit with `checkCommit`, and the record is the
  * record that the check read. Two calls that use the same key package run one
  * after the other, so that a key package enters one group only.
+ *
+ * The function trusts the record it is given: it reads no record of the
+ * store. A caller that accepts a commit of a group holds the turn of the
+ * group, so that the record it read is the record it writes back, and the
+ * record of a group that was marked broken in the meantime cannot be
+ * replaced.
  */
 export async function acceptCommit(
   groups: GroupStore,
@@ -254,6 +279,8 @@ export async function acceptCommit(
   record: GroupRecord,
   proposals: CommitProposal[],
 ): Promise<Outcome<GroupRecord>> {
+  if (record.broken) return brokenGroup();
+
   let members = [...record.members];
   const marked: KeyPackage[] = [];
   for (const proposal of proposals) {
@@ -284,11 +311,12 @@ export async function acceptCommit(
 /**
  * Gives the `FrameTable` its handler of the type `commit`.
  *
- * The handler binds the store of the groups and the pool of the key packages.
- * It reads the group of the `group_id` of the frame, and a commit for a group
- * that does not exist gives the failure of the store, which the table turns
- * into an `error` frame. It then checks the commit with `checkCommit` and
- * accepts it with `acceptCommit`, and the answer is a `commit_result` frame:
+ * The handler binds the store of the groups, the pool of the key packages
+ * and, when the caller gives it, the log of the group events. It reads the
+ * group of the `group_id` of the frame, and a commit for a group that does
+ * not exist gives the failure of the store, which the table turns into an
+ * `error` frame. It then checks the commit with `checkCommit` and accepts it
+ * with `acceptCommit`, and the answer is a `commit_result` frame:
  *
  * | Outcome | `commit_result` frame |
  * | --- | --- |
@@ -296,14 +324,19 @@ export async function acceptCommit(
  * | a check of the commit failed | `group_id`, the `epoch` of the group and the `code` of the failure |
  * | the frame is malformed, or the acceptance failed | a failure, which becomes an `error` frame |
  *
- * The commits of one group run one after the other: the second commit of an
- * epoch reads the record that the first one wrote.
+ * A commit for a broken group is a check that failed: its answer carries the
+ * code `conflict`. An accepted commit is appended to the log as a `commit`
+ * event before the answer, and a log that cannot write the event gives the
+ * failure of the store, which becomes an `error` frame.
+ *
+ * The commits of one group take the turn of the group: the second commit of
+ * an epoch reads the record that the first one wrote.
  */
-export function commitHandler(groups: GroupStore, pool: KeyPackagePool): FrameHandler {
-  return async (session: Session, frame: object): Promise<Outcome<object>> => {
+export function commitHandler(groups: GroupStore, pool: KeyPackagePool, log?: EventLog): FrameHandler {
+  return (session: Session, frame: object): Promise<Outcome<object>> => {
     const fields = isRecord(frame) ? frame : {};
     const groupId = typeof fields.group_id === "string" ? fields.group_id : "";
-    return serialized(commits, groupId, async () => {
+    return withGroupLock(groupId, async () => {
       const known = await groups.read(groupId);
       if (!known.ok) return known;
 
@@ -317,13 +350,15 @@ export function commitHandler(groups: GroupStore, pool: KeyPackagePool): FrameHa
 
       const accepted = await acceptCommit(groups, pool, known.value, checked.value);
       if (!accepted.ok) return accepted;
+      if (log !== undefined) {
+        const payload = typeof fields.payload === "string" ? fields.payload : "";
+        const event = await log.append(accepted.value.id, "commit", accepted.value.epoch, session.member, payload);
+        if (!event.ok) return event;
+      }
       return success({ type: "commit_result", group_id: accepted.value.id, epoch: accepted.value.epoch });
     });
   };
 }
-
-/** The commits of each group that run at this moment, by the identifier of the group. */
-const commits = new Map<string, Promise<void>>();
 
 /** The markings of each key package that run at this moment, by the identifier of the key package. */
 const markings = new Map<string, Promise<void>>();
@@ -527,6 +562,10 @@ function isName(value: string): boolean {
 
 function malformed(): Outcome<never> {
   return failure("protocol", "The commit frame is not valid.");
+}
+
+function brokenGroup(): ReturnType<typeof failure> {
+  return failure("conflict", "The group is broken.");
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
