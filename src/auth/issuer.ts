@@ -6,13 +6,22 @@
  * and the OpenID Connect discovery document only if that document is absent
  * (SES-14, SES-15). It reads no other document of the issuer.
  *
+ * A metadata document is the document of the issuer only if its `issuer`
+ * member is identical to the configured issuer, as RFC 8414 section 3.3 and
+ * OpenID Connect Discovery require. A document of another issuer is a failed
+ * read, and its `jwks_uri` is not requested.
+ *
  * A successful read keeps the keys and sets `issuerReadable` of the readiness
  * to `true`. A failed read keeps no key and sets it to `false`, so that the
  * path `/readyz` answers with status 503 (SES-18, GTW-11).
  *
  * The keys of an identifier come from the last successful read. An identifier
- * that the client does not know makes it read the keys again (SES-17), and
- * `sweep` reads them again when the last read is an hour old (SES-16).
+ * that the client does not know makes it read the keys again (SES-17) if the
+ * last read attempt is 30 seconds old or older, so that tokens with arbitrary
+ * identifiers cause no more than one read in 30 seconds. Inside that window
+ * the client makes no request and answers with the keys it has, or with the
+ * failure `unreadable` if the last read attempt failed. `sweep` reads the
+ * keys again when the last read is an hour old (SES-16).
  */
 
 import type { webcrypto } from "node:crypto";
@@ -26,8 +35,10 @@ export interface IssuerKeys {
    * The keys of an identifier from the last successful read.
    *
    * An identifier that the client does not know makes it read the keys one
-   * more time. The result is an empty list if the identifier is still unknown
-   * after that read, and the failure `unreadable` if the read fails.
+   * more time if the last read attempt is 30 seconds old or older. Inside
+   * that window the client makes no request. The result is an empty list if
+   * the identifier is unknown, and the failure `unreadable` if a read fails
+   * or if the last read attempt failed.
    */
   keys(kid: string): Promise<Outcome<CryptoKey[]>>;
   /** Reads the metadata of the issuer and the keys of its `jwks_uri`. */
@@ -40,6 +51,12 @@ export interface IssuerKeys {
 
 /** The keys are read again after this many seconds (SES-16). */
 const REFRESH_INTERVAL_SECONDS = 3600;
+
+/**
+ * An unknown key identifier reads the keys again only if the last read attempt
+ * is at least this many seconds old (SES-17).
+ */
+const UNKNOWN_KEY_REFRESH_INTERVAL_SECONDS = 30;
 
 /** A request to the issuer gives up after this many milliseconds. */
 const REQUEST_TIMEOUT_MS = 10_000;
@@ -73,7 +90,7 @@ export function createIssuerKeys(
   let pending: Promise<Outcome<void>> | null = null;
 
   async function read(): Promise<Outcome<void>> {
-    const outcome = base === null ? unreadable() : await readKeys(fetchFn, base);
+    const outcome = base === null ? unreadable() : await readKeys(fetchFn, base, issuer);
     lastRead = clock.now();
     readable = outcome.ok;
     readiness.issuerReadable = outcome.ok;
@@ -97,14 +114,25 @@ export function createIssuerKeys(
     return keys.get(kid) ?? null;
   }
 
+  /**
+   * Tells whether an unknown key identifier may make the client read the keys
+   * again. A client that never read the keys may read them at once.
+   */
+  function mayReadAgain(): boolean {
+    return lastRead === null || clock.now() - lastRead >= UNKNOWN_KEY_REFRESH_INTERVAL_SECONDS;
+  }
+
   return {
     async keys(kid: string): Promise<Outcome<CryptoKey[]>> {
       let found = lookup(kid);
-      if (found === null) {
+      if (found === null && mayReadAgain()) {
         const outcome = await refresh();
         if (!outcome.ok) return outcome;
         found = lookup(kid);
       }
+      // A failed last read attempt stays visible inside the window, so that
+      // the caller sees an unreadable issuer and not an unknown key.
+      if (found === null && !readable) return unreadable();
       return success(found === null ? [] : [...found]);
     },
 
@@ -160,13 +188,19 @@ function openIdConfigurationUrl(issuer: URL): string {
   return `${issuer.origin}${path}/.well-known/openid-configuration`;
 }
 
-/** Reads the metadata of the issuer and then the keys of its `jwks_uri`. */
-async function readKeys(fetchFn: typeof fetch, issuer: URL): Promise<Outcome<Map<string, CryptoKey[]>>> {
+/**
+ * Reads the metadata of the issuer and then the keys of its `jwks_uri`.
+ *
+ * `configured` is the issuer of the configuration, and a metadata document
+ * that does not name it is a failed read.
+ */
+async function readKeys(fetchFn: typeof fetch, issuer: URL, configured: string): Promise<Outcome<Map<string, CryptoKey[]>>> {
   let metadata = await request(fetchFn, authorizationServerUrl(issuer));
   if (metadata.kind === "absent") {
     metadata = await request(fetchFn, openIdConfigurationUrl(issuer));
   }
   if (metadata.kind !== "document") return unreadable();
+  if (!isDocumentOf(metadata.value, configured)) return unreadable();
 
   const jwksUrl = jwksUri(metadata.value, issuer);
   if (jwksUrl === null) return unreadable();
@@ -174,6 +208,18 @@ async function readKeys(fetchFn: typeof fetch, issuer: URL): Promise<Outcome<Map
   const jwks = await request(fetchFn, jwksUrl);
   if (jwks.kind !== "document") return unreadable();
   return importKeys(jwks.value);
+}
+
+/**
+ * Tells whether a metadata document is the document of the configured issuer.
+ *
+ * RFC 8414 section 3.3 and OpenID Connect Discovery require that the `issuer`
+ * member of the document is identical to the issuer that the client asked
+ * for. The configured value is compared as it was given, and a document
+ * without the member is the document of no issuer.
+ */
+function isDocumentOf(document: unknown, configured: string): boolean {
+  return isRecord(document) && document.issuer === configured;
 }
 
 /**
