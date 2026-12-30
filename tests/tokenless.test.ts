@@ -135,8 +135,16 @@ afterEach(async () => {
   for (const directory of directories) rmSync(directory, { recursive: true, force: true });
 });
 
-/** A gateway over a new data directory, with the real checks of the token and of the proof. */
-async function createGateway(): Promise<Gateway> {
+/**
+ * A gateway over a new data directory, with the real checks of the token and
+ * of the proof.
+ *
+ * The allowlist of endpoints of the configuration is empty unless the argument
+ * names the hosts of the endpoints of the devices of the test: a registration
+ * of a web push device whose endpoint host is not in the allowlist gets status
+ * 400 (PSH-36).
+ */
+async function createGateway(allowlist?: string): Promise<Gateway> {
   const directory = mkdtempSync(join(tmpdir(), "tukyr-tokenless-"));
   directories.push(directory);
   const dataKey = await crypto.subtle.importKey(
@@ -149,8 +157,12 @@ async function createGateway(): Promise<Gateway> {
   const records = value(await openRecordStore(directory, dataKey));
   const devices = value(await openDeviceStore(records, dataKey));
   const router = createRouter();
-  const check = createTokenCheck(config, keys, clock);
-  registerDevice(router, devices, check, createProofCheck(check, clock), config, records);
+  const gatewayConfig =
+    allowlist === undefined
+      ? config
+      : value(loadConfig({ ...environment.env, WEBPUSH_ENDPOINT_ALLOWLIST: allowlist }));
+  const check = createTokenCheck(gatewayConfig, keys, clock);
+  registerDevice(router, devices, check, createProofCheck(check, clock), gatewayConfig, records);
   return { router, devices, records };
 }
 
@@ -213,7 +225,8 @@ test("PSH-13 PSH-16: a tokenless device registers without a token", async () => 
 });
 
 test("PSH-15: a tokenless registration removes no device of another account", async () => {
-  const gateway = await createGateway();
+  // The gateway names the host of the endpoint of the web push device.
+  const gateway = await createGateway("push.test");
 
   const first = await register(gateway, "a1", clientDevice("d1"));
   expect(first.status).toBe(201);
@@ -234,7 +247,8 @@ test("PSH-15: a tokenless registration removes no device of another account", as
 });
 
 test("PSH-15: a tokenless registration replaces no token of another device", async () => {
-  const gateway = await createGateway();
+  // The gateway names the host of the endpoint of the web push device.
+  const gateway = await createGateway("push.test");
 
   const first = await register(gateway, "a1", clientDevice("d1"));
   expect(first.status).toBe(201);
