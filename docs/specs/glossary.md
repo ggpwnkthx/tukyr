@@ -1,0 +1,101 @@
+# Glossary
+
+This file gives the technical names that the specifications use.
+Each name has one definition.
+
+Section 3 of each specification has the names that the specification uses, with the same definitions.
+If a specification needs a new technical name, add the name here first.
+Then copy the name and its definition into section 3 of the specification, without a change.
+
+## Terms
+
+The third column gives the title of each specification that has the term in its section 3.
+
+| Term | Definition | Specifications |
+| --- | --- | --- |
+| account | An account is the identity that owns devices and receives messages. | Gateway, Session, Groups, Messaging, Push notifications, Web app |
+| adapter | An adapter is the gateway component that sends push notifications to one platform. | Push notifications |
+| application message | An application message is the encrypted message that a member sends in a group. | Groups, Messaging, Push notifications |
+| audit event | An audit event is a record of a security relevant action that holds no secret. | Gateway |
+| channel | A channel is the kind of group that carries a message: `device`, `service` or `conversation`. | Groups, Messaging |
+| client | A client is the application on a client device. | Session, Push notifications |
+| client device | A client device is a device that holds a signature key and can be a member of a group. | Session, Groups, Push notifications |
+| close code | A close code is the number that tells why a session ended. | Session |
+| commit | A commit is the message that changes the members or the keys of a group. | Groups, Messaging |
+| connection token | A connection token is the short-lived access token that a member presents to the gateway. | Gateway, Session, Groups, Messaging, Push notifications, Web app |
+| conversation group | A conversation group is the group of the client devices of two accounts. | Groups |
+| device | A device is a client installation that is registered to an account. | Gateway, Session, Groups, Messaging, Push notifications, Web app |
+| device group | A device group is the group of the client devices of one account. | Groups |
+| device token | A device token is the identifier that a push provider assigns to one device. | Gateway, Push notifications |
+| display text | A display text is the short clear text that a sender can give for a message so that a push notification shows it. | Messaging, Push notifications |
+| epoch | An epoch is the version of the keys of a group between two commits. | Groups, Messaging |
+| event number | An event number is the number that orders the group events of one group. | Groups, Messaging |
+| frame | A frame is one unit of data that a session carries in one direction. | Session, Messaging |
+| gateway | The gateway is the server process that accepts sessions and HTTP requests. | Gateway, Session, Groups, Messaging, Push notifications, Web app |
+| grant | A grant is the permission that lets a sender send messages to an account. | Messaging |
+| group | A group is the set of members that share one set of encryption keys. | Groups, Messaging |
+| group event | A group event is a commit, a welcome or an application message that the gateway sends in order. | Groups, Messaging |
+| heartbeat | A heartbeat is a frame that one side sends at a fixed interval to prove that the session is alive. | Session |
+| idempotency key | An idempotency key is the identifier that a sender assigns to a message so that a repeated message creates one message. | Messaging |
+| key package | A key package is the signed public key material that a member publishes so that a group can add it. | Groups, Push notifications |
+| member | A member is a client device or a service that belongs to a group. | Session, Groups, Messaging, Push notifications |
+| message | A message is the unit of content that a sender sends to a recipient on a topic. | Groups, Messaging, Push notifications |
+| message alert | A message alert is the push notification that carries the message identifier, the topic and the sequence number of one message. | Messaging, Push notifications, Web app |
+| notification permission | The notification permission is the permission of a web app to show notifications on a device. | Web app |
+| offline alert | An offline alert is the generic push notification that tells a device of an account that a message waits for the account. | Messaging, Push notifications, Web app |
+| notifier | A notifier is a device that receives push notifications and holds no key. | Session, Push notifications, Web app |
+| operator credential | An operator credential is the key pair that an operator uses to sign its requests. | Gateway |
+| origin | An origin is the scheme, host and port that a client sends in the `Origin` header of a request. | Gateway, Session, Web app |
+| pending event | A pending event is a group event that waits in the queue until its member sends a receipt or the gateway removes it. | Messaging, Push notifications |
+| platform | A platform is the push service family of a device, for example APNs, FCM or Web Push. | Push notifications |
+| proof of possession | A proof of possession is the DPoP proof that the holder of a connection token sends with a request. | Session |
+| provider | A provider is the push service of a platform that delivers push notifications to devices. | Push notifications |
+| publish policy | The publish policy is the configured rules that tell which service may publish to which account and topic. | Gateway, Session, Groups, Messaging |
+| push notification | A push notification is the notice that a provider shows on a device. | Messaging, Push notifications, Web app |
+| push payload | A push payload is the data that the gateway sends to a provider for one push notification. | Push notifications, Web app |
+| queue | The queue is the store of pending events, with one list for each member. | Messaging, Push notifications |
+| rate limit | A rate limit is the maximum number of operations in a time window. | Gateway, Session, Messaging |
+| receipt | A receipt is the frame that a member sends after it processes a group event. | Messaging |
+| recipient | A recipient is the account or the service that a message is sent to. | Messaging, Push notifications |
+| secret | A secret is a value that gives access to the product or to a provider. | Gateway |
+| sender | The sender of a message is the member that sent it. | Messaging |
+| sequence number | A sequence number is the number that orders the messages of one group and topic. | Messaging, Push notifications |
+| service | A service is a server-side sender that publishes notifications to accounts under the publish policy. | Session, Groups, Messaging |
+| service group | A service group is the group of the client devices of one account and one service. | Groups |
+| service worker | A service worker is the background script of a web app that receives push messages and shows notifications. | Web app |
+| session | A session is the WebSocket connection of one member, from its upgrade to its close. | Gateway, Session, Messaging |
+| sign-in session | A sign-in session is the server-side record that links a browser cookie to the connection token of an account. | Gateway, Web app |
+| signature key | A signature key is the Ed25519 key pair that a member uses to sign its key packages, its commits, its messages and its proofs of possession. | Session, Groups |
+| token issuer | The token issuer is the OpenID Connect provider that signs the connection tokens. | Session, Web app |
+| tokenless device | A tokenless device is a device of the platform `none` that has no device token. | Push notifications |
+| topic | A topic is the name that separates the messages of a group into streams. | Groups, Messaging, Push notifications |
+| topic settings | Topic settings are the lifetime that an operator sets for one account and topic. | Groups, Messaging |
+| VAPID | VAPID is the standard that identifies the sender of a Web Push notification with a key pair. | Push notifications, Web app |
+| web app | The web app is the page and the service worker that the gateway serves for push notifications on a phone. | Web app |
+| web app manifest | A web app manifest is the JSON file that tells a browser how a website runs as an app from the Home Screen. | Web app |
+| web push subscription | A web push subscription is the endpoint URL and the keys that a browser gives for push notifications. | Gateway, Push notifications, Web app |
+
+## Names of states
+
+Write each name of a state in code format.
+
+- The states of a session are `waiting`, `open` and `closed`. Table 1 of Session gives the definitions.
+- The states of a key package are `available`, `taken` and `used`. Table 2 of Groups gives the definitions.
+- The states of a pending event are `queued`, `delivered` and `expired`. Table 1 of Messaging gives the definitions.
+- The states of a grant are `granted`, `replied` and `revoked`. Table 2 of Messaging gives the definitions.
+- The results of a push notification are `sent`, `rejected` and `unknown`. Table 2 of Push notifications gives the definitions.
+- The states of the page are `install`, `unsupported`, `signin`, `signin_failed`, `denied`, `ready`, `on` and `failed`. Table 2 of Web app gives the definitions.
+
+## Decisions about words
+
+The writers had to decide these words themselves, because the product has no earlier documents.
+Use each word only as this table tells.
+
+| Word | Decision | Use |
+| --- | --- | --- |
+| `publish` | Technical verb | The act of a sender that gives a message to the gateway. The noun is "publication". |
+| `deliver` | Technical verb | The act of the gateway that sends a pending event on a session. The noun is "delivery". |
+| `send` | Approved word | The act of any component that puts data on a connection. |
+| `notifier` | Approved word | A device that receives push notifications and holds no key. |
+| `tokenless device` | Approved word | A device of the platform `none`. It never receives a push notification. |
+| `notification` | Replaced | Write "push notification" for the notice of a provider and "message" for the content. |
