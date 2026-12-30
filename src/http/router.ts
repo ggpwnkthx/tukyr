@@ -10,7 +10,9 @@
  * The router answers every request whose handler does not answer it:
  * 404 for a path that no route has, 405 for a method that the path does not
  * have, and 413 for a body that is larger than 128 KiB (GTW-33, GTW-34, GTW-35).
- * It adds the header `Retry-After` to every answer with status 429 (GTW-36).
+ * It adds the header `Retry-After` to every answer with status 429 (GTW-36),
+ * and the headers of `tokenAnswerHeaders` to every answer to a request that
+ * carries an `Authorization` header (GTW-38).
  * It reads no file and starts no timer.
  *
  * The router registers the health paths `/healthz` and `/readyz`, which follow
@@ -61,42 +63,47 @@ export function createRouter(): Router {
     },
 
     async handle(request: Request): Promise<Response> {
-      const body = await checkBody(request);
-      if ("refused" in body) {
-        return body.refused === 413
-          ? problem(413, "Content Too Large", `The body is larger than ${BODY_LIMIT_BYTES} bytes.`)
-          : problem(400, "Bad Request", "The body of the request cannot be read.");
-      }
-      const accepted = body.accepted;
-
-      const segments = new URL(request.url).pathname.split("/");
-      const method = request.method.toUpperCase();
-      const allowed: string[] = [];
-      let response: Response | undefined;
-
-      for (const route of routes) {
-        const params = match(route.segments, segments);
-        if (params === null) continue;
-        if (route.method === method) {
-          response = await route.handler(accepted, params);
-          break;
-        }
-        if (!allowed.includes(route.method)) allowed.push(route.method);
-      }
-
-      if (response === undefined) {
-        if (allowed.length > 0) {
-          const notAllowed = problem(405, "Method Not Allowed", "The path does not support this method.");
-          notAllowed.headers.set("Allow", allowed.join(", "));
-          return notAllowed;
-        }
-        response = problem(404, "Not Found", "The gateway has no route for this path.");
-      }
-
-      if (response.status === 429) return withRetryAfter(response);
-      return response;
+      return withHeaders(await answer(request), tokenAnswerHeaders(request));
     },
   };
+
+  /** The answer of the routes, before the headers of an answer to a token request. */
+  async function answer(request: Request): Promise<Response> {
+  const body = await checkBody(request);
+  if ("refused" in body) {
+    return body.refused === 413
+      ? problem(413, "Content Too Large", `The body is larger than ${BODY_LIMIT_BYTES} bytes.`)
+      : problem(400, "Bad Request", "The body of the request cannot be read.");
+  }
+  const accepted = body.accepted;
+
+  const segments = new URL(request.url).pathname.split("/");
+  const method = request.method.toUpperCase();
+  const allowed: string[] = [];
+  let response: Response | undefined;
+
+  for (const route of routes) {
+    const params = match(route.segments, segments);
+    if (params === null) continue;
+    if (route.method === method) {
+      response = await route.handler(accepted, params);
+      break;
+    }
+    if (!allowed.includes(route.method)) allowed.push(route.method);
+  }
+
+  if (response === undefined) {
+    if (allowed.length > 0) {
+      const notAllowed = problem(405, "Method Not Allowed", "The path does not support this method.");
+      notAllowed.headers.set("Allow", allowed.join(", "));
+      return notAllowed;
+    }
+    response = problem(404, "Not Found", "The gateway has no route for this path.");
+  }
+
+  if (response.status === 429) return withRetryAfter(response);
+  return response;
+  }
 
   router.add("GET", "/healthz", async () => healthAnswer(readiness.alive));
   router.add("GET", "/readyz", async () => healthAnswer(readiness.ready && readiness.issuerReadable));
@@ -161,6 +168,26 @@ async function checkBody(request: Request): Promise<BodyCheck> {
 function withRetryAfter(response: Response): Response {
   const headers = new Headers(response.headers);
   headers.set("Retry-After", RETRY_AFTER_SECONDS);
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
+/**
+ * The headers of an answer to a request that carries a connection token.
+ *
+ * A request that carries an `Authorization` header gets the header
+ * `cache-control` with the value `no-store`, so that no cache stores an answer
+ * that depends on a token (GTW-38). A request without the header gets no
+ * header. The router adds these headers to every answer of such a request.
+ */
+export function tokenAnswerHeaders(request: Request): Record<string, string> {
+  return request.headers.get("authorization") === null ? {} : { "cache-control": "no-store" };
+}
+
+/** A copy of an answer with the given headers, which replace a header of the same name. */
+function withHeaders(response: Response, added: Record<string, string>): Response {
+  if (Object.keys(added).length === 0) return response;
+  const headers = new Headers(response.headers);
+  for (const [name, value] of Object.entries(added)) headers.set(name, value);
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
