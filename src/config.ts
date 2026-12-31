@@ -93,6 +93,21 @@ const WHOLE_NUMBER = /^\d+$/;
 /** The bytes of a raw Ed25519 public key. */
 const OPERATOR_KEY_BYTES = 32;
 
+/** The bytes of an uncompressed public key of the P-256 curve. */
+const VAPID_PUBLIC_KEY_BYTES = 65;
+
+/** The bytes of a private key of the P-256 curve. */
+const VAPID_PRIVATE_KEY_BYTES = 32;
+
+/** The prime of the field of the P-256 curve. */
+const P256_PRIME = 2n ** 256n - 2n ** 224n + 2n ** 192n + 2n ** 96n - 1n;
+
+/** The order of the group of the P-256 curve. */
+const P256_ORDER = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
+
+/** The coefficient `b` of the equation `y^2 = x^3 - 3x + b` of the P-256 curve. */
+const P256_B = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604bn;
+
 /**
  * Reads the configuration from the environment.
  *
@@ -152,6 +167,13 @@ export function loadConfig(env: Record<string, string | undefined>): Outcome<Con
   const oidcClientSecret = secret("OIDC_CLIENT_SECRET_FILE", oidcClientSecretFile);
   const dataKey = secret("DATA_KEY_FILE", dataKeyFile);
   const vapidPrivateKey = secret("VAPID_PRIVATE_KEY_FILE", vapidPrivateKeyFile);
+
+  // A VAPID setting that is given must be valid (PSH-48). A setting that is
+  // absent stays empty: a gateway without VAPID keys configures no adapter of
+  // Web Push.
+  if (vapidSubject !== "" && !isVapidSubject(vapidSubject)) invalid.push("VAPID_SUBJECT");
+  if (vapidPublicKey !== "" && !isVapidPublicKey(vapidPublicKey)) invalid.push("VAPID_PUBLIC_KEY");
+  if (vapidPrivateKey !== "" && !isVapidPrivateKey(vapidPrivateKey)) invalid.push("VAPID_PRIVATE_KEY_FILE");
 
   if (invalid.length > 0) {
     return failure("invalid", `Missing or invalid settings: ${invalid.join(", ")}.`);
@@ -386,6 +408,44 @@ function parsePublishRules(document: string): PublishRule[] | null {
     rules.push({ service, account, topics });
   }
   return rules;
+}
+
+/** A VAPID subject is a `mailto` address or an `https` address. */
+function isVapidSubject(value: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  if (url.protocol === "https:") return parseUrl(value) !== null;
+  return url.protocol === "mailto:" && /^[^@\s]+@[^@\s]+$/.test(url.pathname);
+}
+
+/** A VAPID public key is the base64url text of 65 bytes: an uncompressed point of the P-256 curve. */
+function isVapidPublicKey(value: string): boolean {
+  if (!BASE64URL.test(value)) return false;
+  const bytes = Buffer.from(value, "base64url");
+  if (bytes.length !== VAPID_PUBLIC_KEY_BYTES || bytes[0] !== 0x04) return false;
+  const x = BigInt(`0x${bytes.subarray(1, 33).toString("hex")}`);
+  const y = BigInt(`0x${bytes.subarray(33, 65).toString("hex")}`);
+  if (x >= P256_PRIME || y >= P256_PRIME) return false;
+  return modulo(y * y) === modulo(x * x * x - 3n * x + P256_B);
+}
+
+/** A VAPID private key is the base64url text of 32 bytes: a scalar of the group of the P-256 curve. */
+function isVapidPrivateKey(value: string): boolean {
+  if (!BASE64URL.test(value)) return false;
+  const bytes = Buffer.from(value, "base64url");
+  if (bytes.length !== VAPID_PRIVATE_KEY_BYTES) return false;
+  const scalar = BigInt(`0x${bytes.toString("hex")}`);
+  return scalar >= 1n && scalar < P256_ORDER;
+}
+
+/** The remainder of a number in the field of the P-256 curve. */
+function modulo(value: bigint): bigint {
+  const remainder = value % P256_PRIME;
+  return remainder < 0n ? remainder + P256_PRIME : remainder;
 }
 
 /** A JSON object that maps a key identifier to a base64url Ed25519 public key. */
