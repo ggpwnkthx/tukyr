@@ -42,7 +42,7 @@ The third column gives the title of each specification that has the term in its 
 | ID token | An ID token is the token of a token response that tells who signed in and which key the token issuer bound. | Gateway, Web app |
 | idempotency key | An idempotency key is the identifier that a sender assigns to a message so that a repeated message creates one message. | Messaging |
 | key package | A key package is the signed public key material that a member publishes so that a group can add it. | Groups, Push notifications |
-| key thumbprint | A key thumbprint is the base64url of the SHA-256 hash of the canonical JSON of the required members of a public key, as RFC 7638 defines it. | Gateway, Session |
+| key thumbprint | A key thumbprint is the base64url of the SHA-256 hash of the canonical JSON of the required members of a public key, as RFC 7638 defines it. | Gateway |
 | listed issuer | A listed issuer is a token issuer that the configuration of the gateway names for the token exchange. | Gateway, Session |
 | member | A member is a client device or a service that belongs to a group. | Session, Groups, Messaging, Push notifications |
 | minted token | A minted token is the connection token that the gateway signs itself at the token exchange with a key that lives only in memory. | Gateway, Session |

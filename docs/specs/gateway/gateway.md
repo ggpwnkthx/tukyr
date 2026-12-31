@@ -8,6 +8,7 @@ Identifier: GTW
 This specification tells how an operator starts, watches and stops the gateway of Tukyr.
 It gives the configuration, the secrets, the health and readiness answers, the metrics, the logs and the audit events.
 It also gives the data directory, the revocation of an account, the operator credential and the answers of the gateway.
+It also gives the token exchange, which turns a token pair of a listed issuer into a connection token of the gateway.
 
 ## 2. Scope
 
@@ -20,26 +21,34 @@ This specification includes:
 - the data that the gateway keeps in its data directory
 - the revocation of an account and the operator credential
 - the answers, the origins and the transport of the gateway
+- the token exchange, its settings, its order of checks and its refusals
 
 This specification does not include:
 
-- the check of the connection token and the limits of a session. Session has them: SES-1 to SES-41.
+- the check of the connection token and the limits of a session. Session has them: SES-1 to SES-44.
 - the key packages, the groups and the commits. Groups has them: GRP-1 to GRP-35.
 - the publish request, the queue and the receipts. Messaging has them: MSG-1 to MSG-47.
 - the registration of a device and the push payload. Push notifications has them: PSH-1 to PSH-23 and PSH-51 to PSH-52.
-- the files and the sign-in of the web app. Web app has them: WEB-1 to WEB-23.
+- the files and the sign-in of the web app. Web app has them: WEB-1 to WEB-51.
 - the deployment, the packaging and the backup of the data directory. No specification includes them.
 
 ## 3. Terms
 
 | Term | Definition |
 | --- | --- |
+| access token | An access token is the token that a token issuer gives to a client for access to a resource server. A connection token is one kind of access token. |
 | account | An account is the identity that owns devices and receives messages. |
 | audit event | An audit event is a record of a security relevant action that holds no secret. |
+| binding proof | A binding proof is the proof of possession that the holder of a token pair signs with the bound key at the token exchange. |
+| bound key | A bound key is the key that a token issuer binds to a token pair and names in the `cnf` claim of the ID token. |
 | connection token | A connection token is the short-lived access token that a member presents to the gateway. |
 | device | A device is a client installation that is registered to an account. |
 | device token | A device token is the identifier that a push provider assigns to one device. |
 | gateway | The gateway is the server process that accepts sessions and HTTP requests. |
+| ID token | An ID token is the token of a token response that tells who signed in and which key the token issuer bound. |
+| key thumbprint | A key thumbprint is the base64url of the SHA-256 hash of the canonical JSON of the required members of a public key, as RFC 7638 defines it. |
+| listed issuer | A listed issuer is a token issuer that the configuration of the gateway names for the token exchange. |
+| minted token | A minted token is the connection token that the gateway signs itself at the token exchange with a key that lives only in memory. |
 | operator credential | An operator credential is the key pair that an operator uses to sign its requests. |
 | origin | An origin is the scheme, host and port that a client sends in the `Origin` header of a request. |
 | publish policy | The publish policy is the configured rules that tell which service may publish to which account and topic. |
@@ -47,6 +56,9 @@ This specification does not include:
 | secret | A secret is a value that gives access to the product or to a provider. |
 | session | A session is the WebSocket connection of one member, from its upgrade to its close. |
 | sign-in session | A sign-in session is the server-side record that links a browser cookie to the connection token of an account. |
+| signature proof | A signature proof is the proof of possession that a member signs with its signature key. |
+| token exchange | A token exchange is the request at the path `/v1/token` that turns a token pair of a listed issuer and two proofs of possession into a minted token. |
+| token pair | A token pair is the access token and the ID token of one token response of a token issuer. |
 | web push subscription | A web push subscription is the endpoint URL and the keys that a browser gives for push notifications. |
 
 ## 4. Concepts
@@ -58,6 +70,8 @@ It reads its configuration from environment variables.
 Each setting has a default or is necessary.
 Every limit of the gateway is a setting with a default.
 If a necessary setting is missing or a setting is not valid, the gateway prints the name of the setting and stops.
+Four optional settings belong to the token exchange and to the sign-in of the web app: `TOKEN_EXCHANGE_ISSUERS`, `TOKEN_EXCHANGE_REQUESTS_PER_MINUTE`, `OIDC_SIGNIN_SCOPES` and `OIDC_SIGNIN_CODE_HASH_CLAIM`.
+With none of them set, the gateway behaves as a gateway without them.
 
 ### 4.2 Secure by default
 
@@ -66,6 +80,7 @@ The gateway rejects every connection token until a token issuer is configured.
 The gateway rejects every publish request of a service until the publish policy has a rule.
 An empty origin allowlist permits no origin.
 The gateway accepts no connection token that is not bound to the key of its member.
+The token exchange does not exist until `TOKEN_EXCHANGE_ISSUERS` lists an issuer.
 Thus a gateway with an empty configuration accepts no session and no message.
 
 ### 4.3 Secrets
@@ -74,6 +89,7 @@ A secret is a value that gives access to the product or to a provider.
 A connection token, a proof of possession, a device token, the private key of an operator credential and the credentials of the providers are secrets.
 The gateway reads its secrets from environment variables or from files that only the owner can read.
 A secret does not appear in a log, in an audit event, in a metric or in an answer of the gateway.
+The one exception is the minted token in the answer of the token exchange: it goes to the member that proved possession of both keys, and to nobody else.
 
 ### 4.4 Logs and audit events
 
@@ -172,6 +188,84 @@ The gateway sends the header `Access-Control-Allow-Origin` only for an origin in
 The gateway verifies the certificate of every connection to a provider.
 The gateway does not offer a TLS version below 1.3.
 
+### 4.11 The token exchange
+
+A listed issuer signs a token pair: the access token and the ID token of one token response.
+The access token of a listed issuer is not a connection token.
+Its type is not `at+jwt`, and it names no key.
+The exchange turns a token pair and two proofs of possession into a minted token.
+The exchange is the path `/v1/token` with the method `POST`.
+If `TOKEN_EXCHANGE_ISSUERS` is absent, the path is an unknown path and the gateway answers with status 404.
+Thus a gateway without that setting has no exchange.
+
+The request has this wire format:
+
+- The header `Authorization` carries the access token after the scheme `DPoP`.
+- The header `DPoP` carries the signature proof.
+- The body is a JSON object with exactly the keys `id_token`, `binding_proof` and optionally `device_id`.
+- A `device_id` that is absent or null asks for a token of a service.
+
+The binding proof is a JSON Web Token with the type `dpop+jwt` that the bound key signs.
+Its header carries the public key of the bound key.
+Its payload carries the claims `htm`, `htu`, `iat`, `jti`, `ath` and `signature_jkt`.
+The `htm` claim is `POST`, the `htu` claim is the URL of the exchange without its query, and the `ath` claim is the base64url of the SHA-256 hash of the access token.
+The `signature_jkt` claim is the key thumbprint of the Ed25519 signature key of the member.
+
+The signature proof is an ordinary proof of possession that the signature key signs.
+It has the type `dpop+jwt` and the claims `htm`, `htu`, `iat`, `jti` and `ath` for the exchange.
+The gateway checks it with the check of the proof of possession of a request (SES-19 to SES-21), against the key thumbprint `signature_jkt`.
+
+The gateway checks a request in this order, and it stops at the first failed check:
+
+1. It checks the access token against the listed issuer of its `iss` claim, and then the ID token against the same issuer.
+   The check of the access token covers the signature, the algorithm, the type, the issuer, the audience, the scope, the lifetime and the validity times.
+   The check of the ID token covers the signature, the algorithm, the issuer, the audience, the lifetime and the validity times.
+   An ID token has no `scope` claim, so the scope check applies to the access token.
+2. It reads the `cnf` claim of the ID token and takes the key thumbprint of the bound key.
+3. It compares the `jti` claims of the two tokens and then their `sub` claims.
+   A token without a `jti` claim is refused.
+4. It checks the binding proof with the bound key, and then the signature proof against the key thumbprint `signature_jkt`.
+5. It checks the rate limit of the account, the revocation of the account, and then the device or the service.
+6. It mints the connection token.
+
+The answer of a successful exchange has status 200 and the header `Cache-Control: no-store`.
+Its body is a JSON object with the keys `access_token`, `token_type` and `expires_in`.
+The `access_token` is the minted token, the `token_type` is `DPoP`, and `expires_in` is the number of seconds until the minted token expires.
+
+The minted token is a connection token.
+It has the type `at+jwt`, and its `cnf.jkt` claim is the key thumbprint of the signature key.
+The gateway signs it with a key that lives only in the memory of the process.
+It passes the same checks as a connection token of the token issuer, and the gateway accepts it wherever it accepts a connection token.
+The key is gone when the process stops, so every minted token of an earlier process is void.
+
+The setting `token_types` of a listed issuer is the allowlist of the type `typ` of the access token at the exchange.
+Its default is `["at+jwt"]`.
+It applies only at the exchange, and only together with the `cnf` claim of the ID token and both proofs.
+A session and a route accept only the type `at+jwt` (SES-9), whatever `token_types` holds.
+
+Table 3 gives every refusal of the exchange.
+An error answer of the exchange holds no token, no claim, no proof and no key.
+
+Table 3: The refusals of the exchange
+
+| Status | Title | Reason |
+| --- | --- | --- |
+| 404 | `Not Found` | `TOKEN_EXCHANGE_ISSUERS` is absent, so the path is an unknown path (GTW-33). |
+| 400 | `Invalid exchange request` | The body is not a JSON object with exactly the keys `id_token` and `binding_proof` and optionally `device_id`. |
+| 401 | `Invalid access token` | The access token is absent or fails a check against the listed issuer. |
+| 401 | `Invalid ID token` | The ID token fails a check against the listed issuer. |
+| 401 | `Unbound token` | The ID token has no `cnf` claim. |
+| 401 | `Unsupported binding key` | The `cnf` claim of the ID token holds no public key of a supported type. |
+| 401 | `Unpaired tokens` | A token of the pair has no `jti` claim, or the two `jti` claims differ. |
+| 401 | `Subject mismatch` | The `sub` claims of the two tokens differ. |
+| 401 | `Invalid binding proof` | The binding proof is absent or fails a check. |
+| 401 | `Invalid signature proof` | The signature proof is absent or fails a check, or its key does not have the key thumbprint `signature_jkt`. |
+| 403 | `Account revoked` | The account of the pair is revoked. |
+| 403 | `Device not permitted` | The `device_id` names a device that is not registered to the account of the pair. |
+| 403 | `Service not permitted` | The request has no `device_id` and no rule of the publish policy names the subject of the pair. |
+| 429 | `Too Many Requests` | The account of the pair exceeds `TOKEN_EXCHANGE_REQUESTS_PER_MINUTE` in one minute. |
+| 503 | `Issuer unavailable` | The keys of the listed issuer cannot be read. |
+
 ## 5. Requirements
 
 ### Configuration and start
@@ -237,6 +331,39 @@ The gateway does not offer a TLS version below 1.3.
 - **GTW-41** The gateway must verify the certificate of every connection to a provider.
 - **GTW-42** The gateway must not offer a TLS version below 1.3.
 
+### The token exchange
+
+- **GTW-43** The gateway must read the issuers of the exchange from the setting `TOKEN_EXCHANGE_ISSUERS`, a JSON list of objects with the keys `issuer`, `audience` and optionally `token_types`.
+- **GTW-44** If `TOKEN_EXCHANGE_ISSUERS` is absent, the gateway must answer the path `/v1/token` with status 404.
+- **GTW-45** If `TOKEN_EXCHANGE_ISSUERS` is not valid, the gateway must refuse to start.
+- **GTW-46** The gateway must read the maximum number of exchange requests per account and minute from the setting `TOKEN_EXCHANGE_REQUESTS_PER_MINUTE`, whose default is 10.
+- **GTW-47** The gateway must accept the exchange only at the path `/v1/token` with the method `POST`.
+- **GTW-48** The gateway must answer an exchange request with status 400 and the title `Invalid exchange request` if its body is not a JSON object with exactly the keys `id_token` and `binding_proof` and optionally `device_id`.
+- **GTW-49** The gateway must read the access token of an exchange request from the `Authorization` header after the scheme `DPoP`.
+- **GTW-50** The gateway must check the access token of an exchange request against the listed issuer of its `iss` claim: signature, algorithm, type, issuer, audience, scope, lifetime and validity times.
+- **GTW-51** The gateway must check that the scope of the access token of an exchange request contains the configured scope.
+- **GTW-52** The gateway must accept at the exchange only a type `typ` of the access token that the `token_types` of the listed issuer names, whose default is `["at+jwt"]`.
+- **GTW-53** The gateway must check the ID token of an exchange request against the listed issuer of the access token: signature, algorithm, issuer, audience, lifetime and validity times.
+- **GTW-54** If the keys of the listed issuer cannot be read, the gateway must answer an exchange request with status 503 and the title `Issuer unavailable`.
+- **GTW-55** The gateway must answer an exchange request with status 401 and the title `Unbound token` if the ID token has no `cnf` claim.
+- **GTW-56** The gateway must answer an exchange request with status 401 and the title `Unsupported binding key` if the `cnf` claim of the ID token holds no public key of a supported type.
+- **GTW-57** The gateway must answer an exchange request with status 401 and the title `Unpaired tokens` if a token of the pair has no `jti` claim or if the two `jti` claims differ.
+- **GTW-58** The gateway must answer an exchange request with status 401 and the title `Subject mismatch` if the `sub` claims of the two tokens differ.
+- **GTW-59** The gateway must check the binding proof with the key of the `cnf` claim of the ID token, and it must answer with status 401 and the title `Invalid binding proof` if the proof is absent or fails a check.
+- **GTW-60** The gateway must check the signature proof with the check of the proof of possession of a request, against the key thumbprint `signature_jkt` of the binding proof, and it must answer with status 401 and the title `Invalid signature proof` if the proof is absent or fails a check.
+- **GTW-61** The gateway must stop at the first failed check of the order of section 4.11 and answer with the reason of that check.
+- **GTW-62** The gateway must answer an exchange request with status 429 and the title `Too Many Requests` if the account of the pair exceeds `TOKEN_EXCHANGE_REQUESTS_PER_MINUTE` in one minute.
+- **GTW-63** The gateway must answer an exchange request with status 403 and the title `Account revoked` if the account of the pair is revoked.
+- **GTW-64** The gateway must answer an exchange request with status 403 and the title `Device not permitted` if the `device_id` names a device that is not registered to the account of the pair.
+- **GTW-65** The gateway must answer an exchange request with status 403 and the title `Service not permitted` if the request has no `device_id` and no rule of the publish policy names the subject of the pair.
+- **GTW-66** The gateway must answer a successful exchange with status 200, a JSON object with the keys `access_token`, `token_type` and `expires_in`, and the header `Cache-Control: no-store`.
+- **GTW-67** The gateway must mint the connection token with a key that lives only in the memory of the process.
+- **GTW-68** The gateway must bind the minted token to the signature key of the signature proof with the `cnf.jkt` claim of its key thumbprint.
+- **GTW-69** The gateway must accept a minted token wherever it accepts a connection token.
+- **GTW-70** The gateway must refuse every minted token of an earlier process after a restart.
+- **GTW-71** The gateway must not write a token, a claim, a proof, a key or a secret to a log or to an error answer.
+- **GTW-72** If none of the settings `TOKEN_EXCHANGE_ISSUERS`, `TOKEN_EXCHANGE_REQUESTS_PER_MINUTE`, `OIDC_SIGNIN_SCOPES` and `OIDC_SIGNIN_CODE_HASH_CLAIM` is set, the gateway must behave as a gateway without these settings.
+
 ## 6. Verification
 
 | Requirement | Procedure |
@@ -279,3 +406,33 @@ The gateway does not offer a TLS version below 1.3.
 | GTW-40 | Start the gateway with `TLS_CERT_FILE` and `TLS_KEY_FILE` and send a request on the encrypted connection. Make sure that the answer has the header `Strict-Transport-Security`. |
 | GTW-41 | Configure a provider address whose certificate does not match its host. Publish a message to a device of that platform. Make sure that the gateway sends no request to the provider. |
 | GTW-42 | Start the gateway with `TLS_CERT_FILE` and `TLS_KEY_FILE` and connect with `openssl s_client -tls1_2`. Make sure that the handshake fails. |
+| GTW-43 | Start the gateway with `TOKEN_EXCHANGE_ISSUERS=[{"issuer":"https://issuer.test/","audience":"tukyr","token_types":["JWT"]}]`. Read the configuration. Make sure that it holds one issuer with its audience and its types. |
+| GTW-44 | Start the gateway without `TOKEN_EXCHANGE_ISSUERS`. Send a `POST` request to `/v1/token`. Make sure that the answer has status 404. |
+| GTW-45 | Start the gateway with `TOKEN_EXCHANGE_ISSUERS=not-json`. Make sure that the gateway does not start and the output names the setting `TOKEN_EXCHANGE_ISSUERS`. |
+| GTW-46 | Start the gateway without `TOKEN_EXCHANGE_REQUESTS_PER_MINUTE`. Read the configuration. Make sure that the limit is 10. Start the gateway with `TOKEN_EXCHANGE_REQUESTS_PER_MINUTE=2`. Make sure that the limit is 2. |
+| GTW-47 | Start the gateway with one listed issuer. Send a `GET` request to `/v1/token`. Make sure that the answer has status 405. |
+| GTW-48 | Send an exchange request with the body `{"id_token":"a","binding_proof":"b","other":"c"}`. Make sure that the answer has status 400 and the title `Invalid exchange request`. Repeat with a body that is not JSON and with a body without `binding_proof`. Make sure that each answer has status 400. |
+| GTW-49 | Send an exchange request with the header `Authorization: Bearer <access token of the test issuer>`. Make sure that the answer has status 401 and the title `Invalid access token`. Send the same request with the scheme `DPoP`. Make sure that the gateway reads the access token. |
+| GTW-50 | Send an exchange request whose access token has another issuer, another audience, another signature, an expired time or a lifetime of 2 hours. Make sure that each answer has status 401 and the title `Invalid access token`. |
+| GTW-51 | Send an exchange request whose access token has the scope `other.scope`. Make sure that the answer has status 401 and the title `Invalid access token`. |
+| GTW-52 | Send an exchange request whose access token has the type `JWT` to an issuer without `token_types`. Make sure that the answer has status 401 and the title `Invalid access token`. Repeat with `token_types` `["JWT"]`. Make sure that the gateway accepts the access token. |
+| GTW-53 | Send an exchange request whose ID token has another issuer, another audience, another signature, an expired time or a lifetime of 2 hours. Make sure that each answer has status 401 and the title `Invalid ID token`. |
+| GTW-54 | Start the gateway with a listed issuer that does not answer. Send an exchange request. Make sure that the answer has status 503 and the title `Issuer unavailable`. |
+| GTW-55 | Send an exchange request whose ID token has no `cnf` claim. Make sure that the answer has status 401 and the title `Unbound token`. |
+| GTW-56 | Send an exchange request whose ID token has a `cnf` claim with a key of a type that the gateway does not support. Make sure that the answer has status 401 and the title `Unsupported binding key`. |
+| GTW-57 | Send an exchange request whose access token has no `jti` claim. Make sure that the answer has status 401 and the title `Unpaired tokens`. Repeat with an ID token without `jti` and with an ID token that has another `jti`. |
+| GTW-58 | Send an exchange request whose ID token has the subject `a2` and whose access token has the subject `a1`. Make sure that the answer has status 401 and the title `Subject mismatch`. |
+| GTW-59 | Send an exchange request whose binding proof is signed by another key. Make sure that the answer has status 401 and the title `Invalid binding proof`. Repeat with a wrong `htm`, a wrong `htu`, a wrong `ath`, an `iat` of 61 seconds, a used `jti` and a proof without `signature_jkt`. |
+| GTW-60 | Send an exchange request without a `DPoP` header. Make sure that the answer has status 401 and the title `Invalid signature proof`. Repeat with a signature proof of another key than `signature_jkt`, a wrong `htm`, a wrong `htu`, a wrong `ath`, an `iat` of 61 seconds and a used `jti`. |
+| GTW-61 | Send an exchange request whose access token is expired and whose binding proof is signed by another key. Make sure that the answer has the title `Invalid access token`. Send an exchange request whose ID token has no `cnf` claim and whose signature proof is absent. Make sure that the answer has the title `Unbound token`. |
+| GTW-62 | Start the gateway with `TOKEN_EXCHANGE_REQUESTS_PER_MINUTE=2`. Send three valid exchange requests for account `a1` in one minute. Make sure that the third answer has status 429, the title `Too Many Requests` and the header `Retry-After`. Send a valid exchange request for account `a2`. Make sure that it succeeds. |
+| GTW-63 | Revoke account `a1`. Send a valid exchange request for `a1`. Make sure that the answer has status 403 and the title `Account revoked`. |
+| GTW-64 | Register device `d1` to account `a1`. Send an exchange request for `a1` with `device_id` `d2`. Make sure that the answer has status 403 and the title `Device not permitted`. Repeat with `device_id` `d1`. Make sure that the answer has status 200. |
+| GTW-65 | Send an exchange request for subject `p1` without `device_id` and with an empty publish policy. Make sure that the answer has status 403 and the title `Service not permitted`. Repeat with a publish policy rule that names `p1`. Make sure that the answer has status 200. |
+| GTW-66 | Send a valid exchange request. Make sure that the answer has status 200, the header `Cache-Control: no-store` and a JSON body with the keys `access_token`, `token_type` and `expires_in`, and that `token_type` is `DPoP`. |
+| GTW-67 | Make an exchange, stop the gateway and read its data directory. Make sure that no file of the data directory holds a key that verifies the minted token. |
+| GTW-68 | Make an exchange with a signature key. Decode the minted token. Make sure that its `cnf.jkt` claim is the key thumbprint of the public key of the signature key. Open a session with the minted token and a proof of possession of that key. Make sure that the session opens. Send a proof of another key. Make sure that the gateway refuses it. |
+| GTW-69 | Make an exchange for a registered device. Send a device registration and a publish request with the minted token and a valid proof of possession. Make sure that the gateway accepts both. |
+| GTW-70 | Make an exchange, restart the gateway and send a publish request with the minted token and a valid proof of possession. Make sure that the answer has status 401. |
+| GTW-71 | Send exchange requests with the access token `token-marker-3`, the ID token `id-token-marker-3`, the proof `proof-marker-3` and the subject `subject-marker-3`, and make each one fail. Read the log and the answers. Make sure that no log line and no answer holds one of the markers. |
+| GTW-72 | Run every test of the repository with none of the four settings in the environment. Make sure that every test passes and that a `POST` request to `/v1/token` gets status 404. |
