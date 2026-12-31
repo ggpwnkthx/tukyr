@@ -231,6 +231,30 @@ export async function createAuthentikIssuer(clock: Clock, options: AuthentikOpti
     return `${signingInput}.${base64url(signature)}`;
   }
 
+  /**
+   * The claims of one token of a pair: the claims of authentik, in the order
+   * of its tokens, with the changes of the test.
+   */
+  function claimsOf(claims: Record<string, unknown>, changes: Record<string, unknown> | undefined): Record<string, unknown> {
+    const issuedAt = changes?.iat ?? clock.now();
+    return {
+      iss: claims.iss,
+      sub: claims.sub,
+      aud: claims.aud,
+      azp: claims.azp,
+      ...(claims.scope === undefined ? {} : { scope: claims.scope }),
+      exp: changes?.exp ?? Number(issuedAt) + LIFETIME_SECONDS,
+      iat: issuedAt,
+      auth_time: claims.auth_time,
+      acr: claims.acr,
+      jti: claims.jti,
+      uid: claims.uid,
+      ...(claims.nonce === undefined ? {} : { nonce: claims.nonce }),
+      ...(claims.cnf === undefined ? {} : { cnf: claims.cnf }),
+      ...changes,
+    };
+  }
+
   return {
     url,
 
@@ -245,12 +269,11 @@ export async function createAuthentikIssuer(clock: Clock, options: AuthentikOpti
       const uid = createHash("sha256").update(sub).digest("base64url");
       // The nonce is in both tokens of the code grant only.
       const nonce = grant === "code" ? { nonce: crypto.randomUUID() } : {};
-      const claims = {
+      const common = {
         iss: url,
         sub,
         aud: audience,
         azp: audience,
-        exp: issuedAt + LIFETIME_SECONDS,
         iat: issuedAt,
         auth_time: issuedAt,
         acr: ACR,
@@ -258,9 +281,8 @@ export async function createAuthentikIssuer(clock: Clock, options: AuthentikOpti
         uid,
         ...nonce,
       };
-
-      const accessClaims = { ...claims, scope, ...changes.access?.claims };
-      const idClaims = { ...claims, cnf: { jwk: boundJwk }, ...changes.id?.claims };
+      const accessClaims = claimsOf({ ...common, scope }, changes.access?.claims);
+      const idClaims = claimsOf({ ...common, cnf: { jwk: boundJwk } }, changes.id?.claims);
       const accessToken = await sign(
         { typ: ACCESS_TOKEN_TYPE, alg: "RS256", kid: KEY_ID, ...changes.access?.header },
         accessClaims,
