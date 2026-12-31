@@ -381,6 +381,61 @@ test("IDN-18: a removed invite is absent", async () => {
   expect(opened(await records.list("invite"))).toEqual([]);
 });
 
+test("IDN-24: a read of an expired invite leaves the invite that takes its identifier", async () => {
+  const inviteId = id();
+  expect((await create("a1", { id: inviteId, expires_in: 60 })).status).toBe(201);
+  now = NOW + 60;
+
+  // The read of the expired record waits in the record store, while another request creates a new invite with the
+  // same identifier.
+  let release = (): void => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let first = true;
+  const pausing: RecordStore = {
+    async read(kind: string, recordId: string): Promise<Outcome<string>> {
+      const outcome = await records.read(kind, recordId);
+      if (first && recordId === inviteId) {
+        first = false;
+        await held;
+      }
+      return outcome;
+    },
+    write(kind: string, recordId: string, value: string): Promise<Outcome<void>> {
+      return records.write(kind, recordId, value);
+    },
+    remove(kind: string, recordId: string): Promise<Outcome<void>> {
+      return records.remove(kind, recordId);
+    },
+    list(kind: string): Promise<Outcome<string[]>> {
+      return records.list(kind);
+    },
+  };
+  const reading = openInviteStore(pausing, clock).read(inviteId);
+
+  const created = await create("a1", { id: inviteId });
+  expect(created.status).toBe(201);
+  release();
+  // The read ends after the creation. What it gives is not the point: the expired record is gone in any case.
+  await reading;
+
+  // The read of the expired record removed the expired record only: the new invite is where it was created.
+  expect(await invitesOf("a1")).toEqual([
+    { id: inviteId, state: "open", expires_at: now + DEFAULT_EXPIRY_SECONDS, redeemer: null, acceptance: null },
+  ]);
+  expect(await recordOf(inviteId)).toEqual({
+    id: inviteId,
+    account: "a1",
+    keyHash: KEY_HASH,
+    state: "open",
+    expiresAt: now + DEFAULT_EXPIRY_SECONDS,
+    redeemer: null,
+    acceptance: null,
+  });
+  expect((await remove("a1", inviteId)).status).toBe(204);
+});
+
 test("IDN-42: the redeemer reads the decision", async () => {
   const inviteId = id();
   const url = `${INVITES_URL}/${inviteId}/redemption`;

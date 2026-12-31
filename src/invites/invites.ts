@@ -118,14 +118,15 @@ const locks = new Map<string, Promise<void>>();
  * failure `not_found` if it does not exist any more: the writes of one invite
  * run one after the other, and each one looks at the record again before it
  * writes. A request that removed an invite while another request was about to
- * write it therefore leaves no record behind.
+ * write it therefore leaves no record behind. A read looks at the record
+ * without the lock, and takes the lock only to remove an expired record.
  */
 export function openInviteStore(records: RecordStore, clock: Clock): InviteStore {
   return {
     create(record: InviteRecord): Promise<Outcome<void>> {
       if (!isInvite(record)) return Promise.resolve(invalid());
       return serialized(locks, record.id, async () => {
-        const existing = await readInvite(records, clock.now(), record.id);
+        const existing = await readLocked(records, clock.now(), record.id);
         if (existing.ok) return failure("conflict", "The invite exists.");
         if (!(existing.kind === "failure" && existing.reason === "not_found")) return existing;
         return records.write(RECORD_KIND, record.id, JSON.stringify(record));
@@ -139,7 +140,7 @@ export function openInviteStore(records: RecordStore, clock: Clock): InviteStore
     save(record: InviteRecord): Promise<Outcome<void>> {
       if (!isInvite(record)) return Promise.resolve(invalid());
       return serialized(locks, record.id, async () => {
-        const existing = await readInvite(records, clock.now(), record.id);
+        const existing = await readLocked(records, clock.now(), record.id);
         if (!existing.ok) return existing;
         return records.write(RECORD_KIND, record.id, JSON.stringify(record));
       });
@@ -356,10 +357,39 @@ function isBase64Url(value: string, bytes: number): boolean {
 /**
  * Reads the invite of an identifier from the store.
  *
+ * A record whose expiry has come counts as absent and is removed. The removal
+ * runs under the lock of the invite and reads the record again under that
+ * lock: a create, a save or a removal of the same identifier waits for the
+ * lock, so the removal finds either the expired record or no record, and it
+ * never deletes an invite that was created after the read. A record that is
+ * no longer expired under the lock is such a new invite, and the read gives
+ * it.
+ */
+async function readInvite(records: RecordStore, now: number, id: string): Promise<Outcome<InviteRecord>> {
+  const found = await readRecord(records, id);
+  if (!found.ok || found.value.expiresAt > now) return found;
+  return serialized(locks, id, () => readLocked(records, now, id));
+}
+
+/**
+ * Reads the invite of an identifier while the caller holds the lock of the
+ * invite.
+ *
  * A record whose expiry has come is removed and counts as absent. A removal
  * that fails leaves the record to the next read, which tries again.
  */
-async function readInvite(records: RecordStore, now: number, id: string): Promise<Outcome<InviteRecord>> {
+async function readLocked(records: RecordStore, now: number, id: string): Promise<Outcome<InviteRecord>> {
+  const found = await readRecord(records, id);
+  if (!found.ok) return found;
+  if (found.value.expiresAt <= now) {
+    await records.remove(RECORD_KIND, id);
+    return absent();
+  }
+  return found;
+}
+
+/** Reads the record of an invite, which is a failure if the record is absent or is not an invite record. */
+async function readRecord(records: RecordStore, id: string): Promise<Outcome<InviteRecord>> {
   const read = await records.read(RECORD_KIND, id);
   if (!read.ok) {
     if (read.kind === "failure" && read.reason === "not_found") return absent();
@@ -368,10 +398,6 @@ async function readInvite(records: RecordStore, now: number, id: string): Promis
   const record = parseInvite(read.value);
   if (record === null || record.id !== id) {
     return failure("corrupt", "An invite record of the data directory is not an invite record.");
-  }
-  if (record.expiresAt <= now) {
-    await records.remove(RECORD_KIND, id);
-    return absent();
   }
   return success(record);
 }
