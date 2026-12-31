@@ -7,17 +7,22 @@ import { createIssuerKeys, type IssuerKeys } from "../src/auth/issuer.ts";
 import { createRevokedCheck } from "../src/auth/revoked.ts";
 import { createTokenCheck } from "../src/auth/tokens.ts";
 import type { Clock } from "../src/clock.ts";
-import { loadConfig } from "../src/config.ts";
+import { loadConfig, type PublishPolicy } from "../src/config.ts";
 import { openGroupStore, type GroupStore } from "../src/groups/groups.ts";
 import { openKeyPackagePool, type KeyPackagePool } from "../src/groups/keypackages.ts";
 import { createRouter, type Router } from "../src/http/router.ts";
 import { openGrantStore, type GrantStore } from "../src/messaging/grants.ts";
-import { messageDigest, openIdempotencyStore, type IdempotencyStore } from "../src/messaging/idempotency.ts";
+import { messageDigest, openIdempotencyStore } from "../src/messaging/idempotency.ts";
 import { pendingEventsOf, type PendingEvent } from "../src/messaging/queue.ts";
-import { publishRequestRoutes } from "../src/messaging/publish.ts";
-import { createRateLimiter, type RateLimiter } from "../src/messaging/ratelimit.ts";
+import {
+  acceptCheckedPublishRequest,
+  publishRequestRoutes,
+  type PublishRequest,
+  type PublishStores,
+} from "../src/messaging/publish.ts";
+import { createRateLimiter } from "../src/messaging/ratelimit.ts";
 import { openTopicStore, type TopicStore } from "../src/messaging/topics.ts";
-import type { Outcome } from "../src/result.ts";
+import { failure, success, type Outcome } from "../src/result.ts";
 import { openDeviceStore, type DeviceStore } from "../src/store/devices.ts";
 import { openRecordStore, type RecordStore } from "../src/store/records.ts";
 import { openRevocationStore, type RevocationStore } from "../src/store/revocations.ts";
@@ -30,6 +35,9 @@ const NOW = 1_700_000_000;
 
 /** The hour that a key is kept, in seconds. */
 const HOUR = 3600;
+
+/** The largest number of publish requests of one sender in one minute. */
+const LIMIT = 120;
 
 const ORIGIN = "https://gateway.test";
 const MESSAGES_URL = `${ORIGIN}/v1/messages`;
@@ -66,8 +74,6 @@ let grants: GrantStore;
 let topics: TopicStore;
 let pool: KeyPackagePool;
 let revocations: RevocationStore;
-let idempotency: IdempotencyStore;
-let limiter: RateLimiter;
 /** The signature key of the device `d1` of the account `a1`. */
 let first: MemberKey;
 /** The signature key of the device `d2` of the account `a1`. */
@@ -98,8 +104,6 @@ beforeEach(async () => {
   topics = openTopicStore(records);
   pool = openKeyPackagePool(records);
   revocations = value(await openRevocationStore(records));
-  idempotency = openIdempotencyStore(records);
-  limiter = createRateLimiter(120, 60, clock);
 
   await register("a1", "d1", first, "kp1");
   await register("a1", "d2", second, "kp2");
@@ -172,9 +176,38 @@ async function register(account: string, deviceId: string, key: MemberKey, packa
   ).toBe(true);
 }
 
+/** The publish policy of the given rules. */
+function policyOf(rules: string): PublishPolicy {
+  const environment = createTestEnv({ OIDC_ISSUER: issuer.url, PUBLISH_POLICY: rules });
+  environments.push(environment);
+  const loaded = loadConfig(environment.env);
+  if (loaded.kind !== "success") throw new Error("The environment of the test is not valid.");
+  return loaded.value.publishPolicy;
+}
+
+/**
+ * The stores of the publish request, with a new store of idempotency keys and
+ * a new limiter of 120 publish requests per minute for each call.
+ */
+function stores(policy: PublishPolicy = policyOf(RULE)): PublishStores {
+  return {
+    policy,
+    devices,
+    groups,
+    records,
+    topics,
+    revocations,
+    grants,
+    clock,
+    idempotency: openIdempotencyStore(records),
+    limiter: createRateLimiter(LIMIT, 60, clock),
+    maxChars: MAX_CHARS,
+  };
+}
+
 /**
  * A router with the route of the publish request, the given rules of the
- * publish policy, the store of the idempotency keys and the limiter of 120
+ * publish policy, a store of the idempotency keys and a limiter of 120
  * publish requests per minute. The check of the connection token is the check
  * of the gateway: the token check that demands a proof of possession and
  * refuses a revoked account.
@@ -187,19 +220,7 @@ function gateway(policy: string = RULE): Router {
   const config = loaded.value;
   const check = createRevokedCheck(createBoundTokenCheck(createTokenCheck(config, keys, clock), clock), revocations);
   const router = createRouter();
-  publishRequestRoutes(router, check, {
-    policy: config.publishPolicy,
-    devices,
-    groups,
-    records,
-    topics,
-    revocations,
-    grants,
-    clock,
-    idempotency,
-    limiter,
-    maxChars: MAX_CHARS,
-  });
+  publishRequestRoutes(router, check, stores(config.publishPolicy));
   return router;
 }
 
@@ -270,7 +291,7 @@ test("MSG-17: a repeated key gives the first identifier", async () => {
   expect(await eventsOf("a1", "d2")).toHaveLength(1);
 
   // The record of the key holds the digest of the application message and no text of a message.
-  const record = value(await idempotency.find("a1/d1", "k1"));
+  const record = value(await stores().idempotency.find("a1/d1", "k1"));
   expect(record).not.toContain(MESSAGE);
   expect(record).not.toContain(OTHER_MESSAGE);
   expect(keyRecord(record)).toEqual({
@@ -278,6 +299,7 @@ test("MSG-17: a repeated key gives the first identifier", async () => {
     key: "k1",
     digest: await messageDigest(MESSAGE),
     messageId: firstAnswer.message_id,
+    sequence: 1,
     at: NOW,
   });
 
@@ -323,7 +345,8 @@ test("MSG-18: a repeated key with another message gets 409", async () => {
   const again = await accepted(await publish(router, first, "a1", publishBody()));
   expect(again.message_id).toBe(firstAnswer.message_id);
 
-  // A key that is refused, because the request is not permitted, belongs to no message: it gives the status of the check that refuses it.
+  // A request that is refused leaves no key: the key belongs to no message, and the next request with it is a new message.
+  expect(value(await records.list("idempotency-key"))).toEqual([`${encodeURIComponent("a1/d1")}/k1`]);
   const forbidden = await publish(
     gateway("[]"),
     first,
@@ -333,22 +356,24 @@ test("MSG-18: a repeated key with another message gets 409", async () => {
   expect(forbidden.status).toBe(403);
   const permitted = await accepted(await publish(router, first, "a1", publishBody({ idempotency_key: "k2" })));
   expect(permitted.sequence).toBe(2);
+  expect(value(await records.list("idempotency-key"))).toEqual([`${encodeURIComponent("a1/d1")}/k1`, `${encodeURIComponent("a1/d1")}/k2`]);
 });
 
 test("MSG-19: a key is kept for one hour", async () => {
   const router = gateway();
 
+  const keys = stores().idempotency;
   const firstAnswer = await accepted(await publish(router, first, "a1", publishBody()));
 
   // One second before the end of the hour the key still gives the first message.
   now = NOW + HOUR - 1;
   expect((await accepted(await publish(router, first, "a1", publishBody()))).message_id).toBe(firstAnswer.message_id);
-  expect(value(await idempotency.sweep(now))).toBe(0);
+  expect(value(await keys.sweep(now))).toBe(0);
 
   // The store removes the key 3600 seconds after its first use.
   now = NOW + HOUR;
-  expect(value(await idempotency.sweep(now))).toBe(1);
-  expect(await idempotency.find("a1/d1", "k1")).toEqual({
+  expect(value(await keys.sweep(now))).toBe(1);
+  expect(await keys.find("a1/d1", "k1")).toEqual({
     kind: "failure",
     ok: false,
     reason: "not_found",
@@ -359,25 +384,100 @@ test("MSG-19: a key is kept for one hour", async () => {
   const secondAnswer = await accepted(await publish(router, first, "a1", publishBody()));
   expect(secondAnswer.message_id).not.toBe(firstAnswer.message_id);
   expect(secondAnswer.sequence).toBe(2);
-  expect(keyRecord(value(await idempotency.find("a1/d1", "k1")))).toEqual({
+  expect(keyRecord(value(await keys.find("a1/d1", "k1")))).toEqual({
     sender: "a1/d1",
     key: "k1",
     digest: await messageDigest(MESSAGE),
     messageId: secondAnswer.message_id,
+    sequence: 2,
     at: NOW + HOUR,
   });
   expect(await messageIds()).toHaveLength(2);
 
   // A sweep keeps the key of another sender whose hour is not over.
   const other = await accepted(await publish(router, second, "a1", publishBody()));
-  expect(value(await idempotency.sweep(now))).toBe(0);
-  expect(keyRecord(value(await idempotency.find("a1/d2", "k1"))).messageId).toBe(other.message_id);
+  expect(value(await keys.sweep(now))).toBe(0);
+  expect(keyRecord(value(await keys.find("a1/d2", "k1"))).messageId).toBe(other.message_id);
 
   // An hour later the route removes the keys whose hour is over, of every sender, and keeps the key of the new message.
   now = NOW + 2 * HOUR;
   const third = await accepted(await publish(router, first, "a1", publishBody({ idempotency_key: "k2" })));
   expect(third.sequence).toBe(4);
   expect(value(await records.list("idempotency-key"))).toEqual([`${encodeURIComponent("a1/d1")}/k2`]);
-  expect((await idempotency.find("a1/d1", "k1")).ok).toBe(false);
-  expect((await idempotency.find("a1/d2", "k1")).ok).toBe(false);
+  expect((await keys.find("a1/d1", "k1")).ok).toBe(false);
+  expect((await keys.find("a1/d2", "k1")).ok).toBe(false);
+});
+
+test("MSG-17: a repeated key gives the first sequence after the message is gone", async () => {
+  const router = gateway();
+
+  const firstAnswer = await accepted(await publish(router, first, "a1", publishBody()));
+  expect(firstAnswer.sequence).toBe(1);
+
+  // The record of the message is gone, as it is after the last receipt of its pending events.
+  expect((await records.remove("message", `${DEVICE_GROUP}/${firstAnswer.message_id}`)).ok).toBe(true);
+  expect(await messageIds()).toEqual([]);
+
+  // The repeated key gives the identifier and the sequence number of the first message, and creates no message.
+  const again = await accepted(await publish(router, first, "a1", publishBody()));
+  expect(again.message_id).toBe(firstAnswer.message_id);
+  expect(again.sequence).toBe(firstAnswer.sequence);
+  expect(await messageIds()).toEqual([]);
+  expect(await eventsOf("a1", "d1")).toHaveLength(1);
+});
+
+test("M2-S2-T07: the shared function takes a checked request, a member and its account", async () => {
+  const request: PublishRequest = {
+    recipient: "a1",
+    channel: "device",
+    topic: "alerts",
+    message: MESSAGE,
+    ttlSeconds: null,
+    displayText: null,
+    idempotencyKey: "k1",
+  };
+  const shared = stores();
+
+  // The function reads no request over HTTP: it accepts the message of a member and keeps its key.
+  const accepted = await acceptCheckedPublishRequest(request, "d1", "a1", shared);
+  expect(accepted).toEqual(success({ messageId: expect.any(String), sequence: 1 }));
+  const messageId = accepted.ok ? accepted.value.messageId : "";
+  expect(await messageIds()).toEqual([`${DEVICE_GROUP}/${messageId}`]);
+
+  // A repeated key gives the first message, and a key of another application message is a conflict.
+  expect(await acceptCheckedPublishRequest(request, "d1", "a1", shared)).toEqual(success({ messageId, sequence: 1 }));
+  expect(await acceptCheckedPublishRequest({ ...request, message: OTHER_MESSAGE }, "d1", "a1", shared)).toEqual(
+    failure("conflict", "The idempotency key belongs to another message."),
+  );
+
+  // The failure of a check has the reason of the code of table 4 of the messaging specification.
+  expect(await acceptCheckedPublishRequest({ ...request, idempotencyKey: "" }, "d1", "a2", shared)).toEqual(
+    failure("forbidden", "A device message goes only to its own account."),
+  );
+  expect(await acceptCheckedPublishRequest({ ...request, channel: "service", idempotencyKey: "" }, "service:p2", "p2", shared)).toEqual(
+    failure("forbidden", "No rule permits this service, account and topic."),
+  );
+  expect(
+    await acceptCheckedPublishRequest(
+      { ...request, idempotencyKey: "", message: "A".repeat(MAX_CHARS + 1) },
+      "d1",
+      "a1",
+      shared,
+    ),
+  ).toEqual(failure("too_large", "The application message is too large."));
+  expect(await acceptCheckedPublishRequest({ ...request, idempotencyKey: "" }, "d1", "a1", shared)).toEqual(
+    success({ messageId: expect.any(String), sequence: 2 }),
+  );
+
+  // A key of another member is another key, and a key that cannot be kept after the acceptance does not change the outcome.
+  const other = await acceptCheckedPublishRequest({ ...request, message: OTHER_MESSAGE }, "d2", "a1", shared);
+  expect(other).toEqual(success({ messageId: expect.any(String), sequence: 3 }));
+  const failing: PublishStores = {
+    ...shared,
+    idempotency: { ...shared.idempotency, save: async () => failure("unwritable", "The record cannot be written.") },
+  };
+  expect(
+    await acceptCheckedPublishRequest({ ...request, message: OTHER_MESSAGE, idempotencyKey: "k2" }, "d1", "a1", failing),
+  ).toEqual(success({ messageId: expect.any(String), sequence: 4 }));
+  expect(await messageIds()).toHaveLength(4);
 });

@@ -20,8 +20,8 @@
  * | --- | --- |
  * | the connection token is absent or not valid | 401 |
  * | the body, the recipient, the topic or the channel is not valid | 400 |
- * | the application message is larger than the largest message of the gateway | 413 |
  * | the sender has sent 120 publish requests in the last minute | 429 |
+ * | the application message is larger than the largest message of the gateway | 413 |
  * | the token names no device of its account and no rule permits the service | 403 |
  * | a service sends on a channel other than `service` | 403 |
  * | a device message goes to another account, or has no grant, or no rule and no grant permit the service | 403 |
@@ -37,48 +37,59 @@
  * and a request of a service that no rule of the publish policy permits gets
  * `problem(403, "Forbidden", "No rule permits this service, account and topic.")`.
  *
+ * ## The steps of a publish request
+ *
+ * `acceptCheckedPublishRequest` does every step that follows the reading of the
+ * request and the finding of its member, for a publish request over HTTP and
+ * for a `publish` frame alike: the limit, the size of the application message,
+ * the policy of a service, the revocation of the recipient, the channel, the
+ * idempotency key, the acceptance and the grants. It takes the request that
+ * `checkPublishRequest` read, the member, the account of the member and the
+ * stores, and it gives the identifier and the sequence number of the message.
+ *
+ * A failure of one of these steps has the reason of the code of table 4 of the
+ * messaging specification: `bad_request`, `forbidden`, `not_found`, `conflict`,
+ * `too_large` or `rate_limited`. A failure of a store is given as it is, and
+ * the route answers it with status 500.
+ *
  * ## The idempotency key and the rate limit
  *
- * The route keeps an idempotency key and counts a publish request when the
- * wiring gives it the store of the keys and the limiter of `PublishStores`. A
- * wiring that gives neither gets the route as it was: no key is kept and no
- * request is counted, so that a test of another card that repeats one key in
- * every request is not refused.
+ * The sender of the key and of the limit is the member that sends the message,
+ * as `checkChannel` names it: `service:<account>` or `<account>/<deviceId>`. A
+ * key belongs to one sender, and a request without a key is a new message every
+ * time.
  *
- * The sender of both is the member that sends the message, as `checkChannel`
- * names it: `service:<account>` or `<account>/<deviceId>`.
- *
- * The limiter counts the requests of one sender in the minute that ends at the
- * request, after the body of the request was read. A sender that sent 120
- * requests in that minute gets
+ * The limiter is asked first, before the policy and before any store is read,
+ * so that every request of a sender is counted: a request that is refused and a
+ * request that repeats a key are counted like a request that is accepted. A
+ * sender that sent 120 requests in the minute that ends at its request gets the
+ * failure `rate_limited`, which the route answers with
  * `problem(429, "Too many requests", "The sender exceeds 120 publish requests per minute.")`,
- * and the refused request is not counted. A request that fails before the
- * member of its token is found, a request without a valid token and a request
- * whose body is not a publish request, is not counted.
+ * and the refused request is not counted.
  *
- * The route looks for the key of a request whose body holds one after every
- * check of the request and before it accepts the message, so that a repeated
- * request that is not permitted any more gets the status of the check that
- * refuses it.
+ * The function looks for the key of a request after every check of the request
+ * and before it accepts the message, so that a repeated request that is not
+ * permitted any more gets the failure of the check that refuses it.
  *
- * | The key of the sender | The answer |
+ * | The key of the sender | The outcome |
  * | --- | --- |
- * | the store has no record of the key | the message is accepted, and the key is kept with the identifier of the message |
- * | the record belongs to the same application message and its lifetime is not over | status 202 with the identifier of the first message, and no new message |
- * | the record belongs to another application message and its lifetime is not over | `problem(409, "Conflict", "The idempotency key belongs to another message.")` |
+ * | the store has no record of the key | the message is accepted, and the key is kept with the identifier and the sequence number of the message |
+ * | the record belongs to the same application message and its lifetime is not over | the identifier and the sequence number of the first message, and no new message |
+ * | the record belongs to another application message and its lifetime is not over | `failure("conflict", "The idempotency key belongs to another message.")` |
  * | the lifetime of the record is over | the message is accepted, and the record of the key is replaced |
  *
  * The digest of the record is the digest of the application message alone, as
  * the card M2-S2-T07 says: a repeated key with the same application message
  * gives the first message, whatever the other fields of the request are. The
- * answer to a repeated key carries the sequence number of the record of the
- * first message, and the sequence `0` when the gateway keeps no record of that
- * message any more.
+ * record of a key holds the sequence number of the first message, so that the
+ * answer to a repeated key keeps that number after the record of the message is
+ * gone.
  *
  * A key is kept for one hour after its first use, and the time is the time of
- * the clock of the gateway. The route removes the keys whose hour is over at
+ * the clock of the gateway. The function removes the keys whose hour is over at
  * most once a minute, when it gets a request with a key, and a failure of that
- * removal changes no answer.
+ * removal changes no outcome. The time of the last removal belongs to the store
+ * of the keys, so that the route and a `publish` frame share it.
  *
  * The requests of one sender and one key take their turn, so that a request
  * that a sender repeats while the gateway still accepts the first one waits for
@@ -86,9 +97,8 @@
  * the acceptance of the message and the keeping of the key.
  *
  * A message is accepted before its key is kept. A failure of the store of the
- * keys after the acceptance does not change the answer: the message is
+ * keys after the acceptance does not change the outcome: the message is
  * accepted, and the key is lost.
- *
  * ## The channel, the grant and the group
  *
  * `checkChannel` checks the channel of a message, the permission of its sender
@@ -199,7 +209,7 @@ import { openEventLog } from "../groups/events.ts";
 import { withGroupLock, type GroupRecord, type GroupStore } from "../groups/groups.ts";
 import { problem } from "../http/answers.ts";
 import type { Router } from "../http/router.ts";
-import { failure, success, type Failure, type Outcome } from "../result.ts";
+import { failure, success, type Failure, type Outcome, type Unknown } from "../result.ts";
 import type { DeviceStore } from "../store/devices.ts";
 import type { RecordStore } from "../store/records.ts";
 import type { RevocationStore } from "../store/revocations.ts";
@@ -236,7 +246,8 @@ export interface MessageRecord {
  * publish request reads.
  *
  * Every member is required: a wiring that forgets the store of the
- * revocations, the grants or the largest message does not compile.
+ * revocations, the grants, the idempotency keys, the limiter or the largest
+ * message does not compile.
  */
 export interface PublishStores {
   policy: PublishPolicy;
@@ -248,16 +259,10 @@ export interface PublishStores {
   /** The grants of the accounts. */
   grants: GrantStore;
   clock: Clock;
-  /**
-   * The idempotency keys of the senders. A wiring that passes no store keeps
-   * no key: every request is a new message.
-   */
-  idempotency?: IdempotencyStore;
-  /**
-   * The limiter of the publish requests of a sender. A wiring that passes no
-   * limiter counts no request.
-   */
-  limiter?: RateLimiter;
+  /** The idempotency keys of the senders. */
+  idempotency: IdempotencyStore;
+  /** The limiter of the publish requests of a sender. */
+  limiter: RateLimiter;
   /**
    * The largest number of characters of the base64url text of an application
    * message: the `maxChars` that the wiring passes to `publishHandler` of
@@ -286,6 +291,9 @@ const KEY_SWEEP_INTERVAL_SECONDS = 60;
 
 /** The requests of one sender and one idempotency key that wait for the request before them. */
 const keyTurns = new Map<string, Promise<void>>();
+
+/** The time of the last removal of the keys whose lifetime is over, for each store of idempotency keys. */
+const lastSweeps = new WeakMap<IdempotencyStore, number>();
 
 /** The largest number of characters of a recipient, a display text and an idempotency key. */
 const MAX_TEXT_LENGTH = 128;
@@ -615,48 +623,164 @@ export function publishAnswer(status: number, messageId: string, sequence: numbe
   });
 }
 
+/** The answer to an accepted publish request: the identifier of its message and its sequence number. */
+export interface PublishedMessage {
+  messageId: string;
+  sequence: number;
+}
+
+/**
+ * Accepts a publish request that was read and whose member was found, and
+ * gives the identifier and the sequence number of its message.
+ *
+ * The `request` is the request that `checkPublishRequest` read, the `member`
+ * is the member that sends it, as `publishSender` finds it or as the session
+ * names it: the device identifier of a client device or `service:<account>`.
+ * The `account` is the account of the member.
+ *
+ * The function runs the steps of the section "The steps of a publish request"
+ * of this module in this order, and the first one that fails gives its
+ * failure:
+ *
+ * | Step | Failure |
+ * | --- | --- |
+ * | the sender sent 120 publish requests in the minute that ends at this request | `rate_limited`: `The sender exceeds 120 publish requests per minute.` |
+ * | the application message is larger than `maxChars` characters | `too_large`: `The application message is too large.` |
+ * | a service that no rule of the policy permits | `forbidden`: `No rule permits this service, account and topic.` |
+ * | the account of the recipient is revoked | `forbidden`: `The account of the recipient is revoked.` |
+ * | the channel, the grant, the group, the membership or the device of the recipient fails its check | the failure of `checkChannel` |
+ * | the idempotency key of the sender belongs to another application message | `conflict`: `The idempotency key belongs to another message.` |
+ * | the message is not accepted | the failure of `acceptPublishRequest` |
+ *
+ * The reasons of these failures are the codes of table 4 of the messaging
+ * specification, and a failure of a store is given as it is. A request
+ * without an idempotency key is a new message every time. A request with a
+ * key that the sender used for the same application message less than an hour
+ * ago gives the identifier and the sequence number of the first message and
+ * accepts no message.
+ *
+ * An accepted message from an account to another account sets the grants of
+ * `markReplied`. A failure of the grant store after the acceptance does not
+ * change the outcome: the message is accepted.
+ */
+export async function acceptCheckedPublishRequest(
+  request: PublishRequest,
+  member: string,
+  account: string,
+  stores: PublishStores,
+): Promise<Outcome<PublishedMessage>> {
+  const who = qualifiedSender(member, account);
+
+  // The limit is asked before the policy and before any store is read: every request of a sender is counted.
+  const taken = stores.limiter.take(who, stores.clock.now());
+  if (!taken.ok) return checkFailure(taken);
+
+  if (request.message.length > stores.maxChars) return tooLarge();
+  if (isServiceMember(member) && !stores.policy.permits(account, request.recipient, request.topic)) {
+    return failure("forbidden", "No rule permits this service, account and topic.");
+  }
+
+  // The revocation is checked before the group is looked for, as it is in `acceptPublishRequest`.
+  const revoked = await stores.revocations.isRevoked(request.recipient);
+  if (!revoked.ok) return revoked;
+  if (revoked.value) return failure("forbidden", "The account of the recipient is revoked.");
+
+  const channel = await checkChannel(request, who, stores.grants, stores.policy, stores.groups, stores.devices);
+  if (!channel.ok) return checkFailure(channel);
+
+  const key = request.idempotencyKey;
+  if (key === "") return acceptAndMark(request, member, account, stores);
+
+  const digest = await messageDigest(request.message);
+  return withKeyTurn(JSON.stringify([who, key]), async (): Promise<Outcome<PublishedMessage>> => {
+    const now = stores.clock.now();
+    await sweepKeys(stores.idempotency, now);
+
+    const found = await stores.idempotency.find(who, key);
+    if (!found.ok) {
+      if (!(found.kind === "failure" && found.reason === "not_found")) return found;
+    } else {
+      const record = parseIdempotencyRecord(found.value);
+      if (record === null) return corruptKey();
+      if (!keyExpired(record.at, now)) {
+        if (record.digest !== digest) return failure("conflict", "The idempotency key belongs to another message.");
+        return success({ messageId: record.messageId, sequence: record.sequence });
+      }
+    }
+
+    const accepted = await acceptPublishRequest(request, member, account, stores);
+    if (!accepted.ok) return checkFailure(accepted);
+    // The message is accepted before its key is kept: a key that cannot be kept is lost, and the outcome does not change.
+    await stores.idempotency.save(who, key, digest, accepted.value.id, stores.clock.now(), accepted.value.sequence);
+    // The message between two accounts is accepted: `markReplied` sets its grants to `replied`. A store that
+    // fails here loses no permission that an account gave, and the accepted message keeps its answer.
+    if (request.channel === "conversation" && !isServiceMember(member)) {
+      await markReplied(stores.grants, request.recipient, account);
+    }
+    return success({ messageId: accepted.value.id, sequence: accepted.value.sequence });
+  });
+}
+
+/** Accepts the message of a request, sets the grants of a message between two accounts and gives the answer. */
+async function acceptAndMark(
+  request: PublishRequest,
+  member: string,
+  account: string,
+  stores: PublishStores,
+): Promise<Outcome<PublishedMessage>> {
+  const accepted = await acceptPublishRequest(request, member, account, stores);
+  if (!accepted.ok) return checkFailure(accepted);
+  if (request.channel === "conversation" && !isServiceMember(member)) {
+    await markReplied(stores.grants, request.recipient, account);
+  }
+  return success({ messageId: accepted.value.id, sequence: accepted.value.sequence });
+}
+
+/**
+ * Gives the failure of a check with the reason of the code of table 4 of the
+ * messaging specification: `invalid` is the code `bad_request`, and `revoked`
+ * is the code `forbidden`. A failure of a store is given as it is.
+ */
+function checkFailure(outcome: Failure | Unknown): Failure | Unknown {
+  if (outcome.kind !== "failure") return outcome;
+  if (outcome.reason === "invalid") return failure("bad_request", outcome.message);
+  if (outcome.reason === "revoked") return failure("forbidden", outcome.message);
+  return outcome;
+}
+
+/**
+ * Removes the idempotency keys whose lifetime is over, at most once a minute
+ * for one store.
+ *
+ * The time of the last removal belongs to the store of the keys and not to
+ * the caller, so that the route and a `publish` frame remove the keys
+ * together. A failure of the removal is not given: the lookup of a key tells
+ * whether its lifetime is over.
+ */
+async function sweepKeys(keys: IdempotencyStore, now: number): Promise<void> {
+  const sweptAt = lastSweeps.get(keys);
+  if (sweptAt !== undefined && now - sweptAt < KEY_SWEEP_INTERVAL_SECONDS) return;
+  lastSweeps.set(keys, now);
+  await keys.sweep(now);
+}
+
 /**
  * Adds the route `POST /v1/messages` to a router.
  *
  * A request with another method gets status 405, and a request without a
  * valid connection token gets status 401 and changes nothing. A request whose
- * body is not a publish request gets status 400, and a request whose
- * application message is larger than the largest message of the gateway gets
- * status 413. A request whose token names no device of its account is a
- * request of a service: it gets status 403 unless a rule of the publish
- * policy permits the service, the recipient and the topic. A request for a
- * revoked account gets status 403, and a request without an unbroken group
- * gets status 409.
+ * body is not a publish request gets status 400. Then the route finds the
+ * member of the token, calls `acceptCheckedPublishRequest` and answers its
+ * outcome: status 202 with the keys `message_id` and `sequence` for an
+ * accepted message, the status of table 4 of the messaging specification for
+ * the failure of a check, and status 500 for the failure of a store.
  *
- * A service that sends on a channel other than `service` gets status 403, as
- * do a device message for another account, a conversation message without a
- * grant and a reply to a service without a rule and without a grant. A
- * request whose sender is not a member of the group of the message gets
- * status 403, and a request for a recipient account without a registered
- * device gets status 404.
- *
- * An accepted message from an account to another account sets the grant of
- * the account of the sender in the grant store of the recipient to `replied`,
- * and sets the grant of the recipient in the store of the sender to `replied`
- * when it is absent or `granted`. A failure of the grant store after the
- * acceptance does not change the answer: the message is accepted.
- *
- * An accepted request answers with status 202 and the keys `message_id` and
- * `sequence`. The route writes nothing to a log.
+ * The route holds no state of its own, and it writes nothing to a log.
  *
  * `check` checks the connection token of the request, which is a bound check
  * when the gateway wires one.
- *
- * The route keeps the idempotency keys of the senders and counts the publish
- * requests of a sender when `stores` holds the store of the keys and the
- * limiter, as the section "The idempotency key and the rate limit" of this
- * module describes. It holds the time of its last removal of the keys whose
- * lifetime is over, and nothing else.
  */
 export function publishRequestRoutes(router: Router, check: TokenCheck, stores: PublishStores): void {
-  /** The time of the last removal of the keys whose lifetime is over, or `null` if the route removed none. */
-  let sweptAt: number | null = null;
-
   router.add("POST", PATH, async (request: Request): Promise<Response> => {
     const claims = await check(request);
     if (!claims.ok) return problem(401, "Unauthorized", "The connection token is absent or not valid.");
@@ -667,133 +791,37 @@ export function publishRequestRoutes(router: Router, check: TokenCheck, stores: 
         ? problem(400, "Invalid request", checked.message)
         : problem(500, "Internal Server Error", "The gateway could not read the publish request.");
     }
-    if (checked.value.message.length > stores.maxChars) {
-      return problem(413, "Content Too Large", "The application message is too large.");
-    }
 
     const sender = await publishSender(claims.value, stores.devices, stores.records);
     if (!sender.ok) {
       return problem(500, "Internal Server Error", "The gateway could not find the member of the connection token.");
     }
-    const account = claims.value.subject;
-    const member = sender.value;
-    const who = qualifiedSender(member, account);
-
-    // Every request of a sender that got this far is counted, whatever the answer to it is.
-    if (stores.limiter !== undefined) {
-      const taken = stores.limiter.take(who, stores.clock.now());
-      if (!taken.ok) return problem(429, "Too many requests", "The sender exceeds 120 publish requests per minute.");
-    }
-    if (isServiceMember(member) && !stores.policy.permits(account, checked.value.recipient, checked.value.topic)) {
-      return problem(403, "Forbidden", "No rule permits this service, account and topic.");
-    }
-
-    // The revocation is checked before the group is looked for, as it is in `acceptPublishRequest`.
-    const revoked = await stores.revocations.isRevoked(checked.value.recipient);
-    if (!revoked.ok) return problem(500, "Internal Server Error", "The gateway could not accept the message.");
-    if (revoked.value) return problem(403, "Forbidden", "The account of the recipient is revoked.");
-
-    const channel = await checkChannel(
-      checked.value,
-      who,
-      stores.grants,
-      stores.policy,
-      stores.groups,
-      stores.devices,
-    );
-    if (!channel.ok) return channelAnswer(channel);
-
-    const keys = stores.idempotency;
-    const key = checked.value.idempotencyKey;
-    if (keys === undefined || key === "") {
-      return acceptedAnswer(checked.value, member, account, await acceptPublishRequest(checked.value, member, account, stores), stores.grants);
-    }
-
-    const digest = await messageDigest(checked.value.message);
-    return withKeyTurn(JSON.stringify([who, key]), async (): Promise<Response> => {
-      const now = stores.clock.now();
-      if (sweptAt === null || now - sweptAt >= KEY_SWEEP_INTERVAL_SECONDS) {
-        sweptAt = now;
-        // A failure of the removal changes no answer: the lookup of the key tells whether its lifetime is over.
-        await keys.sweep(now);
-      }
-
-      const found = await keys.find(who, key);
-      if (!found.ok) {
-        if (!(found.kind === "failure" && found.reason === "not_found")) return keyFailure();
-      } else {
-        const record = parseIdempotencyRecord(found.value);
-        if (record === null) return keyFailure();
-        if (!keyExpired(record.at, now)) {
-          if (record.digest !== digest) return problem(409, "Conflict", "The idempotency key belongs to another message.");
-          const sequence = await sequenceOfMessage(stores.records, channel.value, record.messageId);
-          if (!sequence.ok) return keyFailure();
-          return publishAnswer(202, record.messageId, sequence.value);
-        }
-      }
-
-      const accepted = await acceptPublishRequest(checked.value, member, account, stores);
-      if (!accepted.ok) return acceptedAnswer(checked.value, member, account, accepted, stores.grants);
-      // The message is accepted before its key is kept: a key that cannot be kept is lost, and the answer does not change.
-      await keys.save(who, key, digest, accepted.value.id, stores.clock.now());
-      return acceptedAnswer(checked.value, member, account, accepted, stores.grants);
-    });
+    return publishOutcome(await acceptCheckedPublishRequest(checked.value, sender.value, claims.value.subject, stores));
   });
 }
 
-/**
- * Answers a publish request whose message `acceptPublishRequest` accepted or
- * refused.
- *
- * A message between two accounts that is accepted sets its grants to
- * `replied` with `markReplied`. A failure of the grant store after the
- * acceptance does not change the answer: the message is accepted.
- */
-async function acceptedAnswer(
-  request: PublishRequest,
-  member: string,
-  account: string,
-  accepted: Outcome<MessageRecord>,
-  grants: GrantStore,
-): Promise<Response> {
-  if (!accepted.ok) {
-    if (accepted.kind === "failure") {
-      if (accepted.reason === "revoked") return problem(403, "Forbidden", accepted.message);
-      if (accepted.reason === "too_large") return problem(413, "Content Too Large", accepted.message);
-      if (accepted.reason === "conflict") return problem(409, "Conflict", accepted.message);
-      if (accepted.reason === "forbidden") return problem(403, "Forbidden", accepted.message);
+/** The answer of the route to the outcome of `acceptCheckedPublishRequest`. */
+function publishOutcome(outcome: Outcome<PublishedMessage>): Response {
+  if (outcome.ok) return publishAnswer(202, outcome.value.messageId, outcome.value.sequence);
+  if (outcome.kind === "failure") {
+    switch (outcome.reason) {
+      case "bad_request":
+        return problem(400, "Invalid request", outcome.message);
+      case "forbidden":
+        return problem(403, "Forbidden", outcome.message);
+      case "not_found":
+        return problem(404, "Not Found", outcome.message);
+      case "conflict":
+        return problem(409, "Conflict", outcome.message);
+      case "too_large":
+        return problem(413, "Content Too Large", outcome.message);
+      case "rate_limited":
+        return problem(429, "Too many requests", "The sender exceeds 120 publish requests per minute.");
+      default:
+        break;
     }
-    return problem(500, "Internal Server Error", "The gateway could not accept the message.");
   }
-  if (request.channel === "conversation" && !isServiceMember(member)) {
-    await markReplied(grants, request.recipient, account);
-  }
-  return publishAnswer(202, accepted.value.id, accepted.value.sequence);
-}
-
-/** The answer to a publish request whose idempotency key or first message could not be read. */
-function keyFailure(): Response {
-  return problem(500, "Internal Server Error", "The gateway could not read the idempotency key.");
-}
-
-/**
- * The sequence number of the record of a message, or `0` if the gateway keeps
- * no record of the message any more.
- */
-async function sequenceOfMessage(records: RecordStore, groupId: string, messageId: string): Promise<Outcome<number>> {
-  const read = await records.read(MESSAGE_RECORD_KIND, `${groupId}/${messageId}`);
-  if (!read.ok) {
-    if (read.kind === "failure" && read.reason === "not_found") return success(0);
-    return read;
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(read.value);
-  } catch {
-    return corruptMessage();
-  }
-  if (!isRecord(parsed) || typeof parsed.sequence !== "number") return corruptMessage();
-  return success(parsed.sequence);
+  return problem(500, "Internal Server Error", "The gateway could not accept the message.");
 }
 
 /**
@@ -822,17 +850,6 @@ function settled(): undefined {
 /** The sender of `checkChannel` for the member of a connection token: `service:<account>` or `<account>/<deviceId>`. */
 function qualifiedSender(member: string, account: string): string {
   return isServiceMember(member) ? member : `${account}/${member}`;
-}
-
-/** The answer to a publish request whose channel, grant or group failed its check. */
-function channelAnswer(outcome: Outcome<unknown>): Response {
-  if (outcome.kind === "failure") {
-    if (outcome.reason === "bad_request") return problem(400, "Invalid request", outcome.message);
-    if (outcome.reason === "forbidden" || outcome.reason === "revoked") return problem(403, "Forbidden", outcome.message);
-    if (outcome.reason === "not_found") return problem(404, "Not Found", outcome.message);
-    if (outcome.reason === "conflict") return problem(409, "Conflict", outcome.message);
-  }
-  return problem(500, "Internal Server Error", "The gateway could not check the channel of the message.");
 }
 
 /**
@@ -1147,8 +1164,8 @@ function invalidSender(): Failure {
   return failure("invalid", "The account and the member of a message must not be empty and must not hold the character /.");
 }
 
-function corruptMessage(): Failure {
-  return failure("corrupt", "A message record of the data directory is not a message record.");
+function corruptKey(): Failure {
+  return failure("corrupt", "An idempotency-key record of the data directory is not an idempotency-key record.");
 }
 
 function invalidToken(): Failure {

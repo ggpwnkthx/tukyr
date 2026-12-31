@@ -7,15 +7,15 @@ import { createIssuerKeys, type IssuerKeys } from "../src/auth/issuer.ts";
 import { createRevokedCheck } from "../src/auth/revoked.ts";
 import { createTokenCheck } from "../src/auth/tokens.ts";
 import type { Clock } from "../src/clock.ts";
-import { loadConfig } from "../src/config.ts";
+import { loadConfig, type PublishPolicy } from "../src/config.ts";
 import { openGroupStore, type GroupStore } from "../src/groups/groups.ts";
 import { openKeyPackagePool, type KeyPackagePool } from "../src/groups/keypackages.ts";
 import { createRouter, type Router } from "../src/http/router.ts";
 import { openGrantStore, type GrantStore } from "../src/messaging/grants.ts";
-import { openIdempotencyStore, type IdempotencyStore } from "../src/messaging/idempotency.ts";
+import { openIdempotencyStore } from "../src/messaging/idempotency.ts";
 import { pendingEventsOf, type PendingEvent } from "../src/messaging/queue.ts";
-import { publishRequestRoutes } from "../src/messaging/publish.ts";
-import { createRateLimiter, type RateLimiter } from "../src/messaging/ratelimit.ts";
+import { publishRequestRoutes, type PublishStores } from "../src/messaging/publish.ts";
+import { createRateLimiter } from "../src/messaging/ratelimit.ts";
 import { openTopicStore, type TopicStore } from "../src/messaging/topics.ts";
 import { failure, success, type Outcome } from "../src/result.ts";
 import { openDeviceStore, type DeviceStore } from "../src/store/devices.ts";
@@ -63,8 +63,6 @@ let grants: GrantStore;
 let topics: TopicStore;
 let pool: KeyPackagePool;
 let revocations: RevocationStore;
-let idempotency: IdempotencyStore;
-let limiter: RateLimiter;
 /** The signature key of the device `d1` of the account `a1`. */
 let first: MemberKey;
 /** The signature key of the device `d2` of the account `a1`. */
@@ -95,8 +93,6 @@ beforeEach(async () => {
   topics = openTopicStore(records);
   pool = openKeyPackagePool(records);
   revocations = value(await openRevocationStore(records));
-  idempotency = openIdempotencyStore(records);
-  limiter = createRateLimiter(LIMIT, 60, clock);
 
   await register("a1", "d1", first, "kp1");
   await register("a1", "d2", second, "kp2");
@@ -169,9 +165,38 @@ async function register(account: string, deviceId: string, key: MemberKey, packa
   ).toBe(true);
 }
 
+/** The publish policy of the given rules. */
+function policyOf(rules: string): PublishPolicy {
+  const environment = createTestEnv({ OIDC_ISSUER: issuer.url, PUBLISH_POLICY: rules });
+  environments.push(environment);
+  const loaded = loadConfig(environment.env);
+  if (loaded.kind !== "success") throw new Error("The environment of the test is not valid.");
+  return loaded.value.publishPolicy;
+}
+
+/**
+ * The stores of the publish request, with a new store of idempotency keys and
+ * a new limiter of 120 publish requests per minute for each call.
+ */
+function stores(policy: PublishPolicy = policyOf(RULE)): PublishStores {
+  return {
+    policy,
+    devices,
+    groups,
+    records,
+    topics,
+    revocations,
+    grants,
+    clock,
+    idempotency: openIdempotencyStore(records),
+    limiter: createRateLimiter(LIMIT, 60, clock),
+    maxChars: MAX_CHARS,
+  };
+}
+
 /**
  * A router with the route of the publish request, the given rules of the
- * publish policy, the store of the idempotency keys and the limiter of 120
+ * publish policy, a store of the idempotency keys and a limiter of 120
  * publish requests per minute. The check of the connection token is the check
  * of the gateway: the token check that demands a proof of possession and
  * refuses a revoked account.
@@ -184,19 +209,7 @@ function gateway(policy: string = RULE): Router {
   const config = loaded.value;
   const check = createRevokedCheck(createBoundTokenCheck(createTokenCheck(config, keys, clock), clock), revocations);
   const router = createRouter();
-  publishRequestRoutes(router, check, {
-    policy: config.publishPolicy,
-    devices,
-    groups,
-    records,
-    topics,
-    revocations,
-    grants,
-    clock,
-    idempotency,
-    limiter,
-    maxChars: MAX_CHARS,
-  });
+  publishRequestRoutes(router, check, stores(config.publishPolicy));
   return router;
 }
 
@@ -271,6 +284,21 @@ test("MSG-39: more than 120 requests in a minute get 429", async () => {
   // The limiter counts one sender and no other sender: another device of the account and a service are accepted.
   expect((await accepted(await publish(router, second, "a1", publishBody()))).sequence).toBe(LIMIT + 1);
   expect((await accepted(await publish(router, service, "p1", publishBody({ channel: "service" })))).sequence).toBe(1);
+
+  // A service without a rule is limited too: its first 120 requests get 403 and the 121st gets 429.
+  const withoutRule = gateway("[]");
+  const body = publishBody({ channel: "service" });
+  for (let index = 0; index < LIMIT; index += 1) {
+    expect((await publish(withoutRule, service, "p1", body)).status).toBe(403);
+  }
+  const last = await publish(withoutRule, service, "p1", body);
+  expect(last.status).toBe(429);
+  expect(await last.json()).toEqual({
+    type: "about:blank",
+    title: "Too many requests",
+    status: 429,
+    detail: "The sender exceeds 120 publish requests per minute.",
+  });
 
   // A minute later the requests of the sender are counted from an empty window.
   now = NOW + 60;

@@ -11,10 +11,10 @@
  * `idempotency-key`. The identifier of the record is the sender and the key,
  * each written with `encodeURIComponent` and separated by a `/`, so that no
  * pair of names can name the record of another pair. The record is a JSON
- * object with the keys `sender`, `key`, `digest`, `messageId` and `at`: the
- * digest is the SHA-256 of the text of the application message, and the
- * record holds no copy of the message. `find` checks the record against the
- * pair it was asked for.
+ * object with the keys `sender`, `key`, `digest`, `messageId`, `sequence` and
+ * `at`: the digest is the SHA-256 of the text of the application message, and
+ * the record holds no copy of the message. `find` checks the record against
+ * the pair it was asked for.
  *
  * The `sender` is the member that sends the message: `service:<account>` for
  * a service and `<account>/<deviceId>` for a client device. Two members that
@@ -30,6 +30,14 @@
  * a new message, and `save` writes the record of the new first use over the
  * old one. `sweep` removes the records whose lifetime is over and gives the
  * number of the records it removed.
+ *
+ * ## The deviation from the card M2-S2-T07
+ *
+ * The card gives `save` five parameters. This module takes a sixth parameter
+ * at the end, `sequence`, the sequence number of the first message: the
+ * record of a message is gone once its last pending event is gone, and the
+ * answer to a repeated key keeps the sequence number of the first message.
+ * The record still holds no text of a message.
  */
 
 import { failure, success, type Failure, type Outcome } from "../result.ts";
@@ -37,7 +45,7 @@ import type { RecordStore } from "../store/records.ts";
 
 export interface IdempotencyStore {
   find(sender: string, key: string): Promise<Outcome<string>>;
-  save(sender: string, key: string, digest: string, messageId: string, at: number): Promise<Outcome<void>>;
+  save(sender: string, key: string, digest: string, messageId: string, at: number, sequence: number): Promise<Outcome<void>>;
   sweep(now: number): Promise<Outcome<number>>;
 }
 
@@ -53,6 +61,7 @@ export interface IdempotencyRecord {
   key: string;
   digest: string;
   messageId: string;
+  sequence: number;
   at: number;
 }
 
@@ -70,13 +79,14 @@ export function parseIdempotencyRecord(value: string): IdempotencyRecord | null 
     return null;
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
-  const { sender, key, digest, messageId, at } = parsed as Record<string, unknown>;
+  const { sender, key, digest, messageId, sequence, at } = parsed as Record<string, unknown>;
   if (typeof sender !== "string" || typeof key !== "string" || typeof digest !== "string" || typeof messageId !== "string") {
     return null;
   }
+  if (typeof sequence !== "number" || !Number.isSafeInteger(sequence)) return null;
   if (typeof at !== "number" || !Number.isSafeInteger(at)) return null;
   if (sender === "" || key === "" || digest === "" || messageId === "") return null;
-  return { sender, key, digest, messageId, at };
+  return { sender, key, digest, messageId, sequence, at };
 }
 
 /** Tells whether the lifetime of a key whose first use was at `at` is over at the time `now`. */
@@ -97,6 +107,10 @@ function invalidNames(): Failure {
   return failure("invalid", "The sender and the key of an idempotency key must not be empty.");
 }
 
+function invalidSequence(): Failure {
+  return failure("invalid", "The sequence number of an idempotency key must be a whole number.");
+}
+
 function corrupt(): Failure {
   return failure("corrupt", "An idempotency-key record of the data directory is not an idempotency-key record.");
 }
@@ -107,7 +121,8 @@ function corrupt(): Failure {
  * `find` gives the text of the record of a key, the JSON object of an
  * `IdempotencyRecord` that `parseIdempotencyRecord` reads, and the failure
  * `not_found` if the sender has no record of the key. `save` writes the
- * record of a key before it answers, so a restart of the gateway keeps it.
+ * record of a key before it answers, so a restart of the gateway keeps it;
+ * the sequence number of the message must be a whole number.
  * `sweep` removes the keys whose lifetime is over; a record of the kind that
  * is not a record of the key of its identifier stops the sweep, which removes
  * nothing more.
@@ -128,9 +143,17 @@ export function openIdempotencyStore(records: RecordStore): IdempotencyStore {
       return success(read.value);
     },
 
-    async save(sender: string, key: string, digest: string, messageId: string, at: number): Promise<Outcome<void>> {
+    async save(
+      sender: string,
+      key: string,
+      digest: string,
+      messageId: string,
+      at: number,
+      sequence: number,
+    ): Promise<Outcome<void>> {
       if (sender === "" || key === "") return invalidNames();
-      const record: IdempotencyRecord = { sender, key, digest, messageId, at };
+      if (!Number.isSafeInteger(sequence)) return invalidSequence();
+      const record: IdempotencyRecord = { sender, key, digest, messageId, sequence, at };
       return records.write(RECORD_KIND, recordId(sender, key), JSON.stringify(record));
     },
 
