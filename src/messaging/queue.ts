@@ -16,13 +16,36 @@
  * token of a service, the one account of a group of one account, or the
  * account of the device record of the member in a group of two accounts.
  *
+ * ## The events of a commit and of a welcome
+ *
+ * A commit and a welcome are group events as well, and the queue holds one
+ * pending event of them for each member that must receive them. Such an event
+ * has no message: its record holds the account, the member, the group, the
+ * number of the event and the kind `commit` or `welcome`, and nothing else. It
+ * has no message identifier, no topic and no sequence number, and it does not
+ * expire, because losing a commit would shut a member out of the group:
+ * `removeExpiredEvents` never removes it.
+ *
+ * `addPendingGroupEvent` writes such an event. Without a `member` it writes
+ * one event for each member of the record, which is what a commit does, and
+ * with a `member` it writes one event for that member only, which is what a
+ * welcome does for the new member.
+ *
+ * `PendingEvent` keeps its shape for a commit and a welcome, so that a reader
+ * of the queue reads the fields of every pending event in the same way: a
+ * `PendingGroupEvent` is a `PendingEvent` with a `kind`, whose `messageId` and
+ * `topic` are the empty text, whose `sequence` is 0 and whose `expiresAt` is
+ * `Number.POSITIVE_INFINITY`. The record of such an event holds none of these
+ * four values. `pendingEventsOf`, `pendingEventOf`, `removePendingEvent` and
+ * `removePendingEventsOfDevice` treat it like any other pending event.
+ *
  * ## The events of a member
  *
  * `pendingEventsOf` reads the events of one member in the order of the event
  * numbers of each group, and the groups follow each other in the order of
  * their identifiers. A member without an event gets the failure `not_found`.
- * An event stays in the queue until a receipt removes it or the message
- * expires.
+ * An event stays in the queue until a receipt removes it, and a message event
+ * stays until the message expires.
  *
  * ## The sequence numbers
  *
@@ -61,6 +84,26 @@ export interface PendingEvent {
   expiresAt: number;
 }
 
+/**
+ * A pending event of a commit or of a welcome.
+ *
+ * The event has no message: the `kind` is `commit` or `welcome`, the
+ * `messageId` and the `topic` are the empty text, the `sequence` is 0 and the
+ * `expiresAt` is `Number.POSITIVE_INFINITY`, because such an event does not
+ * expire. The record of the event holds the account, the member, the group,
+ * the number and the kind, and none of the four values of a message.
+ */
+export interface PendingGroupEvent extends PendingEvent {
+  kind: "commit" | "welcome";
+}
+
+/** The event of a commit or of a welcome that enters the queue. */
+export interface GroupEventToQueue {
+  groupId: string;
+  number: number;
+  kind: "commit" | "welcome";
+}
+
 /** The kind of the record of a pending event in the record store. */
 const RECORD_KIND = "pending-event";
 
@@ -72,6 +115,12 @@ const DEVICE_RECORD_KIND = "device";
 
 /** The member of the session of a service: the word `service:`, a colon and the account of its token. */
 const SERVICE_MEMBER = "service:";
+
+/** The kinds of the pending events that are no message. */
+const GROUP_EVENT_KINDS: ReadonlySet<string> = new Set(["commit", "welcome"]);
+
+/** The expiry time of a pending event that does not expire: a commit or a welcome. */
+const NEVER = Number.POSITIVE_INFINITY;
 
 /** The calls of `nextSequence` that run at this moment, by record store and by group and topic. */
 const sequences = new WeakMap<RecordStore, Map<string, Promise<void>>>();
@@ -104,13 +153,109 @@ export async function addPendingEvent(
 ): Promise<Outcome<number>> {
   if (!isPendingEvent(event) || event.groupId !== record.id) return invalidEvent();
 
-  const members = [...new Set(record.members)];
+  const accounts = await memberAccounts(records, record, [...new Set(record.members)]);
+  if (!accounts.ok) return accounts;
+
+  let written = 0;
+  for (const [member, account] of accounts.value) {
+    const pending: PendingEvent = {
+      account,
+      deviceId: member,
+      groupId: event.groupId,
+      number: event.number,
+      messageId: event.messageId,
+      topic: event.topic,
+      sequence: event.sequence,
+      expiresAt: event.expiresAt,
+    };
+    const outcome = await records.write(RECORD_KIND, eventKey(pending.account, pending.deviceId, pending.groupId, pending.number), JSON.stringify(pending));
+    if (!outcome.ok) return outcome;
+    written += 1;
+  }
+  return success(written);
+}
+
+/**
+ * Writes the pending event of a commit or of a welcome and gives the number of
+ * written events.
+ *
+ * Without a `member`, the function writes one event for each member of the
+ * `record`: the caller passes the record of the group as it was before the
+ * commit, so that the committer and a member that the commit removes receive
+ * the commit, and a member that the commit adds does not. With a `member`, it
+ * writes one event for that member only, which is the welcome of a new member.
+ * A `member` that is not a member of the record is written as well, because a
+ * welcome goes to a member that the commit adds.
+ *
+ * The `event` is the group, the number and the kind of the group event. The
+ * account of each written event is found as `addPendingEvent` finds it: a
+ * member whose account cannot be found, a device that was removed from a group
+ * of two accounts, gets no event.
+ *
+ * The events are written one after the other, and each one is in the record
+ * store before the function answers. A write that fails ends the function
+ * with the failure of the store: the events that were written before it stay
+ * in the queue, and a later call with the same event writes them again. An
+ * event of a group and a number that is in the queue is replaced by the call.
+ */
+export async function addPendingGroupEvent(
+  records: RecordStore,
+  record: GroupRecord,
+  event: GroupEventToQueue,
+  member?: string,
+): Promise<Outcome<number>> {
+  if (!isName(event.groupId) || event.groupId !== record.id || !isNumber(event.number) || !GROUP_EVENT_KINDS.has(event.kind)) {
+    return invalidGroupEvent();
+  }
+
+  const accounts = await memberAccounts(records, record, member === undefined ? [...new Set(record.members)] : [member]);
+  if (!accounts.ok) return accounts;
+
+  let written = 0;
+  for (const [name, account] of accounts.value) {
+    const pending = { account, deviceId: name, groupId: event.groupId, number: event.number, kind: event.kind };
+    const outcome = await records.write(RECORD_KIND, eventKey(pending.account, pending.deviceId, pending.groupId, pending.number), JSON.stringify(pending));
+    if (!outcome.ok) return outcome;
+    written += 1;
+  }
+  return success(written);
+}
+
+/**
+ * Gives the pending event of a commit or of a welcome as it is in the queue.
+ *
+ * The record of such an event holds the account, the member, the group, the
+ * number and the kind, and the event in the queue has the shape of every
+ * pending event: no message identifier, no topic, the sequence 0 and an
+ * expiry time that is never reached.
+ */
+export function pendingGroupEvent(account: string, deviceId: string, groupId: string, number: number, kind: "commit" | "welcome"): PendingGroupEvent {
+  return { account, deviceId, groupId, number, kind, messageId: "", topic: "", sequence: 0, expiresAt: NEVER };
+}
+
+/** Tells whether a pending event is the event of a commit or of a welcome. */
+export function isPendingGroupEvent(event: PendingEvent): event is PendingGroupEvent {
+  return "kind" in event && (event.kind === "commit" || event.kind === "welcome");
+}
+
+/**
+ * Reads the account of each of the given members of a group, in the order of
+ * the members.
+ *
+ * A member that is a service gets the account of its name. A member that is a
+ * client device gets the one account of a group of one account. In a group of
+ * two accounts the account of the member is the account of its device record,
+ * and a member whose device is not a device of an account of the group is not
+ * in the result. A member whose name is empty or holds the character `/` gives
+ * `failure("invalid", ...)`.
+ */
+async function memberAccounts(records: RecordStore, record: GroupRecord, members: string[]): Promise<Outcome<Map<string, string>>> {
   for (const member of members) {
     if (!isName(member)) return invalidMember();
   }
 
   let devices: Map<string, string> | null = null;
-  let written = 0;
+  const accounts = new Map<string, string>();
   for (const member of members) {
     let account: string | null;
     if (member.startsWith(SERVICE_MEMBER)) {
@@ -127,22 +272,9 @@ export async function addPendingEvent(
       account = devices.get(member) ?? null;
     }
     if (account === null) continue;
-
-    const pending: PendingEvent = {
-      account,
-      deviceId: member,
-      groupId: event.groupId,
-      number: event.number,
-      messageId: event.messageId,
-      topic: event.topic,
-      sequence: event.sequence,
-      expiresAt: event.expiresAt,
-    };
-    const outcome = await records.write(RECORD_KIND, eventKey(pending.account, pending.deviceId, pending.groupId, pending.number), JSON.stringify(pending));
-    if (!outcome.ok) return outcome;
-    written += 1;
+    accounts.set(member, account);
   }
-  return success(written);
+  return success(accounts);
 }
 
 /**
@@ -322,6 +454,9 @@ export async function removePendingEventsOfDevice(
  * other in the order of the account, the member, the group and the event
  * number.
  *
+ * A commit and a welcome do not expire: the function never removes the
+ * pending event of a commit or of a welcome, whatever `now` is.
+ *
  * The function writes no record besides the removals. It writes no record of
  * the kind `alert-request`, so an expired message asks for no push
  * notification (MSG-30).
@@ -349,7 +484,8 @@ export async function removeExpiredEvents(records: RecordStore, now: number): Pr
     }
     const event = parsePendingEvent(read.value);
     if (event === null) return unknown("A record of the kind pending-event is not a pending event.");
-    if (event.expiresAt >= now) continue;
+    // A commit or a welcome does not expire: it leaves the queue with a receipt or with the removal of its member.
+    if (isPendingGroupEvent(event) || event.expiresAt >= now) continue;
     const outcome = await records.remove(RECORD_KIND, id);
     if (!outcome.ok) return outcome;
     removed.push(event);
@@ -443,12 +579,24 @@ function parsePendingEvent(value: string): PendingEvent | null {
     return null;
   }
   if (!isRecord(parsed)) return null;
-  const { account, deviceId, groupId, number, messageId, topic, sequence, expiresAt } = parsed;
+  const { account, deviceId, groupId, number, kind } = parsed;
   if (typeof account !== "string" || typeof deviceId !== "string") return null;
-  if (typeof groupId !== "string" || typeof messageId !== "string" || typeof topic !== "string") return null;
-  if (typeof number !== "number" || typeof sequence !== "number" || typeof expiresAt !== "number") return null;
-  const event: PendingEvent = { account, deviceId, groupId, number, messageId, topic, sequence, expiresAt };
-  return isPendingEvent(event) && isName(account) && isName(deviceId) ? event : null;
+  if (typeof groupId !== "string" || typeof number !== "number") return null;
+  if (!isName(account) || !isName(deviceId)) return null;
+
+  // A record without a kind is the record of a message event.
+  if (kind === undefined) {
+    const { messageId, topic, sequence, expiresAt } = parsed;
+    if (typeof messageId !== "string" || typeof topic !== "string") return null;
+    if (typeof sequence !== "number" || typeof expiresAt !== "number") return null;
+    const event: PendingEvent = { account, deviceId, groupId, number, messageId, topic, sequence, expiresAt };
+    return isPendingEvent(event) ? event : null;
+  }
+
+  // A record with the kind `commit` or `welcome` is the record of an event that has no message.
+  if (kind !== "commit" && kind !== "welcome") return null;
+  if (!isName(groupId) || !isNumber(number)) return null;
+  return pendingGroupEvent(account, deviceId, groupId, number, kind);
 }
 
 /** Tells whether a value can be stored as a pending event. */
@@ -492,6 +640,13 @@ function invalidEvent(): ReturnType<typeof failure> {
   return failure(
     "invalid",
     "A pending event needs a group that is not empty and holds no character /, a number and a sequence number that are not below 1, a message identifier, a topic and an expiry time, and its group must be the group of the record.",
+  );
+}
+
+function invalidGroupEvent(): ReturnType<typeof failure> {
+  return failure(
+    "invalid",
+    "A pending event of a commit or of a welcome needs a group that is not empty and holds no character /, a number that is not below 1 and the kind commit or welcome, and its group must be the group of the record.",
   );
 }
 

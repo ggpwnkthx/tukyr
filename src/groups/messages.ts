@@ -109,6 +109,15 @@
  * store removes the three of them. It removes no record of an idempotency
  * key, of a confirmation, of a receipt or of an alert: none of them holds a
  * text of a message.
+ *
+ * A commit and a welcome hold their text in one record only, the record of
+ * the kind `group-event` of the log of the group events. `dropCopiesWhenLast`
+ * removes that record when the last pending event of the commit or of the
+ * welcome is gone, as it removes the copies of a message: the payload of a
+ * commit or of a welcome leaves the data directory with its last pending
+ * event. The record of the number that was given last to an event of the
+ * group stays, because the next event of the group must not take a number
+ * that was given.
  */
 
 import { pendingEventOf, type PendingEvent } from "../messaging/queue.ts";
@@ -235,8 +244,9 @@ export async function removeApplicationMessage(
  * failure of the check or of the removal of a copy is the failure of the
  * call: the pending event is gone and a copy of its message is still in the
  * data directory. A pending event whose record is not there, or is not a
- * pending event, removes no copy. An event that is not a message event, a
- * commit or a welcome, has no copy of a message and removes nothing.
+ * pending event, removes no copy. A commit or a welcome removes the record
+ * of its event when no pending event of it is left, and a record of an event
+ * that is none of the three kinds removes nothing.
  */
 export function droppingMessageCopies(records: RecordStore): RecordStore {
   return {
@@ -274,10 +284,11 @@ export function droppingMessageCopies(records: RecordStore): RecordStore {
  *
  * When no pending event of the group and the number is left, it calls
  * `removeApplicationMessage` for the message and removes the record of the
- * kind `message` and the record of the kind `group-event` of the event. An
- * event that is not a message event, a commit or a welcome, has no copy of a
- * message and removes nothing, and so an event whose record of the group
- * events is gone.
+ * kind `message` and the record of the kind `group-event` of the event. The
+ * event of a commit or of a welcome has no message: the function removes the
+ * record of the kind `group-event` of that event, which holds its payload. A
+ * record of an event that is none of the three kinds removes nothing, and so
+ * an event whose record of the group events is gone.
  *
  * The caller holds the turn of the group (`withGroupLock`) while it calls
  * the function, so that the check cannot fall between the writes of the
@@ -299,7 +310,10 @@ export async function dropCopiesWhenLast(records: RecordStore, event: PendingEve
     if (logged.kind === "failure" && logged.reason === "not_found") return success(undefined);
     return logged;
   }
-  if (!isMessageEvent(logged.value)) return success(undefined);
+  const kind = eventKind(logged.value);
+  if (kind === null) return success(undefined);
+  // A commit or a welcome holds its payload in the record of its event, and nowhere else.
+  if (kind !== "message") return records.remove(GROUP_EVENT_KIND, `${event.groupId}/${event.number}`);
 
   const application = await removeApplicationMessage(records, event.groupId, event.messageId);
   if (!application.ok) return application;
@@ -325,15 +339,16 @@ function pendingEventOfId(records: RecordStore, id: string): Promise<Outcome<Pen
   return pendingEventOf(records, account, member, group, Number(number));
 }
 
-/** Tells whether the text of a record of the kind `group-event` is the record of a message event. */
-function isMessageEvent(value: string): boolean {
+/** The kind of the event of the text of a record of the kind `group-event`, or `null` if the text is not the record of an event. */
+function eventKind(value: string): string | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(value);
   } catch {
-    return false;
+    return null;
   }
-  return isRecord(parsed) && parsed.kind === "message";
+  if (!isRecord(parsed) || typeof parsed.kind !== "string") return null;
+  return parsed.kind === "message" || parsed.kind === "commit" || parsed.kind === "welcome" ? parsed.kind : null;
 }
 
 /**
