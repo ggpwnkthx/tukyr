@@ -250,11 +250,21 @@ export function isGroupMember(record: GroupRecord, session: Session): boolean {
  *
  * The function takes the turn of the group, so that a commit which is accepted
  * at the same moment cannot write its record over the flag.
+ *
+ * When a `session` is given, the group is marked only if the member of the
+ * session is a member of the group: the check and the marking are one step of
+ * the turn of the group, so that a member that a commit removes while the
+ * report is on its way cannot mark the group. A session that is not a member
+ * gets `failure("forbidden", "The member of the session is not a member of
+ * the group.")` and the group stays as it is.
  */
-export function markGroupBroken(groups: GroupStore, id: string): Promise<Outcome<GroupRecord>> {
+export function markGroupBroken(groups: GroupStore, id: string, session?: Session): Promise<Outcome<GroupRecord>> {
   return withGroupLock(id, async () => {
     const found = await groups.read(id);
     if (!found.ok) return found;
+    if (session !== undefined && !isGroupMember(found.value, session)) {
+      return failure("forbidden", "The member of the session is not a member of the group.");
+    }
     if (found.value.broken) return found;
 
     const record: GroupRecord = { ...found.value, broken: true };

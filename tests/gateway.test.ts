@@ -997,6 +997,81 @@ describe("the gateway", () => {
     expect(value(await records.list("pending-event"))).toEqual([`a1/d1/${group}/1`, `a2/d2/${group}/2`]);
   });
 
+  test("a member is told the pending changes of its device group over live sessions", async () => {
+    const h = await harness();
+    const alice = await h.member("a1", "d1");
+    const bob = await h.member("a1", "d2");
+    expect((await h.register(alice)).status).toBe(201);
+
+    // `d1` opens a session and creates the device group of the account.
+    const first = await h.connect();
+    await h.authenticate(first, alice);
+    const group = groupId();
+    first.send({ type: "create_group", kind: "device", accounts: ["a1"], service: null, group_id: group });
+    expect(await first.next("group_created")).toEqual({ type: "group_created", group_id: group, epoch: 0 });
+
+    // `d2` registers with a key package and publishes it: the session of `d1` receives a `group_sync` frame
+    // that names `d2` in its additions (GRP-31, GRP-32).
+    expect((await h.register(bob)).status).toBe(201);
+    const id = `kp-${bob.deviceId}`;
+    const body = {
+      id,
+      device_id: bob.deviceId,
+      protocol_version: "mls10",
+      cipher_suite: "0x0001",
+      leaf: { signature_key: bob.key.jwk.x, credential: bob.token },
+    };
+    const signature = await bob.key.signBytes(encoder.encode(JSON.stringify(body)));
+    expect((await h.call("POST", "/v1/services/p1/key-packages", bob, { ...body, signature })).status).toBe(201);
+    expect(await first.next("group_sync")).toEqual({
+      type: "group_sync",
+      group_id: group,
+      epoch: 0,
+      additions: [{ account: "a1", device_id: "d2" }],
+      removals: [],
+    });
+
+    // `d1` takes the key package of `d2` and adds `d2` with a commit and a welcome.
+    const second = await h.connect();
+    await h.authenticate(second, bob);
+    const taken = await h.call("POST", `/v1/accounts/a1/key-packages/${id}/take`, alice, { device_id: "d1" });
+    expect(taken.status).toBe(200);
+    first.send({
+      type: "commit",
+      group_id: group,
+      epoch: 0,
+      sender: "d1",
+      proposals: [{ kind: "add", leaf: "d2", key_package: id, account: "a1", welcome: WELCOME }],
+      payload: COMMIT,
+    });
+    expect(await first.next("commit_result")).toEqual({ type: "commit_result", group_id: group, epoch: 1 });
+    // `d2` receives its welcome.
+    expect(await second.next("event", 2)).toEqual({
+      type: "event",
+      group_id: group,
+      number: 2,
+      kind: "welcome",
+      epoch: 1,
+      sender: "d1",
+      payload: WELCOME,
+    });
+    // The gateway names the new member in a `group_sync` frame (section 4.7 of the specification of groups).
+    const named = { type: "group_sync", group_id: group, epoch: 1, additions: [{ account: "a1", device_id: "d2" }], removals: [] };
+    expect(await first.next("group_sync")).toEqual(named);
+    expect(await second.next("group_sync")).toEqual(named);
+
+    // `d2` is removed over HTTP: its session ends (SES-30), and the session of `d1` receives a `group_sync`
+    // frame that names the leaf of `d2` in its removals (GRP-33).
+    expect((await h.call("DELETE", "/v1/devices/d2", bob)).status).toBe(200);
+    expect(await second.closed()).toBe(4403);
+    expect(await first.next("group_sync")).toEqual({ type: "group_sync", group_id: group, epoch: 1, additions: [], removals: ["d2"] });
+
+    // No frame said nothing: the three frames are the pending member, the new member and the pending removal.
+    await Bun.sleep(TICK_MS);
+    expect(first.count("group_sync")).toBe(3);
+    expect(second.count("group_sync")).toBe(1);
+  });
+
   test("the pending events of a member are delivered when its session opens", async () => {
     const h = await harness();
     const alice = await h.member("a1", "d1");
