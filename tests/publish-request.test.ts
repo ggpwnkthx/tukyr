@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createBoundTokenCheck } from "../src/auth/bound.ts";
 import { createIssuerKeys, type IssuerKeys } from "../src/auth/issuer.ts";
+import { createRevokedCheck } from "../src/auth/revoked.ts";
 import { createTokenCheck, type TokenClaims } from "../src/auth/tokens.ts";
 import type { Clock } from "../src/clock.ts";
 import { loadConfig } from "../src/config.ts";
@@ -19,9 +20,10 @@ import {
   type PublishRequest,
 } from "../src/messaging/publish.ts";
 import { openTopicStore, type TopicStore } from "../src/messaging/topics.ts";
-import type { Outcome } from "../src/result.ts";
+import { failure, success, type Outcome } from "../src/result.ts";
 import { openDeviceStore, type DeviceStore } from "../src/store/devices.ts";
 import { openRecordStore, type RecordStore } from "../src/store/records.ts";
+import { openRevocationStore, type RevocationStore } from "../src/store/revocations.ts";
 import { createTestEnv, TEST_DATA_KEY, type TestEnv } from "./fixtures/env.ts";
 import { createTestIssuer, type TestIssuer } from "./fixtures/issuer.ts";
 import { createMemberKey, type MemberKey } from "./fixtures/member.ts";
@@ -37,6 +39,9 @@ const MESSAGES_URL = `${ORIGIN}/v1/messages`;
 
 /** The base64url text of the application message of the tests. */
 const MESSAGE = "bWVzc2FnZS1tYXJrZXItMQ";
+
+/** The largest number of characters of the text of an application message: 36 KiB of bytes in base64url. */
+const MAX_CHARS = 49152;
 
 /** The rule of the publish policy of the tests: the service `p1` publishes to the account `a1` on the topic `alerts`. */
 const RULE = JSON.stringify([{ service: "p1", account: "a1", topics: ["alerts"] }]);
@@ -59,6 +64,7 @@ let devices: DeviceStore;
 let groups: GroupStore;
 let topics: TopicStore;
 let pool: KeyPackagePool;
+let revocations: RevocationStore;
 /** The signature key of the device `d1` of the account `a1`. */
 let first: MemberKey;
 /** The signature key of the device `d2` of the account `a1`. */
@@ -89,6 +95,7 @@ beforeEach(async () => {
   groups = openGroupStore(records);
   topics = openTopicStore(records);
   pool = openKeyPackagePool(records);
+  revocations = value(await openRevocationStore(records));
 
   await register("a1", "d1", first, "kp1");
   await register("a1", "d2", second, "kp2");
@@ -161,16 +168,31 @@ async function register(account: string, deviceId: string, key: MemberKey, packa
   ).toBe(true);
 }
 
-/** A router with the route of the publish request and the given rules of the publish policy. */
-function gateway(policy: string = RULE): Router {
+/**
+ * A router with the route of the publish request, the given rules of the
+ * publish policy and the given store of the revocations.
+ *
+ * The check of the connection token is the check of the gateway: the token
+ * check that demands a proof of possession and refuses a revoked account.
+ */
+function gateway(policy: string = RULE, store: RevocationStore = revocations): Router {
   const environment = createTestEnv({ OIDC_ISSUER: issuer.url, PUBLISH_POLICY: policy });
   environments.push(environment);
   const loaded = loadConfig(environment.env);
   if (loaded.kind !== "success") throw new Error("The environment of the test is not valid.");
   const config = loaded.value;
-  const check = createBoundTokenCheck(createTokenCheck(config, keys, clock), clock);
+  const check = createRevokedCheck(createBoundTokenCheck(createTokenCheck(config, keys, clock), clock), store);
   const router = createRouter();
-  publishRequestRoutes(router, check, { policy: config.publishPolicy, devices, groups, records, topics, clock });
+  publishRequestRoutes(router, check, {
+    policy: config.publishPolicy,
+    devices,
+    groups,
+    records,
+    topics,
+    revocations: store,
+    clock,
+    maxChars: MAX_CHARS,
+  });
   return router;
 }
 
@@ -319,7 +341,11 @@ test("MSG-4: an invalid recipient, topic or channel gets 400", async () => {
   });
   expect(await statusOf(router, publishBody({ topic: "" }))).toBe(400);
 
-  // A recipient is a name of 1 to 128 printable characters, a topic a text of 1 to 128 printable characters.
+  expect(await statusOf(router, publishBody({ topic: "Alerts!" }))).toBe(400);
+
+  // A recipient is a name of 1 to 128 printable characters, a topic 1 to 128 characters from A-Z, a-z, 0-9, '.', '_' and '-'.
+  expect(await statusOf(router, publishBody({ topic: "team alerts" }))).toBe(400);
+  expect(await statusOf(router, publishBody({ topic: "team/alerts" }))).toBe(400);
   expect(await statusOf(router, publishBody({ recipient: "" }))).toBe(400);
   expect(await statusOf(router, publishBody({ recipient: "a/1" }))).toBe(400);
   expect(await statusOf(router, publishBody({ recipient: "a".repeat(129) }))).toBe(400);
@@ -355,8 +381,8 @@ test("MSG-4: an invalid recipient, topic or channel gets 400", async () => {
   );
   expect(longest.ok).toBe(true);
 
-  // A refused request writes no pending event, and an accepted request of the same shape writes one.
-  expect(await statusOf(router, publishBody())).toBe(202);
+  // A refused request writes no pending event, and a topic of the characters of the rule is accepted.
+  expect(await statusOf(router, publishBody({ topic: "Team.alerts_1-x" }))).toBe(202);
   expect(await eventsOf("a1", "d1")).toHaveLength(1);
 });
 
@@ -521,4 +547,88 @@ test("MSG-24: the shorter time to live wins", async () => {
   // Without a time to live, the lifetime of the topic is the lifetime of the message.
   await router.handle(await tokenRequest(first, "a1", publishBody({ ttl_seconds: null })));
   expect(value(await pendingEventsOf(records, "a1", "d1"))[3]?.expiresAt).toBe(NOW + 3600);
+});
+
+test("an application message above the limit gets 413", async () => {
+  const router = gateway();
+
+  // A message of the largest size is accepted, and its record holds the whole text.
+  const atLimit = await accepted(await router.handle(await tokenRequest(first, "a1", publishBody({ message: "A".repeat(MAX_CHARS) }))));
+  expect((await messageOf(DEVICE_GROUP, atLimit.message_id)).message).toHaveLength(MAX_CHARS);
+
+  const events = value(await records.list("pending-event"));
+  const messages = value(await records.list("message"));
+  const groupEvents = value(await records.list("group-event"));
+  const sequences = value(await records.list("topic-sequence"));
+  expect(events).toHaveLength(2);
+
+  // One character more is too large: the answer is 413 and nothing is written.
+  const tooLarge = await router.handle(await tokenRequest(first, "a1", publishBody({ message: "A".repeat(MAX_CHARS + 1) })));
+  expect(tooLarge.status).toBe(413);
+  expect(await tooLarge.json()).toEqual({
+    type: "about:blank",
+    title: "Content Too Large",
+    status: 413,
+    detail: "The application message is too large.",
+  });
+  expect(value(await records.list("pending-event"))).toEqual(events);
+  expect(value(await records.list("message"))).toEqual(messages);
+  expect(value(await records.list("group-event"))).toEqual(groupEvents);
+  expect(value(await records.list("topic-sequence"))).toEqual(sequences);
+
+  // The size of a message is the length of its base64url text, whatever its characters are.
+  expect(await statusOf(router, publishBody({ message: `-${"_".repeat(MAX_CHARS - 1)}` }))).toBe(202);
+  expect(await statusOf(router, publishBody({ message: `-${"_".repeat(MAX_CHARS)}` }))).toBe(413);
+});
+
+test("GTW-30: a message for a revoked account gets 403", async () => {
+  const router = gateway();
+  const body = publishBody({ channel: "service" });
+  expect((await revocations.add("a1")).ok).toBe(true);
+
+  // The service `p1` is not revoked, and the account of its recipient is.
+  const refused = await router.handle(await tokenRequest(service, "p1", body));
+  expect(refused.status).toBe(403);
+  expect(await refused.json()).toEqual({
+    type: "about:blank",
+    title: "Forbidden",
+    status: 403,
+    detail: "The account of the recipient is revoked.",
+  });
+  expect(await eventsOf("a1", "d1")).toEqual([]);
+  expect(value(await records.list("message"))).toEqual([]);
+  expect(value(await records.list("group-event"))).toEqual([]);
+
+  // The revocation is checked after the request and the policy, and before the group is looked for.
+  expect(await statusOf(router, publishBody({ channel: "room" }), service, "p1")).toBe(400);
+  expect(await statusOf(gateway("[]"), body, service, "p1")).toBe(403);
+  const withoutGroup = JSON.stringify([{ service: "p1", account: "a2", topics: ["*"] }]);
+  expect((await revocations.add("a2")).ok).toBe(true);
+  const noGroup = await gateway(withoutGroup).handle(await tokenRequest(service, "p1", publishBody({ channel: "service", recipient: "a2" })));
+  expect(noGroup.status).toBe(403);
+  expect(((await noGroup.json()) as { detail: string }).detail).toBe("The account of the recipient is revoked.");
+  expect((await revocations.remove("a2")).ok).toBe(true);
+  expect(await statusOf(gateway(withoutGroup), publishBody({ channel: "service", recipient: "a2" }), service, "p1")).toBe(409);
+
+  // The token of a revoked sender is refused by the check of the token.
+  expect(await statusOf(router, publishBody())).toBe(401);
+
+  // A store that cannot tell whether the recipient is revoked accepts nothing. The store answers for the
+  // sender, so that the check of the token passes and the check of the recipient is the one that fails.
+  const unreadable: RevocationStore = {
+    add: async () => success(undefined),
+    remove: async () => success(undefined),
+    isRevoked: async (account: string) =>
+      account === "a1" ? failure("unreadable", "The revocation of the account cannot be read.") : success(false),
+  };
+  expect(await statusOf(gateway(RULE, unreadable), body, service, "p1")).toBe(500);
+  expect(await eventsOf("a1", "d1")).toEqual([]);
+  expect(value(await records.list("message"))).toEqual([]);
+  expect(value(await records.list("group-event"))).toEqual([]);
+
+  // The account is accepted again after an operator removes the revocation.
+  expect((await revocations.remove("a1")).ok).toBe(true);
+  expect((await router.handle(await tokenRequest(service, "p1", body))).status).toBe(202);
+  expect(await eventsOf("a1", "d1")).toHaveLength(1);
+  expect(await eventsOf("p1", "service:p1")).toHaveLength(1);
 });

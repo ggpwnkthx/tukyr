@@ -20,7 +20,9 @@
  * | --- | --- |
  * | the connection token is absent or not valid | 401 |
  * | the body, the recipient, the topic or the channel is not valid | 400 |
+ * | the application message is larger than the largest message of the gateway | 413 |
  * | the token names no device of its account and no rule permits the service | 403 |
+ * | the account of the recipient is revoked | 403 |
  * | there is no unbroken group for the channel, the sender and the recipient | 409 |
  * | the message is accepted | 202 |
  *
@@ -28,6 +30,37 @@
  * `problem(401, "Unauthorized", "The connection token is absent or not valid.")`,
  * and a request of a service that no rule of the publish policy permits gets
  * `problem(403, "Forbidden", "No rule permits this service, account and topic.")`.
+ *
+ * ## The topic of a message
+ *
+ * A topic has 1 to 128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`.
+ * This rule is narrower than the rule of the build card M2-S2-T05, which
+ * names printable characters: the verification of MSG-4 in
+ * `docs/specs/messaging/messaging.md` sends the topic `Alerts!` and wants
+ * status 400, and the specification decides. `checkPublishRequest` and
+ * `acceptPublishRequest` use the same rule.
+ *
+ * ## The size of a message
+ *
+ * The size of an application message is the length of its base64url text, as
+ * it is for the `publish` frame (`checkApplicationMessage` of
+ * `src/groups/messages.ts`). A text of more than `maxChars` characters, the
+ * same maximum that the wiring passes to `publishHandler` for the frame, gets
+ * `problem(413, "Content Too Large", "The application message is too large.")`,
+ * the status of the code `too_large` of table 4 of the specification.
+ *
+ * ## A revoked account
+ *
+ * The gateway accepts no message for a revoked account (GTW-30). After the
+ * checks of the request and the check of the publish policy, and before the
+ * group of the message is looked for, `acceptPublishRequest` asks the store
+ * of the revocations whether the account of the recipient is revoked. A
+ * revoked recipient gets
+ * `problem(403, "Forbidden", "The account of the recipient is revoked.")`, and
+ * a store that cannot tell whether the account is revoked gives status 500:
+ * the gateway accepts nothing when it cannot tell. The sender is not checked
+ * here, because the check of the connection token refuses the token of a
+ * revoked account (`src/auth/revoked.ts`).
  *
  * ## The member of a connection token
  *
@@ -74,6 +107,7 @@ import type { Router } from "../http/router.ts";
 import { failure, success, type Failure, type Outcome } from "../result.ts";
 import type { DeviceStore } from "../store/devices.ts";
 import type { RecordStore } from "../store/records.ts";
+import type { RevocationStore } from "../store/revocations.ts";
 import { addPendingEvent, nextSequence, type PendingEvent } from "./queue.ts";
 import { messageExpiry, type TopicSettings, type TopicStore } from "./topics.ts";
 
@@ -99,14 +133,27 @@ export interface MessageRecord {
   message: string;
 }
 
-/** The stores and the clock that the acceptance of a publish request reads. */
+/**
+ * The stores, the largest message and the clock that the acceptance of a
+ * publish request reads.
+ *
+ * Every member is required: a wiring that forgets the store of the
+ * revocations or the largest message does not compile.
+ */
 export interface PublishStores {
   policy: PublishPolicy;
   devices: DeviceStore;
   groups: GroupStore;
   records: RecordStore;
   topics: TopicStore;
+  revocations: RevocationStore;
   clock: Clock;
+  /**
+   * The largest number of characters of the base64url text of an application
+   * message: the `maxChars` that the wiring passes to `publishHandler` of
+   * `src/groups/messages.ts` for the `publish` frame.
+   */
+  maxChars: number;
 }
 
 /** The path of the publish request. */
@@ -124,8 +171,11 @@ const SERVICE_MEMBER = "service:";
 /** The channels of a message: the kinds of groups. */
 const CHANNELS: ReadonlySet<string> = new Set(["device", "service", "conversation"]);
 
-/** The largest number of characters of a topic, a recipient, a display text and an idempotency key. */
+/** The largest number of characters of a recipient, a display text and an idempotency key. */
 const MAX_TEXT_LENGTH = 128;
+
+/** A topic: 1 to 128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`. */
+const TOPIC = /^[A-Za-z0-9._-]{1,128}$/;
 
 /** The characters of a base64url text: letters, digits, `_` and `-`, without padding. */
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
@@ -147,7 +197,7 @@ const BASE64URL = /^[A-Za-z0-9_-]+$/;
  * | --- | --- |
  * | the body is not a JSON object with the four texts | `The body of the request is not a publish request.` |
  * | the recipient is empty, holds the character `/`, is longer than 128 characters or holds a control character | `The recipient, the topic or the channel is not valid.` |
- * | the topic is empty, is longer than 128 characters or holds a control character | `The recipient, the topic or the channel is not valid.` |
+ * | the topic is not 1 to 128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_` and `-` | `The recipient, the topic or the channel is not valid.` |
  * | the channel is not `device`, `service` or `conversation` | `The recipient, the topic or the channel is not valid.` |
  * | the application message is not a base64url text | `The application message is not valid.` |
  * | the time to live is not a whole number of seconds | `The time to live is not valid.` |
@@ -231,6 +281,18 @@ export async function publishSender(claims: TokenClaims, devices: DeviceStore, r
  * account of the connection token, which is the name of the service when the
  * sender is a service.
  *
+ * The function checks the request again: its names, the characters of its
+ * application message, and the size of that message, whose text of more than
+ * `maxChars` characters gives
+ * `failure("too_large", "The application message is too large.")`.
+ *
+ * Then it asks the store of the revocations whether the account of the
+ * recipient is revoked, before it looks for the group of the message. A
+ * revoked recipient gets
+ * `failure("revoked", "The account of the recipient is revoked.")`, and a
+ * store that cannot tell whether the account is revoked gives its own
+ * failure: the function accepts nothing when it cannot tell.
+ *
  * The function finds the unbroken group of the channel, the sender and the
  * recipient. A request without such a group gets
  * `failure("conflict", "There is no group for this channel, sender and recipient.")`.
@@ -255,6 +317,13 @@ export async function acceptPublishRequest(
 ): Promise<Outcome<MessageRecord>> {
   if (!CHANNELS.has(request.channel) || !isTopic(request.topic) || !isRecipient(request.recipient)) return invalidNames();
   if (!isName(account) || !isName(sender)) return invalidSender();
+  if (!BASE64URL.test(request.message)) return invalidMessage();
+  if (request.message.length > stores.maxChars) return tooLarge();
+
+  // The gateway accepts no message for a revoked account, and nothing when the store cannot tell.
+  const revoked = await stores.revocations.isRevoked(request.recipient);
+  if (!revoked.ok) return revoked;
+  if (revoked.value) return revokedRecipient();
 
   const found = await stores.groups.find(groupKeyOf(request, account, sender));
   if (!found.ok) {
@@ -283,10 +352,13 @@ export function publishAnswer(status: number, messageId: string, sequence: numbe
  *
  * A request with another method gets status 405, and a request without a
  * valid connection token gets status 401 and changes nothing. A request whose
- * body is not a publish request gets status 400. A request whose token names
- * no device of its account is a request of a service: it gets status 403
- * unless a rule of the publish policy permits the service, the recipient and
- * the topic. A request without an unbroken group gets status 409.
+ * body is not a publish request gets status 400, and a request whose
+ * application message is larger than the largest message of the gateway gets
+ * status 413. A request whose token names no device of its account is a
+ * request of a service: it gets status 403 unless a rule of the publish
+ * policy permits the service, the recipient and the topic. A request for a
+ * revoked account gets status 403, and a request without an unbroken group
+ * gets status 409.
  *
  * An accepted request answers with status 202 and the keys `message_id` and
  * `sequence`. The route holds no state of its own, and it writes nothing to
@@ -306,6 +378,9 @@ export function publishRequestRoutes(router: Router, check: TokenCheck, stores: 
         ? problem(400, "Invalid request", checked.message)
         : problem(500, "Internal Server Error", "The gateway could not read the publish request.");
     }
+    if (checked.value.message.length > stores.maxChars) {
+      return problem(413, "Content Too Large", "The application message is too large.");
+    }
 
     const sender = await publishSender(claims.value, stores.devices, stores.records);
     if (!sender.ok) {
@@ -317,9 +392,12 @@ export function publishRequestRoutes(router: Router, check: TokenCheck, stores: 
 
     const accepted = await acceptPublishRequest(checked.value, sender.value, claims.value.subject, stores);
     if (!accepted.ok) {
-      return accepted.kind === "failure" && accepted.reason === "conflict"
-        ? problem(409, "Conflict", accepted.message)
-        : problem(500, "Internal Server Error", "The gateway could not accept the message.");
+      if (accepted.kind === "failure") {
+        if (accepted.reason === "revoked") return problem(403, "Forbidden", accepted.message);
+        if (accepted.reason === "too_large") return problem(413, "Content Too Large", accepted.message);
+        if (accepted.reason === "conflict") return problem(409, "Conflict", accepted.message);
+      }
+      return problem(500, "Internal Server Error", "The gateway could not accept the message.");
     }
     return publishAnswer(202, accepted.value.id, accepted.value.sequence);
   });
@@ -539,9 +617,9 @@ function isRecipient(value: string): boolean {
   return isName(value) && isPrintable(value) && value.length <= MAX_TEXT_LENGTH;
 }
 
-/** A topic: a printable text of 1 to 128 characters. */
+/** A topic: 1 to 128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`. */
 function isTopic(value: string): boolean {
-  return value !== "" && isPrintable(value) && value.length <= MAX_TEXT_LENGTH;
+  return TOPIC.test(value);
 }
 
 /** Tells whether a text holds no control character. */
@@ -572,6 +650,14 @@ function invalidNames(): Failure {
 
 function invalidMessage(): Failure {
   return failure("bad_request", "The application message is not valid.");
+}
+
+function tooLarge(): Failure {
+  return failure("too_large", "The application message is too large.");
+}
+
+function revokedRecipient(): Failure {
+  return failure("revoked", "The account of the recipient is revoked.");
 }
 
 function invalidSender(): Failure {
