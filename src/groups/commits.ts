@@ -141,7 +141,7 @@ import { failure, success, type Outcome } from "../result.ts";
 import type { FrameHandler } from "../session/frames.ts";
 import type { Session } from "../session/handshake.ts";
 import type { EventLog } from "./events.ts";
-import { withGroupLock, type GroupRecord, type GroupStore } from "./groups.ts";
+import { isGroupMember, withGroupLock, type GroupRecord, type GroupStore } from "./groups.ts";
 import type { KeyPackage, KeyPackagePool } from "./keypackages.ts";
 
 export interface CommitProposal {
@@ -212,8 +212,9 @@ export async function checkCommit(
     return failure("forbidden", "The sender of the commit is not the member of the session.");
   }
   // A commit comes from a member of the group: a session whose member is not
-  // in the record holds no key of the group, so its commit cannot be valid.
-  if (!record.members.includes(session.member)) {
+  // in the record, or whose account does not fit the group, holds no key of
+  // the group, so its commit cannot be valid.
+  if (!isGroupMember(record, session)) {
     return failure("forbidden", "The member of the session is not a member of the group.");
   }
 
