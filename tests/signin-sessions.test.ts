@@ -78,6 +78,8 @@ interface Gateway {
 interface StartedSignin {
   state: string;
   verifier: string;
+  /** The value of the header `Cookie` of the browser that started the sign-in. */
+  cookie: string;
 }
 
 /** A sign-in that its callback finished. */
@@ -155,9 +157,16 @@ function request(path: string, cookie?: string): Request {
   return new Request(`${ORIGIN}${path}`, cookie === undefined ? undefined : { headers: { cookie } });
 }
 
-/** The request of a callback of the issuer. */
-function callbackRequest(state: string): Request {
-  return new Request(`${CALLBACK}?code=${encodeURIComponent(CODE)}&state=${encodeURIComponent(state)}`);
+/** The cookie `__Host-signin` that an answer of `/auth/login` sets. */
+function signinCookie(answer: Response): string {
+  const pair = (answer.headers.get("set-cookie") ?? "").split(";")[0]?.trim() ?? "";
+  if (!pair.startsWith("__Host-signin=")) throw new Error("The login set no cookie for the browser.");
+  return pair;
+}
+
+/** The request of a callback of the issuer, with the cookie of the browser that sends it. */
+function callbackRequest(state: string, cookie: string): Request {
+  return request(`${CALLBACK_PATH}?code=${encodeURIComponent(CODE)}&state=${encodeURIComponent(state)}`, cookie);
 }
 
 let clock: Clock;
@@ -185,8 +194,8 @@ function startGateway(): Gateway {
   const router = createRouter();
   webAppRoutes(router, webapp.dir, config, sessions);
 
-  router.add("GET", LOGIN_PATH, async () => {
-    const outcome = startSignin(config, clock, keys, pending);
+  router.add("GET", LOGIN_PATH, async (request) => {
+    const outcome = startSignin(request, config, clock, keys, pending);
     if (outcome.ok) return outcome.value;
     return problem(503, "Sign-in unavailable", outcome.kind === "failure" ? outcome.message : "unknown");
   });
@@ -276,13 +285,13 @@ async function startSigninRequest(): Promise<StartedSignin> {
   const state = location.searchParams.get("state") ?? "";
   const signin = pending.get(state);
   if (signin === undefined) throw new Error("The sign-in request is not pending.");
-  return { state, verifier: signin.verifier };
+  return { state, verifier: signin.verifier, cookie: signinCookie(answer) };
 }
 
 /** Signs a person in and reads the session of the callback. */
 async function signIn(): Promise<SignedIn> {
   const started = await startSigninRequest();
-  const answer = await gateway.router.handle(callbackRequest(started.state));
+  const answer = await gateway.router.handle(callbackRequest(started.state, started.cookie));
   if (answer.status !== 303) throw new Error(`The sign-in answered with the status ${answer.status}.`);
   const cookie = answer.headers.get("set-cookie") ?? "";
   const id = cookie.split(";")[0]?.split("=")[1] ?? "";
@@ -382,7 +391,7 @@ test("WEB-16: the gateway makes one attempt at the token endpoint", async () => 
     tokenEndpoint = mode;
     const started = await startSigninRequest();
 
-    const answer = await gateway.router.handle(callbackRequest(started.state));
+    const answer = await gateway.router.handle(callbackRequest(started.state, started.cookie));
 
     // One callback sends one token request.
     expect(tokenRequests).toEqual([config.oidcTokenEndpoint]);
@@ -390,7 +399,7 @@ test("WEB-16: the gateway makes one attempt at the token endpoint", async () => 
     expect(gateway.sessions.size()).toBe(0);
 
     // The callback that follows sends none: the state of a callback is used once.
-    const replay = await gateway.router.handle(callbackRequest(started.state));
+    const replay = await gateway.router.handle(callbackRequest(started.state, started.cookie));
     expect(replay.status).toBe(400);
     expect(tokenRequests).toEqual([config.oidcTokenEndpoint]);
 
@@ -403,7 +412,7 @@ test("WEB-17: a failed token request gives no session", async () => {
     tokenEndpoint = mode;
     const started = await startSigninRequest();
 
-    const answer = await gateway.router.handle(callbackRequest(started.state));
+    const answer = await gateway.router.handle(callbackRequest(started.state, started.cookie));
 
     // No session, no cookie, and the person goes to the page of the failed sign-in.
     expect(gateway.sessions.size()).toBe(0);
@@ -422,7 +431,7 @@ test("WEB-17: a failed token request gives no session", async () => {
   // stays the problem document of the card M3-S2-T02.
   tokenEndpoint = "other_audience";
   const started = await startSigninRequest();
-  const refused = await gateway.router.handle(callbackRequest(started.state));
+  const refused = await gateway.router.handle(callbackRequest(started.state, started.cookie));
   expect(refused.status).toBe(401);
   expect(refused.headers.get("content-type")).toBe("application/problem+json");
   expect(refused.headers.get("set-cookie")).toBeNull();
@@ -539,7 +548,7 @@ test("GTW-20: a restart ends every sign-in", async () => {
   expect(hintOf(await gateway.router.handle(request("/", signedIn.cookie)))).toEqual({ signedIn: false, failed: false });
 
   // A callback of a sign-in that the first run started is no callback of the second run.
-  const late = await gateway.router.handle(callbackRequest(waiting.state));
+  const late = await gateway.router.handle(callbackRequest(waiting.state, waiting.cookie));
   expect(late.status).toBe(400);
   expect(gateway.sessions.size()).toBe(0);
 

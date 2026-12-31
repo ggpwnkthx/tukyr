@@ -31,10 +31,15 @@ This specification does not include:
 
 | Term | Definition |
 | --- | --- |
+| access token | An access token is the token that a token issuer gives to a client for access to a resource server. A connection token is one kind of access token. |
 | account | An account is the identity that owns devices and receives messages. |
+| bound key | A bound key is the key that a token issuer binds to a token pair and names in the `cnf` claim of the ID token. |
 | connection token | A connection token is the short-lived access token that a member presents to the gateway. |
 | device | A device is a client installation that is registered to an account. |
 | gateway | The gateway is the server process that accepts sessions and HTTP requests. |
+| ID token | An ID token is the token of a token response that tells who signed in and which key the token issuer bound. |
+| key thumbprint | A key thumbprint is the base64url of the SHA-256 hash of the canonical JSON of the required members of a public key, as RFC 7638 defines it. |
+| listed issuer | A listed issuer is a token issuer that the configuration of the gateway names for the token exchange. |
 | message alert | A message alert is the push notification that carries the message identifier, the topic and the sequence number of one message. |
 | notifier | A notifier is a device that receives push notifications and holds no key. |
 | notification permission | The notification permission is the permission of a web app to show notifications on a device. |
@@ -43,8 +48,10 @@ This specification does not include:
 | push notification | A push notification is the notice that a provider shows on a device. |
 | push payload | A push payload is the data that the gateway sends to a provider for one push notification. |
 | service worker | A service worker is the background script of a web app that receives push messages and shows notifications. |
-| sign-in session | A sign-in session is the server-side record that links a browser cookie to the connection token of an account. |
+| sign-in session | A sign-in session is the server-side record that links a browser cookie to the account of a person who signed in. |
+| token exchange | A token exchange is the request at the path `/v1/token` that turns a token pair of a listed issuer and two proofs of possession into a minted token. |
 | token issuer | The token issuer is the OpenID Connect provider that signs the connection tokens. |
+| token pair | A token pair is the access token and the ID token of one token response of a token issuer. |
 | VAPID | VAPID is the standard that identifies the sender of a Web Push notification with a key pair. |
 | web app | The web app is the page and the service worker that the gateway serves for push notifications on a phone. |
 | web app manifest | A web app manifest is the JSON file that tells a browser how a website runs as an app from the Home Screen. |
@@ -91,7 +98,8 @@ The redirect carries the client identifier of the web app, the redirect URI, a `
 The issuer redirects to `/auth/callback` with a code, and the gateway exchanges the code at the token endpoint.
 The gateway sends the code verifier, the client secret, the redirect URI and a proof of possession with the exchange.
 The issuer binds the connection token to the key of that proof.
-The gateway creates no sign-in session for a connection token without a `cnf.jkt` claim.
+The gateway creates no sign-in session for a connection token without a `cnf.jkt` claim (WEB-12).
+This is the sign-in whose scopes do not contain `bound_key`; section 4.9 tells the bound sign-in.
 The gateway then creates a sign-in session and sets a cookie with the name `__Host-session`.
 The cookie has the attributes `Secure`, `HttpOnly`, `SameSite=Lax` and `Path=/`.
 The sign-in session keeps the connection token in the memory of the gateway, and the page never receives it.
@@ -100,6 +108,7 @@ The gateway makes one attempt at the token endpoint and does not retry it.
 If the token request fails, the gateway creates no sign-in session and redirects the person to `/?signin=failed`.
 The gateway tells the page at `/` whether the request has a sign-in session.
 The gateway tells the page at `/` that the token request failed when the query holds `signin=failed` and the request has no sign-in session.
+A sign-in belongs to the browser that started it, with and without `bound_key`; section 4.10 tells how the gateway binds it.
 
 ### 4.4 The Home Screen on iOS
 
@@ -176,6 +185,53 @@ The logo of Tukyr in `docs/brand/logo.svg` gives the two icons of the manifest.
 The brand of Tukyr has a notification sound, and a service worker cannot play a sound.
 Thus the sound is not a part of the notification of the web app in this specification.
 
+### 4.9 The bound sign-in
+
+The scopes of the sign-in come from the setting `OIDC_SIGNIN_SCOPES`.
+The redirect of `/auth/login` carries them in its `scope` parameter.
+If the setting is absent, the scopes are `OIDC_SCOPE` alone, as in section 4.3.
+The scope `bound_key` among them turns on the bound sign-in.
+The setting `OIDC_SIGNIN_CODE_HASH_CLAIM` is absent or holds `c_s256`.
+Another value is not valid, and the gateway stops at start (GTW-2).
+
+In a bound sign-in the issuer asserts the binding in the ID token of the token response, and the sign-in session holds no connection token:
+
+- The redirect of `/auth/login` carries the parameter `dpop_jkt` with the key thumbprint of the public key of the proof of possession of the sign-in.
+  Thus the code is bound to that key.
+- The gateway sends a proof of possession of that key with the token request.
+  If `OIDC_SIGNIN_CODE_HASH_CLAIM` is `c_s256`, the proof carries the claim `c_s256` with the base64url of the SHA-256 hash of the code.
+- The gateway checks the token pair of the token response itself, with the entry of `TOKEN_EXCHANGE_ISSUERS` whose issuer is `OIDC_ISSUER`.
+  It checks the access token and the ID token against that issuer, the `cnf` claim of the ID token, and the equal `jti` and `sub` claims of the two tokens.
+- It checks that the `nonce` claim of the ID token is the `nonce` of the sign-in request.
+- It checks that the key thumbprint of the `cnf` claim is the key thumbprint of the public key of the proof of possession that signed the token request.
+- It creates no sign-in session if one of these checks fails.
+- The sign-in session then keeps the account of the pair and the smaller expiry of the two tokens.
+  It stays in the memory of the gateway, and the browser gets only the cookie.
+- A bound sign-in runs no token exchange, and it mints no token.
+
+A bound sign-in has no connection token, so WEB-12 holds for it through WEB-48: the gateway creates no sign-in session unless the issuer bound the pair to the key that signed the token request.
+
+### 4.10 The browser of a sign-in
+
+A sign-in belongs to the browser that started it, with and without `bound_key`.
+Without that rule an attacker starts a sign-in, signs in at the issuer with their own account and makes a victim open the callback URL, and the browser of the victim is then signed in to the account of the attacker.
+
+The gateway binds a sign-in to its browser with the cookie `__Host-signin`:
+
+- The answer of `/auth/login` sets the cookie with 32 random bytes in base64url and with the attributes `Path=/`, `Secure`, `HttpOnly`, `SameSite=Lax` and `Max-Age=600`.
+- If the request of `/auth/login` brings a well-formed `__Host-signin`, which is exactly 43 characters of canonical base64url, the gateway sets that value again with a new `Max-Age`.
+  Thus two tabs of one browser both finish their sign-in.
+  Any other request gets a new value.
+- The sign-in request keeps only the SHA-256 hash of the value.
+  The value is derived from neither the `state`, nor the `nonce`, nor the code verifier.
+- The gateway compares the hash of the cookie of `/auth/callback` with the hash of the sign-in request in constant time, before it reads the code and before it sends a request to the issuer.
+- A cookie that is absent, malformed, repeated with different values or the cookie of another browser gives the same answer as a callback whose `state` is unknown: status 400 and the title `Invalid state`.
+  Such a callback leaves the sign-in request waiting, so that the browser that started the sign-in can still finish it.
+- The callback does not delete the cookie.
+  It expires by itself, and it is worthless without a `state` of the same browser.
+- A start that is refused sets no cookie.
+- The value and its hash are in no log, in no answer body and in no redirect URL.
+
 ## 5. Requirements
 
 ### The files of the web app
@@ -194,7 +250,7 @@ Thus the sound is not a part of the notification of the web app in this specific
 - **WEB-9** The gateway must exchange the code of `/auth/callback` at the token endpoint with the code verifier and the client secret.
 - **WEB-10** The gateway must reject a callback whose `state` does not match the sign-in request.
 - **WEB-11** The gateway must send a proof of possession with the token request of the sign-in.
-- **WEB-12** The gateway must create no sign-in session for a connection token without a `cnf.jkt` claim.
+- **WEB-12** If the scopes of the sign-in do not contain `bound_key`, the gateway must create no sign-in session for a connection token without a `cnf.jkt` claim.
 - **WEB-13** The gateway must set the cookie `__Host-session` with `Secure`, `HttpOnly`, `SameSite=Lax` and `Path=/`.
 - **WEB-14** The gateway must keep the connection token of a sign-in session in memory and not send it to the browser.
 - **WEB-15** The gateway must delete the sign-in session and the cookie on `POST /auth/logout`.
@@ -206,6 +262,23 @@ Thus the sound is not a part of the notification of the web app in this specific
 - **WEB-21** The gateway must tell the page at `/` whether the request has a valid sign-in session.
 - **WEB-22** The gateway must tell the page at `/` that the token request failed when the query holds `signin=failed`.
 - **WEB-23** The page must not store a connection token in the browser.
+- **WEB-42** The gateway must read the scopes of the sign-in from the setting `OIDC_SIGNIN_SCOPES`, and it must use `OIDC_SCOPE` alone if the setting is absent.
+- **WEB-43** The redirect of `/auth/login` must carry the scopes of the sign-in in its `scope` parameter.
+- **WEB-44** If the scopes of the sign-in contain `bound_key`, the redirect of `/auth/login` must carry the parameter `dpop_jkt` with the key thumbprint of the public key of the proof of possession of the sign-in.
+- **WEB-45** If the setting `OIDC_SIGNIN_CODE_HASH_CLAIM` is `c_s256`, the proof of possession of the token request of the sign-in must carry the claim `c_s256` with the base64url of the SHA-256 hash of the code.
+- **WEB-46** If the scopes of the sign-in contain `bound_key`, the gateway must check the access token and the ID token of the token response with the entry of `TOKEN_EXCHANGE_ISSUERS` whose issuer is `OIDC_ISSUER`, and it must create no sign-in session if no entry has that issuer or if a token of the pair is not valid for it.
+- **WEB-47** If the scopes of the sign-in contain `bound_key`, the gateway must create no sign-in session if the `jti` claims of the two tokens are absent or differ, or if their `sub` claims differ.
+- **WEB-48** If the scopes of the sign-in contain `bound_key`, the gateway must create no sign-in session if the ID token has no `cnf` claim or if the key thumbprint of its `cnf` claim is not the key thumbprint of the public key of the proof of possession that signed the token request.
+- **WEB-49** If the scopes of the sign-in contain `bound_key`, the gateway must create no sign-in session if the ID token has no `nonce` claim or if its `nonce` differs from the `nonce` of the sign-in request.
+- **WEB-50** If the scopes of the sign-in contain `bound_key`, the sign-in session must keep the account of the pair and the smaller expiry of the two tokens in the memory of the gateway, and the gateway must send only the cookie to the browser.
+- **WEB-51** The gateway must not send an access token, an ID token or a proof of possession to the browser.
+- **WEB-52** The gateway must answer `/auth/login` with the cookie `__Host-signin`, whose value is 32 random bytes in base64url and which has the attributes `Path=/`, `Secure`, `HttpOnly`, `SameSite=Lax` and `Max-Age=600`. A refused start must set no cookie.
+- **WEB-53** If the request of `/auth/login` brings a well-formed `__Host-signin`, the gateway must set that value again with a new `Max-Age`; with any other cookie it must set a new value.
+- **WEB-54** The gateway must keep only the SHA-256 hash of the value of `__Host-signin` in the sign-in request, and the value must be derived from neither the `state`, nor the `nonce`, nor the code verifier.
+- **WEB-55** The gateway must reject a callback whose `__Host-signin` is absent, malformed, repeated with different values or not the cookie of the browser that started the sign-in, with the same answer as a callback whose `state` is unknown, and it must send no request to the issuer.
+- **WEB-56** A callback that is rejected for its cookie must leave the sign-in request waiting, so that the browser that started the sign-in can finish it, and a sign-in request must be finished once.
+- **WEB-57** The gateway must not delete the cookie `__Host-signin` at the callback.
+- **WEB-58** The value of `__Host-signin` and its hash must be in no log, in no answer body and in no redirect URL.
 
 ### The states of the page
 
@@ -248,7 +321,7 @@ Thus the sound is not a part of the notification of the web app in this specific
 | WEB-8 | Follow the redirect of `/auth/login`. Make sure that its query holds the client identifier, the redirect URI, a `state`, a `nonce` and a `code_challenge`. |
 | WEB-9, WEB-11 | Complete the sign-in with a test issuer that records the token request. Make sure that the request holds the code verifier, the client secret, the redirect URI and a proof of possession. |
 | WEB-10 | Complete a sign-in and send a second callback with another `state`. Make sure that the gateway creates no sign-in session. |
-| WEB-12 | Send a callback whose connection token has no `cnf.jkt` claim. Make sure that the gateway creates no sign-in session and answers with status 401. |
+| WEB-12 | Start the gateway without `bound_key` in the scopes of the sign-in. Send a callback whose connection token has no `cnf.jkt` claim. Make sure that the gateway creates no sign-in session and answers with status 401. |
 | WEB-13 | Complete a sign-in and read the `Set-Cookie` header. Make sure that the cookie `__Host-session` has `Secure`, `HttpOnly`, `SameSite=Lax` and `Path=/`. |
 | WEB-14 | Complete a sign-in and read every answer of the gateway and the page. Make sure that no answer holds a connection token. |
 | WEB-15 | Complete a sign-in, send `POST /auth/logout` and read the answer. Make sure that the gateway deletes the sign-in session and the cookie. |
@@ -278,3 +351,19 @@ Thus the sound is not a part of the notification of the web app in this specific
 | WEB-39 | Send a push message that is not JSON to the subscription of the web app. Make sure that the notification has the title `New message` and the body `You have a new message.` |
 | WEB-40 | On an iPhone with iOS 16.4 or later, send a push notification to the web app and tap it. Make sure that the web app opens or comes to the front. |
 | WEB-41 | Send a push payload with the fields `text`, `message_id` and `topic` to the web app. Make sure that the notification shows only the `text` field. |
+| WEB-42, WEB-43 | Start the gateway with `OIDC_SIGNIN_SCOPES=openid tukyr bound_key`. Follow the redirect of `/auth/login`. Make sure that its query holds `scope=openid tukyr bound_key`. Start the gateway without the setting. Make sure that the query holds `scope` with `OIDC_SCOPE` alone. |
+| WEB-44 | Start the gateway with `OIDC_SIGNIN_SCOPES=tukyr bound_key`. Follow the redirect of `/auth/login`. Make sure that its query holds `dpop_jkt` with the key thumbprint of the public key of the proof of possession of the sign-in. Start the gateway without `bound_key` in the scopes. Make sure that the query has no `dpop_jkt`. |
+| WEB-45 | Start the gateway with `OIDC_SIGNIN_CODE_HASH_CLAIM=c_s256` and complete a sign-in with a test issuer that records the token request. Decode the proof of possession of the `DPoP` header. Make sure that its `c_s256` claim is the base64url of the SHA-256 hash of the code of the callback. Start the gateway without the setting. Make sure that the proof has no `c_s256` claim. Start the gateway with `OIDC_SIGNIN_CODE_HASH_CLAIM=other`. Make sure that the gateway does not start. |
+| WEB-46 | Start the gateway with `OIDC_SIGNIN_SCOPES=tukyr bound_key` and with a listed issuer whose issuer is `OIDC_ISSUER`. Complete a sign-in with a test issuer that gives a token pair. Make sure that the gateway creates a sign-in session. Repeat with no listed issuer for `OIDC_ISSUER`, with a token response without an ID token, and with an access token or an ID token that another key signed. Make sure that the gateway creates no sign-in session each time. |
+| WEB-47 | Complete a bound sign-in whose ID token has another `jti` than its access token. Make sure that the gateway creates no sign-in session. Repeat with a token of the pair without `jti` and with an ID token with another `sub`. |
+| WEB-48 | Complete a bound sign-in whose ID token has no `cnf` claim. Make sure that the gateway creates no sign-in session. Repeat with an ID token whose `cnf` claim names another key than the key of the proof of possession of the token request. |
+| WEB-49 | Complete a bound sign-in whose ID token has the `nonce` of the sign-in request. Make sure that the gateway creates a sign-in session. Repeat with an ID token without `nonce` and with an ID token with another `nonce`. Make sure that the gateway creates no sign-in session. |
+| WEB-50 | Complete a bound sign-in with an access token that expires in 10 minutes and an ID token that expires in 5 minutes. Read the sign-in session in the memory of the gateway and read the data directory. Make sure that the session keeps the account and the expiry of the ID token, that no file holds the session and that the answer of the callback holds only the cookie. Advance the clock by 6 minutes. Make sure that the session has ended. |
+| WEB-51 | Complete a bound sign-in and read every answer of the gateway and the page. Make sure that no answer holds an access token, an ID token or a proof of possession. |
+| WEB-52 | Request `/auth/login` and read the `Set-Cookie` header. Make sure that the cookie `__Host-signin` has a value of 43 characters of base64url and the attributes `Path=/`, `Secure`, `HttpOnly`, `SameSite=Lax` and `Max-Age=600`. Start a gateway whose redirect URI is not an `https` address and request `/auth/login`. Make sure that the answer has status 503 and sets no cookie. |
+| WEB-53 | Request `/auth/login` with a well-formed `__Host-signin` cookie. Make sure that the answer sets the same value again. Request `/auth/login` with a malformed cookie. Make sure that the answer sets another value, and that this value finishes the sign-in. |
+| WEB-54 | Complete a sign-in and read the sign-in request in the memory of the gateway. Make sure that it holds a hash and not the value of the cookie, and that the value is neither the `state` nor the `nonce` nor the code verifier. |
+| WEB-55 | Start a sign-in in one browser and open its callback URL in a browser without a cookie and in a browser with the cookie of another sign-in. Make sure that each answer has status 400 and the title `Invalid state` with the detail of an unknown state, that no answer sets `__Host-session` and that the token endpoint received no request. Repeat for a sign-in with `bound_key` and a sign-in without it. |
+| WEB-56 | After the callback of WEB-55, open the callback URL in the browser that started the sign-in. Make sure that the gateway creates a sign-in session. Open the callback URL again in that browser. Make sure that the answer has status 400. |
+| WEB-57 | Start a sign-in in two tabs of one browser and finish the first. Make sure that the callback sets no cookie `__Host-signin` and that the second tab finishes its sign-in with the same cookie. |
+| WEB-58 | Complete a sign-in and read the log, every answer body, every redirect URL and the data directory. Make sure that none of them holds the value of `__Host-signin` or its hash. |

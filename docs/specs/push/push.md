@@ -23,9 +23,9 @@ This specification includes:
 This specification does not include:
 
 - the moment at which the gateway sends a push notification. Messaging has it: MSG-37, MSG-38 and MSG-47.
-- the handshake and the frames of a session. Session has them: SES-1 to SES-41.
+- the handshake and the frames of a session. Session has them: SES-1 to SES-45.
 - the key packages and the groups of a device. Groups has them: GRP-1 to GRP-35.
-- the credentials of the providers and the rules for logs. Gateway has them: GTW-1 to GTW-42.
+- the credentials of the providers and the rules for logs. Gateway has them: GTW-1 to GTW-84.
 - the display of a push notification in the web app. Web app has it: WEB-37 to WEB-41.
 - the delivery of a push notification by a provider. No specification includes it.
 
@@ -56,6 +56,7 @@ This specification does not include:
 | push payload | A push payload is the data that the gateway sends to a provider for one push notification. |
 | queue | The queue is the store of pending events, with one list for each member. |
 | recipient | A recipient is the account or the service that a message is sent to. |
+| registration token | A registration token is the token that the token exchange mints for the first registration of a device. Its scope is `device_registration`. |
 | sequence number | A sequence number is the number that orders the messages of one group and topic. |
 | tokenless device | A tokenless device is a device of the platform `none` that has no device token. |
 | topic | A topic is the name that separates the messages of a group into streams. |
@@ -74,6 +75,10 @@ The platform is `apns`, `fcm`, `webpush` or `none`.
 A device of the platform `none` sends no token.
 The gateway removes a device with an HTTP `DELETE` request to the path `/v1/devices/{device_id}`.
 The gateway stores every device token in encrypted form.
+
+The first registration of a device carries a registration token instead of a connection token.
+The gateway accepts a registration token only with a valid proof of possession, and only for the device identifier of its `device_id` claim.
+A registration token opens no session and passes no other route.
 
 ### 4.2 The kinds of devices
 
@@ -207,7 +212,7 @@ Thus a fixture of a valid device can be used in every test that registers a devi
 ### Device registration
 
 - **PSH-1** The gateway must accept a device registration only at the path `/v1/devices` with the method `POST`.
-- **PSH-2** The gateway must answer a device registration without a valid connection token with status 401.
+- **PSH-2** The gateway must answer a device registration without a valid connection token or a valid registration token with status 401.
 - **PSH-3** The gateway must answer a device registration with status 400 if its device identifier, platform or token is not valid.
 - **PSH-4** The gateway must answer a new device registration with status 201 and a known device registration with status 200.
 - **PSH-5** If a client registers a known device identifier again, the gateway must replace the token of the device.
@@ -218,6 +223,7 @@ Thus a fixture of a valid device can be used in every test that registers a devi
 - **PSH-10** The gateway must answer a device registration with the kind `client` if it carries key packages and `notifier` otherwise.
 - **PSH-11** The gateway must store every device token in encrypted form.
 - **PSH-12** The gateway must answer a device registration with status 400 if its platform has no configured adapter.
+- **PSH-53** The gateway must accept a registration token at `POST /v1/devices` only with a valid proof of possession and only for the device identifier of its `device_id` claim, and it must answer a registration for another device identifier with status 403.
 
 ### Tokenless devices
 
@@ -283,7 +289,7 @@ In a procedure, a web push subscription is a token with the `endpoint` of the pr
 
 | Requirement | Procedure |
 | --- | --- |
-| PSH-1, PSH-2 | Send a `GET` request to `/v1/devices`. Make sure that the gateway answers with status 405. Send a registration to `/v1/devices` without an `Authorization` header. Make sure that the gateway answers with status 401. |
+| PSH-1, PSH-2 | Send a `GET` request to `/v1/devices`. Make sure that the gateway answers with status 405. Send a registration to `/v1/devices` without an `Authorization` header. Make sure that the gateway answers with status 401. Send a registration with a connection token whose proof of possession is absent. Make sure that the gateway answers with status 401. |
 | PSH-3 | Send a device registration with the platform `sms`. Make sure that the gateway answers with status 400. |
 | PSH-4, PSH-5 | Register device `d1` for account `a1`. Register device `d1` for account `a1` again with another token. Make sure that the first answer has status 201, the second answer has status 200 and the record of `d1` holds the second token. |
 | PSH-6 | Register device `d1` for account `a1` with the token `t1`. Register device `d2` for account `a2` with the token `t1`. Make sure that the record of `a1` holds no device `d1`. |
@@ -339,3 +345,4 @@ The procedure of PSH-24 has one trial for each answer of table 2.
   Expect the result `rejected` with the reason `rejected`.
   Stop the test push service. Register the device again and publish a message.
   Expect the result `unknown`.
+| PSH-53 | Make an exchange with `purpose` `device_registration` for account `a1` and `device_id` `d9`. Send a registration for `d9` with the registration token and a valid proof of possession. Make sure that the answer has status 201. Make an exchange for `device_id` `d10` and send a registration for `d11` with its registration token. Make sure that the answer has status 403 and no device `d11` exists. |

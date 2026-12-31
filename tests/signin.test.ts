@@ -69,6 +69,8 @@ interface StartedSignin {
   answer: Response;
   location: URL;
   request: SigninRequest;
+  /** The value of the header `Cookie` of the browser that started the sign-in. */
+  cookie: string;
 }
 
 /** A sign-in that its callback finished. */
@@ -76,6 +78,8 @@ interface FinishedSignin {
   answer: Response;
   session: SigninSession;
   request: SigninRequest;
+  /** The value of the header `Cookie` of the browser that signed in. */
+  cookie: string;
 }
 
 /** The base64url of the SHA-256 hash of a text. */
@@ -179,8 +183,8 @@ beforeEach(async () => {
   }) as unknown as typeof fetch;
 
   router = createRouter();
-  router.add("GET", LOGIN_PATH, async () => {
-    const outcome = startSignin(config, clock, keys, pending);
+  router.add("GET", LOGIN_PATH, async (request) => {
+    const outcome = startSignin(request, config, clock, keys, pending);
     if (outcome.ok) return outcome.value;
     return problem(503, "Sign-in unavailable", outcome.kind === "failure" ? outcome.message : "unknown");
   });
@@ -260,9 +264,18 @@ async function answerTokenRequest(recorded: RecordedTokenRequest): Promise<Respo
   });
 }
 
-/** The request of a callback of the issuer. */
-function callbackRequest(state: string, code: string = CODE): Request {
-  return new Request(`${CALLBACK}?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`);
+/** The cookie `__Host-signin` that an answer of `/auth/login` sets. */
+function signinCookie(answer: Response): string {
+  const pair = (answer.headers.get("set-cookie") ?? "").split(";")[0]?.trim() ?? "";
+  if (!pair.startsWith("__Host-signin=")) throw new Error("The login set no cookie for the browser.");
+  return pair;
+}
+
+/** The request of a callback of the issuer, with the cookie of the browser that sends it. */
+function callbackRequest(state: string, cookie: string, code: string = CODE): Request {
+  return new Request(`${CALLBACK}?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`, {
+    headers: { cookie },
+  });
 }
 
 /** Opens `/auth/login` and reads the sign-in request that its redirect started. */
@@ -272,16 +285,16 @@ async function startSigninRequest(): Promise<StartedSignin> {
   const state = location.searchParams.get("state") ?? "";
   const request = pending.get(state);
   if (request === undefined) throw new Error("The sign-in request is not pending.");
-  return { answer, location, request };
+  return { answer, location, request, cookie: signinCookie(answer) };
 }
 
 /** Signs a person in and reads the session of the callback. */
 async function signIn(): Promise<FinishedSignin> {
   const started = await startSigninRequest();
-  const answer = await router.handle(callbackRequest(started.request.state));
+  const answer = await router.handle(callbackRequest(started.request.state, started.cookie));
   const session = sessions[sessions.length - 1];
   if (session === undefined) throw new Error("The sign-in created no session.");
-  return { answer, session, request: started.request };
+  return { answer, session, request: started.request, cookie: started.cookie };
 }
 
 test("WEB-7: the login path redirects to the issuer", async () => {
@@ -295,8 +308,11 @@ test("WEB-7: the login path redirects to the issuer", async () => {
   expect(location.searchParams.get("response_type")).toBe("code");
   expect(location.searchParams.get("scope")).toBe(config.oidcScope);
 
-  // The redirect sets no cookie: the session starts at the callback.
-  expect(answer.headers.get("set-cookie")).toBeNull();
+  // The redirect sets the cookie that binds the sign-in to this browser, and no
+  // cookie of a session: the session starts at the callback.
+  const cookie = answer.headers.get("set-cookie") ?? "";
+  expect(cookie.split(";")[0]?.trim()).toMatch(/^__Host-signin=[A-Za-z0-9_-]{43}$/);
+  expect(cookie).not.toContain("__Host-session");
   expect(pending.size).toBe(1);
 });
 
@@ -341,7 +357,7 @@ test("WEB-8: the redirect carries its six parameters", async () => {
 
   // A gateway without a configured scope sends no scope, and it sends the
   // response type.
-  const withoutScope = startSignin({ ...config, oidcScope: "" }, clock, keys, pending);
+  const withoutScope = startSignin(new Request(`${ORIGIN}${LOGIN_PATH}`), { ...config, oidcScope: "" }, clock, keys, pending);
   if (!withoutScope.ok) throw new Error("The sign-in did not start.");
   const location = new URL(withoutScope.value.headers.get("location") ?? "about:blank");
   expect(location.searchParams.get("response_type")).toBe("code");
@@ -351,7 +367,7 @@ test("WEB-8: the redirect carries its six parameters", async () => {
 
 test("WEB-9 WEB-11: the token request carries the verifier and a proof", async () => {
   const started = await startSigninRequest();
-  const answer = await router.handle(callbackRequest(started.request.state));
+  const answer = await router.handle(callbackRequest(started.request.state, started.cookie));
 
   expect(answer.status).toBe(303);
   expect(answer.headers.get("location")).toBe("/");
@@ -407,25 +423,25 @@ test("WEB-10: a callback with another state creates no session", async () => {
   };
 
   // A callback with a state that names no sign-in request.
-  const another = await router.handle(callbackRequest("another-state"));
+  const another = await router.handle(callbackRequest("another-state", first.cookie));
   expect(another.status).toBe(400);
   expect(another.headers.get("content-type")).toBe("application/problem+json");
   expect(await another.json()).toEqual(invalidState);
 
   // A callback without a state.
-  const withoutState = await router.handle(new Request(`${CALLBACK}?code=${CODE}`));
+  const withoutState = await router.handle(new Request(`${CALLBACK}?code=${CODE}`, { headers: { cookie: first.cookie } }));
   expect(withoutState.status).toBe(400);
   expect(await withoutState.json()).toEqual(invalidState);
 
   // The state of the first sign-in is used once.
-  const replay = await router.handle(callbackRequest(first.request.state));
+  const replay = await router.handle(callbackRequest(first.request.state, first.cookie));
   expect(replay.status).toBe(400);
   expect(await replay.json()).toEqual(invalidState);
 
   // A sign-in request that is 600 seconds old or older is no sign-in request.
   const old = await startSigninRequest();
   clock.advance(SIGNIN_REQUEST_SECONDS);
-  const late = await router.handle(callbackRequest(old.request.state));
+  const late = await router.handle(callbackRequest(old.request.state, old.cookie));
   expect(late.status).toBe(400);
   expect(await late.json()).toEqual(invalidState);
   expect(pending.has(old.request.state)).toBe(false);
@@ -440,7 +456,7 @@ test("WEB-12: a token without a binding creates no session", async () => {
   bindsToken = false;
   const started = await startSigninRequest();
 
-  const answer = await router.handle(callbackRequest(started.request.state));
+  const answer = await router.handle(callbackRequest(started.request.state, started.cookie));
 
   expect(answer.status).toBe(401);
   expect(answer.headers.get("content-type")).toBe("application/problem+json");
@@ -498,7 +514,7 @@ test("WEB-13: the cookie has its four attributes", async () => {
 test("WEB-14: no answer holds the connection token", async () => {
   const started = await startSigninRequest();
   const login = started.answer;
-  const callback = await router.handle(callbackRequest(started.request.state));
+  const callback = await router.handle(callbackRequest(started.request.state, started.cookie));
   const session = sessions[0];
   if (session === undefined) throw new Error("The sign-in created no session.");
   const page = await router.handle(new Request(`${ORIGIN}/`));

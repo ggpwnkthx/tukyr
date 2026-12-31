@@ -21,11 +21,11 @@ This specification includes:
 
 This specification does not include:
 
-- the configuration, the logs and the answers of the gateway. Gateway has them: GTW-1 to GTW-42.
-- the registration of a device. Push notifications has it: PSH-1 to PSH-16.
+- the configuration, the logs and the answers of the gateway. Gateway has them: GTW-1 to GTW-72.
+- the registration of a device. Push notifications has it: PSH-1 to PSH-16 and PSH-53.
 - the groups, the commits and the application messages. Groups has them: GRP-1 to GRP-35.
 - the publish request, the queue and the receipts. Messaging has them: MSG-1 to MSG-47.
-- the sign-in of the web app. Web app has it: WEB-7 to WEB-23.
+- the sign-in of the web app. Web app has it: WEB-7 to WEB-58.
 
 ## 3. Terms
 
@@ -42,13 +42,16 @@ This specification does not include:
 | heartbeat | A heartbeat is a frame that one side sends at a fixed interval to prove that the session is alive. |
 | member | A member is a client device or a service that belongs to a group. |
 | notifier | A notifier is a device that receives push notifications and holds no key. |
+| minted token | A minted token is a token that the gateway signs itself at the token exchange with a key that lives only in memory. A minted token is a connection token or a registration token. |
 | origin | An origin is the scheme, host and port that a client sends in the `Origin` header of a request. |
 | proof of possession | A proof of possession is the DPoP proof that the holder of a connection token sends with a request. |
 | publish policy | The publish policy is the configured rules that tell which service may publish to which account and topic. |
 | rate limit | A rate limit is the maximum number of operations in a time window. |
+| registration token | A registration token is the token that the token exchange mints for the first registration of a device. Its scope is `device_registration`. |
 | service | A service is a server-side sender that publishes notifications to accounts under the publish policy. |
 | session | A session is the WebSocket connection of one member, from its upgrade to its close. |
 | signature key | A signature key is the Ed25519 key pair that a member uses to sign its key packages, its commits, its messages and its proofs of possession. |
+| token exchange | A token exchange is the request at the path `/v1/token` that turns a token pair of a listed issuer and two proofs of possession into a minted token. |
 | token issuer | The token issuer is the OpenID Connect provider that signs the connection tokens. |
 
 ## 4. Concepts
@@ -87,6 +90,12 @@ The member sends its connection token in the first frame of the session.
 The token does not appear in the URL of the upgrade request, because a URL can appear in the logs of proxies.
 The gateway reads the public keys of the token issuer from the JWKS address of the issuer metadata.
 It checks the signature, the type, the issuer, the audience, the algorithm, the scope, the `cnf` claim and the validity times of the token.
+The gateway has a second source of connection tokens: the connection tokens that it minted itself at the token exchange (Gateway, section 4.11).
+It checks the signature of a minted token with the key of the gateway, which lives only in the memory of the process, and it checks the issuer of the token with `PUBLIC_ORIGIN`.
+Every other check is the same for both sources.
+A restart of the gateway ends that key, so every minted token of the earlier process is void.
+A registration token is a minted token whose scope is `device_registration`.
+A session refuses it, because its scope does not contain the configured scope.
 The account of a session is the subject of the connection token.
 The `authenticate` frame of a device carries the token, the device identifier and the proof of possession.
 The `authenticate` frame of a service carries the token and the proof of possession, and its subject is the identifier of the service.
@@ -140,6 +149,8 @@ Table 2: The close codes of a session
 The runtime of the gateway closes a session with code 1009 when a frame is larger than 1 MiB, before the gateway reads the frame.
 A member can open a new session after the codes 1001, 1012, 1013 and 4429.
 A member needs a new connection token after the code 4401.
+It does not send the refused token again.
+A member whose connection token is a minted token also needs a new token after the code 1012, because a restart voids every minted token.
 
 ### 4.7 Backpressure
 
@@ -201,6 +212,10 @@ Messaging tells the frames of a message, and Groups tells the frames of a group.
 - **SES-16** The gateway must refresh the public keys of the token issuer at least every hour.
 - **SES-17** The gateway must fetch the public keys again if a token names an unknown key identifier.
 - **SES-18** The gateway must close the session with code 4401 if the metadata of the issuer cannot be read.
+- **SES-42** The gateway must accept a connection token that it minted at the token exchange, and it must check the signature of that token with the key of the gateway.
+- **SES-43** The gateway must close the session with code 4401 if its connection token was minted by an earlier process of the gateway.
+- **SES-44** After the code 4401, a member must not send the refused connection token again, and a member whose connection token was minted by the gateway must make a new token exchange.
+- **SES-45** The gateway must close a session with code 4401 if its connection token is a registration token.
 
 ### The proof of possession
 
@@ -276,3 +291,7 @@ Messaging tells the frames of a message, and Groups tells the frames of a group.
 | SES-37, SES-38 | Open a session. Send 121 `publish` frames in one minute. Make sure that the gateway closes the session with code 4429. Open a session and send 200 `heartbeat_ack` frames and 200 `receipt` frames in one minute. Make sure that the session stays open. |
 | SES-39 | Open a session and do not read from it. Publish messages to its account until the unsent data exceeds 1 MiB. Make sure that the gateway closes the session with code 1013. |
 | SES-40, SES-41 | Open a session and wait 30 seconds. Make sure that the gateway sends a `heartbeat` frame. Answer the first `heartbeat` frame with a `heartbeat_ack` frame and send no frame for 45 seconds. Make sure that the gateway closes the session with code 1001. |
+| SES-42 | Make an exchange for account `a1` and device `d1` with a signature key. Open a session with the minted token and a proof of possession of that key. Make sure that the session opens. |
+| SES-43 | Make an exchange, restart the gateway and open a session with the minted token and a valid proof of possession. Make sure that the gateway closes the session with code 4401. |
+| SES-44 | Run a client against a gateway that refuses its connection token with code 4401. Make sure that the client makes a new token exchange and sends no frame with the refused token. Restart the gateway while a client holds a minted token. Make sure that the client makes a new token exchange before it opens a new session. |
+| SES-45 | Make an exchange with `purpose` `device_registration`. Open a session and send an `authenticate` frame with the registration token and a valid proof of possession. Make sure that the gateway closes the session with code 4401. |

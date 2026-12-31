@@ -24,7 +24,8 @@ How to read a sprint entry:
 | M2-S2 | Messaging and receipts | 48 |
 | M3-S1 | Push delivery | 38 |
 | M3-S2 | Web application | 42 |
-| Total | 6 sprints | 246 |
+| M4-S1 | Token exchange and bound sign-in | 56 |
+| Total | 7 sprints | 302 |
 
 ## M1 gateway
 
@@ -136,6 +137,29 @@ Exit checks:
   - The demonstration script registers a notifier, publishes a message and sends its alerts.
 - Carried: None.
 
+## M4 token exchange
+
+Directory: docs/build/m4-exchange/ (the sprint file is not written: the sprint was built from the decided design of the project owner of 2026-12-31)
+Goal: A member gets a connection token from a token pair of a listed issuer, a new device registers with a registration token, and the web sign-in uses the binding that the issuer asserts.
+Exit demonstration: none. The sprint was built from the decided design of the project owner of 2026-12-31, so it has no sprint file and no demonstration script.
+Exit checks:
+
+1. Run `bun run check` and read the result of the type check and of the tests.
+
+### M4-S1 Token exchange and bound sign-in
+
+- Goal: The gateway exchanges a token pair and two proofs of possession for a minted connection token or a registration token, and the bound sign-in checks its token pair itself.
+- Requirements: GTW 43-83; SES 42-45; PSH 53; WEB 42-51
+- Specifications: docs/specs/gateway/gateway.md, docs/specs/session/session.md, docs/specs/push/push.md, docs/specs/web-app/web-app.md
+- Depends on: M1-S1, M3-S2
+- Deliveries:
+  - A valid token pair with both proofs gives a minted token, and each failed check gives its status and its title.
+  - A minted token opens a session and passes a route, and a restart voids it.
+  - A new device registers with a registration token, which no session and no other route accepts.
+  - A bound sign-in creates a sign-in session only for a pair whose ID token carries the nonce of the sign-in request and the binding to the key of the token request.
+  - A gateway without the four settings behaves as before.
+- Carried: None.
+
 ## Deferred
 
 | Requirement | Reason |
@@ -160,3 +184,4 @@ Exit checks:
 | WEB-28 | M3-S2 | On an iPhone, the person opens the web app from the Home Screen, sees no permission request and taps `Enable notifications`. |
 | WEB-37 | M3-S2 | On an iPhone, the person sends three push notifications to the web app and counts three notifications. |
 | WEB-40 | M3-S2 | On an iPhone, the person taps a notification and sees the web app come to the front. |
+| GTW-50, GTW-53, GTW-57, WEB-46, PSH-53 | M4-S1 | The person follows `docs/authentik.md` in a test installation of authentik 2026.11.1, completes a sign-in, registers a new device and decodes the token pair: the access token has the type `JWT` and the scope `tukyr`, and the ID token has the type `dpop+id_token`, the same `jti`, the same `sub` and a `cnf` claim. |

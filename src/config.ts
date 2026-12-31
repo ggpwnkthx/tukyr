@@ -16,6 +16,7 @@
 
 import { createECDH } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
+import { REGISTRATION_SCOPE } from "./auth/minted.ts";
 import { failure, success, type Outcome } from "./result.ts";
 
 /** The rules that tell which service may publish to which account and topic. */
@@ -23,6 +24,16 @@ export interface PublishPolicy {
   permits(service: string, account: string, topic: string): boolean;
   /** Tells whether a rule names the service, whatever the account and the topics of the rule. */
   names(service: string): boolean;
+}
+
+/** One token issuer whose token pairs the exchange accepts. */
+export interface ExchangeIssuer {
+  /** The issuer, exactly as the setting writes it. */
+  issuer: string;
+  /** The audience that the access token of the issuer must name. */
+  audience: string;
+  /** The `typ` headers that an access token of the issuer may have. */
+  tokenTypes: string[];
 }
 
 /** One rule of the publish policy. */
@@ -67,10 +78,27 @@ export interface Config {
   oidcClientId: string;
   oidcClientSecretFile: string;
   oidcClientSecret: string;
+  /**
+   * The issuers whose token pairs the exchange accepts, or an empty list when
+   * the setting `TOKEN_EXCHANGE_ISSUERS` is absent. An empty list means that
+   * the exchange does not exist.
+   */
+  tokenExchangeIssuers: ExchangeIssuer[];
   // The sign-in of the web app.
   oidcAuthorizationEndpoint: string;
   oidcTokenEndpoint: string;
   oidcRedirectUri: string;
+  /**
+   * The scopes of the sign-in, or an empty list when the setting
+   * `OIDC_SIGNIN_SCOPES` is absent. An empty list means `OIDC_SCOPE` alone.
+   */
+  oidcSigninScopes: string[];
+  /**
+   * The claim of the proof of possession of the token request that holds the
+   * hash of the code of the sign-in, or the empty text when the setting
+   * `OIDC_SIGNIN_CODE_HASH_CLAIM` is absent.
+   */
+  oidcSigninCodeHashClaim: string;
   // The policy, the keys and the providers.
   publishPolicy: PublishPolicy;
   operatorKeys: Record<string, string>;
@@ -97,6 +125,7 @@ export interface Config {
   maxEventsInFlight: number;
   eventResendSeconds: number;
   publishRequestsPerMinute: number;
+  tokenExchangeRequestsPerMinute: number;
   idempotencyKeyLifetimeSeconds: number;
   messageDefaultTtlSeconds: number;
   messageMaxTtlSeconds: number;
@@ -174,6 +203,9 @@ export const DEFAULT_EVENT_RESEND_SECONDS = 30;
 /** The publish requests that a sender sends in a minute (MSG-39). */
 export const DEFAULT_PUBLISH_REQUESTS_PER_MINUTE = 120;
 
+/** The exchanges of a token pair that an account asks for in a minute. */
+export const DEFAULT_TOKEN_EXCHANGE_REQUESTS_PER_MINUTE = 10;
+
 /** The seconds a key is kept after its first use: one hour (MSG-19). */
 export const DEFAULT_IDEMPOTENCY_KEY_LIFETIME_SECONDS = 3600;
 
@@ -214,6 +246,27 @@ const WEBPUSH_MAX_PAYLOAD_BYTES = 3993;
 /** The seconds that RFC 8292 allows for the validity of a VAPID header. */
 const VAPID_LIFETIME_SECONDS = 24 * 60 * 60;
 const DEFAULT_OIDC_ALGORITHMS = ["ES256"];
+
+/** The `typ` header of an access token of an exchange issuer that names no `token_types`. */
+const DEFAULT_EXCHANGE_TOKEN_TYPES = ["at+jwt"];
+
+/** The `typ` headers that an access token of an exchange issuer may have. */
+const EXCHANGE_TOKEN_TYPES = new Set(["at+jwt", "JWT"]);
+
+/** The members of an entry of `TOKEN_EXCHANGE_ISSUERS`. */
+const EXCHANGE_ISSUER_MEMBERS = new Set(["issuer", "audience", "token_types"]);
+
+/** The claim of the proof of the token request that holds the hash of the code of a sign-in. */
+const SIGNIN_CODE_HASH_CLAIM = "c_s256";
+
+/** The scope that turns on the binding of the sign-in that the issuer asserts. */
+const BOUND_KEY_SCOPE = "bound_key";
+
+/**
+ * The characters of a scope token of RFC 6749: the printable ASCII characters
+ * without the space, the quotation mark and the backslash.
+ */
+const SCOPE_TOKEN = /^[!#-[\]-~]+$/;
 
 /**
  * The platforms whose adapter the gateway configures when `PUSH_ADAPTERS` is
@@ -283,6 +336,9 @@ export function loadConfig(env: Record<string, string | undefined>): Outcome<Con
   const oidcAuthorizationEndpoint = optionalUrl(env, "OIDC_AUTHORIZATION_ENDPOINT", invalid);
   const oidcTokenEndpoint = optionalUrl(env, "OIDC_TOKEN_ENDPOINT", invalid);
   const oidcRedirectUri = optionalUrl(env, "OIDC_REDIRECT_URI", invalid);
+  const tokenExchangeIssuers = json(env, "TOKEN_EXCHANGE_ISSUERS", parseExchangeIssuers, invalid);
+  const oidcSigninScopes = scopes(env, "OIDC_SIGNIN_SCOPES", invalid);
+  const oidcSigninCodeHashClaim = text(env, "OIDC_SIGNIN_CODE_HASH_CLAIM");
   const publishRules = json(env, "PUBLISH_POLICY", parsePublishRules, invalid);
   const operatorKeys = json(env, "OPERATOR_KEYS", parseOperatorKeys, invalid);
   const dataKeyFile = text(env, "DATA_KEY_FILE");
@@ -319,6 +375,14 @@ export function loadConfig(env: Record<string, string | undefined>): Outcome<Con
   const maxEventsInFlight = integer(env, "MAX_EVENTS_IN_FLIGHT", DEFAULT_MAX_EVENTS_IN_FLIGHT, 1, Number.MAX_SAFE_INTEGER, invalid);
   const eventResendSeconds = integer(env, "EVENT_RESEND_SECONDS", DEFAULT_EVENT_RESEND_SECONDS, 1, Number.MAX_SAFE_INTEGER, invalid);
   const publishRequestsPerMinute = integer(env, "PUBLISH_REQUESTS_PER_MINUTE", DEFAULT_PUBLISH_REQUESTS_PER_MINUTE, 1, Number.MAX_SAFE_INTEGER, invalid);
+  const tokenExchangeRequestsPerMinute = integer(
+    env,
+    "TOKEN_EXCHANGE_REQUESTS_PER_MINUTE",
+    DEFAULT_TOKEN_EXCHANGE_REQUESTS_PER_MINUTE,
+    1,
+    Number.MAX_SAFE_INTEGER,
+    invalid,
+  );
   const idempotencyKeyLifetimeSeconds = integer(
     env,
     "IDEMPOTENCY_KEY_LIFETIME_SECONDS",
@@ -415,6 +479,33 @@ export function loadConfig(env: Record<string, string | undefined>): Outcome<Con
     invalid.push("VAPID_PRIVATE_KEY_FILE");
   }
 
+  // The settings of the exchange and of the sign-in are valid only together.
+  // A setting that is not valid is named once.
+  const mark = (name: string): void => {
+    if (!invalid.includes(name)) invalid.push(name);
+  };
+  // The exchange works with the tokens of the gateway: without the issuer,
+  // the audience and the scope of the gateway it has no token to exchange.
+  // The exchange mints a registration token beside the connection token, and
+  // the two kinds are told apart by their scope alone: the scope of the
+  // connection token can never be the scope of the registration token.
+  if (text(env, "TOKEN_EXCHANGE_ISSUERS") !== "") {
+    if (oidcIssuer === "") mark("OIDC_ISSUER");
+    if (oidcAudience === "") mark("OIDC_AUDIENCE");
+    if (oidcScope === "" || oidcScope === REGISTRATION_SCOPE) mark("OIDC_SCOPE");
+  }
+  // The scopes of the sign-in are the scope of the gateway and more. The
+  // scope that turns on the binding of the sign-in is a scope that the
+  // exchange must know, so the issuer of the gateway must be an issuer of the
+  // exchange. The claim with the hash of the code is a part of that binding.
+  if (oidcSigninScopes.length > 0 && !oidcSigninScopes.includes(oidcScope)) mark("OIDC_SIGNIN_SCOPES");
+  if (oidcSigninScopes.includes(BOUND_KEY_SCOPE) && !hasIssuer(tokenExchangeIssuers, oidcIssuer)) {
+    mark("TOKEN_EXCHANGE_ISSUERS");
+  }
+  if (oidcSigninCodeHashClaim !== "" && (oidcSigninCodeHashClaim !== SIGNIN_CODE_HASH_CLAIM || !oidcSigninScopes.includes(BOUND_KEY_SCOPE))) {
+    mark("OIDC_SIGNIN_CODE_HASH_CLAIM");
+  }
+
   if (invalid.length > 0) {
     return failure("invalid", `Missing or invalid settings: ${invalid.join(", ")}.`);
   }
@@ -436,6 +527,9 @@ export function loadConfig(env: Record<string, string | undefined>): Outcome<Con
     oidcAuthorizationEndpoint,
     oidcTokenEndpoint,
     oidcRedirectUri,
+    tokenExchangeIssuers: tokenExchangeIssuers ?? [],
+    oidcSigninScopes,
+    oidcSigninCodeHashClaim,
     publishPolicy: createPublishPolicy(publishRules ?? []),
     operatorKeys: operatorKeys ?? {},
     dataKeyFile,
@@ -460,6 +554,7 @@ export function loadConfig(env: Record<string, string | undefined>): Outcome<Con
     maxEventsInFlight,
     eventResendSeconds,
     publishRequestsPerMinute,
+    tokenExchangeRequestsPerMinute,
     idempotencyKeyLifetimeSeconds,
     messageDefaultTtlSeconds,
     messageMaxTtlSeconds,
@@ -618,6 +713,21 @@ function list(
   return parsed;
 }
 
+/**
+ * An optional setting that is a list of scopes separated by whitespace. A
+ * scope is a token of RFC 6749, and a scope is in the list once.
+ */
+function scopes(env: Record<string, string | undefined>, name: string, invalid: string[]): string[] {
+  const value = present(env, name);
+  if (value === undefined) return [];
+  const entries = value.split(/\s+/).filter((entry) => entry !== "");
+  if (entries.some((entry) => !SCOPE_TOKEN.test(entry)) || new Set(entries).size !== entries.length) {
+    invalid.push(name);
+    return [];
+  }
+  return entries;
+}
+
 /** A setting that is a JSON document. */
 function json<T>(
   env: Record<string, string | undefined>,
@@ -733,6 +843,53 @@ function parsePublishRules(document: string): PublishRule[] | null {
     rules.push({ service, account, topics });
   }
   return rules;
+}
+
+/**
+ * A JSON list of the issuers of the exchange. An entry is an object with the
+ * keys `issuer`, `audience` and `token_types`, and no other key. The issuer
+ * is an address like `OIDC_ISSUER` and stays as it is written, the audience
+ * is not empty, and `token_types` is a list of `typ` headers of an access
+ * token that is not empty. A list without an entry, and a list that names an
+ * issuer twice, are not valid.
+ */
+function parseExchangeIssuers(document: string): ExchangeIssuer[] | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(document);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed)) return null;
+  const issuers: ExchangeIssuer[] = [];
+  const seen = new Set<string>();
+  for (const entry of parsed as unknown[]) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return null;
+    const members = entry as Record<string, unknown>;
+    if (Object.keys(members).some((name) => !EXCHANGE_ISSUER_MEMBERS.has(name))) return null;
+    const { issuer, audience, token_types: tokenTypes } = members;
+    if (typeof issuer !== "string" || parseUrl(issuer) === null) return null;
+    if (typeof audience !== "string" || audience === "") return null;
+    if (tokenTypes !== undefined && !isExchangeTokenTypes(tokenTypes)) return null;
+    if (seen.has(issuer)) return null;
+    seen.add(issuer);
+    issuers.push({
+      issuer,
+      audience,
+      tokenTypes: tokenTypes === undefined ? [...DEFAULT_EXCHANGE_TOKEN_TYPES] : [...tokenTypes],
+    });
+  }
+  return issuers.length === 0 ? null : issuers;
+}
+
+/** The `typ` headers of an access token: a list that is not empty and holds only `at+jwt` and `JWT`. */
+function isExchangeTokenTypes(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length > 0 && value.every((entry: unknown) => typeof entry === "string" && EXCHANGE_TOKEN_TYPES.has(entry));
+}
+
+/** Tells whether an issuer of the exchange is the given issuer. */
+function hasIssuer(issuers: ExchangeIssuer[] | undefined, issuer: string): boolean {
+  return issuers !== undefined && issuers.some((entry) => entry.issuer === issuer);
 }
 
 /** A VAPID subject is a `mailto` address or an `https` address. */

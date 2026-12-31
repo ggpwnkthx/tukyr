@@ -33,8 +33,11 @@ import type { TokenCheck, TokenClaims } from "./tokens.ts";
  *
  * The wrapper keeps no token, no claim and no state of its own.
  */
-export function createRevokedCheck(check: TokenCheck, revocations: RevocationStore): TokenCheck {
-  return async (request: Request): Promise<Outcome<TokenClaims>> => {
+export function createRevokedCheck<T extends TokenClaims>(
+  check: (request: Request) => Promise<Outcome<T>>,
+  revocations: RevocationStore,
+): (request: Request) => Promise<Outcome<T>> {
+  return async (request: Request): Promise<Outcome<T>> => {
     const claims = await check(request);
     if (!claims.ok) return claims;
 
