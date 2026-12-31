@@ -1,0 +1,360 @@
+/**
+ * The invites at the gateway: the token of a request, the default expiry, the
+ * longest expiry, the limit of open invites, the reading of an account and the
+ * removal of an invite.
+ */
+
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createBoundTokenCheck } from "../src/auth/bound.ts";
+import { createIssuerKeys, type IssuerKeys } from "../src/auth/issuer.ts";
+import { createTokenCheck, type TokenCheck } from "../src/auth/tokens.ts";
+import type { Clock } from "../src/clock.ts";
+import { loadConfig, type Config } from "../src/config.ts";
+import { createRouter, type Router } from "../src/http/router.ts";
+import { inviteRoutes, openInviteStore, type InviteRecord, type InviteStore } from "../src/invites/invites.ts";
+import type { Outcome } from "../src/result.ts";
+import { openRecordStore, type RecordStore } from "../src/store/records.ts";
+import { createTestEnv, TEST_DATA_KEY, type TestEnv } from "./fixtures/env.ts";
+import { createTestIssuer, type TestIssuer } from "./fixtures/issuer.ts";
+import { createMemberKey, type MemberKey } from "./fixtures/member.ts";
+
+/** The time of the start of the tests, in seconds. */
+const NOW = 1000;
+
+const ORIGIN = "https://gateway.test";
+const INVITES_URL = `${ORIGIN}/v1/invites`;
+
+/** The expiry of an invite whose request names none: 7 days. */
+const DEFAULT_EXPIRY_SECONDS = 604800;
+
+/** The longest expiry of an invite: 30 days. */
+const MAX_EXPIRY_SECONDS = 2592000;
+
+/** The base64url of 32 bytes: the hash of a redemption key. */
+const KEY_HASH = Buffer.alloc(32, 7).toString("base64url");
+
+/** An entry of the answer of the list of the invites of an account. */
+interface InviteEntry {
+  id: string;
+  state: string;
+  expires_at: number;
+  redeemer: string | null;
+  acceptance: string | null;
+}
+
+let now: number;
+let clock: Clock;
+let issuer: TestIssuer;
+let environment: TestEnv;
+let config: Config;
+let keys: IssuerKeys;
+let check: TokenCheck;
+let member: MemberKey;
+let directory: string;
+let dataDir: string;
+let dataKey: CryptoKey;
+let records: RecordStore;
+let store: InviteStore;
+let router: Router;
+
+beforeEach(async () => {
+  now = NOW;
+  clock = { now: () => now };
+  issuer = await createTestIssuer(clock);
+  environment = createTestEnv({ OIDC_ISSUER: issuer.url });
+  const loaded = loadConfig(environment.env);
+  if (loaded.kind !== "success") throw new Error("The environment of the test is not valid.");
+  config = loaded.value;
+  keys = createIssuerKeys(issuer.url, fetch, clock, { alive: true, ready: false, issuerReadable: false });
+  expect((await keys.refresh()).ok).toBe(true);
+  check = createTokenCheck(config, keys, clock);
+  member = await createMemberKey();
+
+  identifiers = 0;
+  directory = mkdtempSync(join(tmpdir(), "tukyr-invites-"));
+  dataDir = join(directory, "data");
+  dataKey = await crypto.subtle.importKey("raw", Buffer.from(TEST_DATA_KEY, "base64url"), { name: "AES-GCM" }, false, [
+    "encrypt",
+    "decrypt",
+  ]);
+  records = opened(await openRecordStore(dataDir, dataKey));
+  store = openInviteStore(records, clock);
+  router = createRouter();
+  // The routes take the check of the gateway: the token check that demands a proof of possession.
+  inviteRoutes(router, store, createBoundTokenCheck(check, clock), clock);
+});
+
+afterEach(async () => {
+  await issuer.close();
+  environment.cleanup();
+  rmSync(directory, { recursive: true, force: true });
+});
+
+function opened<T>(outcome: Outcome<T>): T {
+  if (outcome.kind !== "success") throw new Error("The store of the test cannot be opened.");
+  return outcome.value;
+}
+
+/** The number of identifiers that a test asked for. */
+let identifiers = 0;
+
+/** The base64url of 16 bytes: the identifier of an invite. The identifiers of a test grow with its calls. */
+function id(): string {
+  identifiers += 1;
+  return Buffer.alloc(16, identifiers).toString("base64url");
+}
+
+/** The body of a request that creates an invite with a new identifier. */
+function body(changes: Record<string, unknown> = {}): Record<string, unknown> {
+  return { id: id(), key_hash: KEY_HASH, ...changes };
+}
+
+/** A request that carries the connection token of an account and a valid proof of possession. */
+async function tokenRequest(method: string, url: string, account: string, payload?: unknown): Promise<Request> {
+  const token = await issuer.token({ sub: account, aud: "tukyr", scope: "tukyr", cnf: { jkt: member.thumbprint } });
+  const proof = await member.proof({ method, url, token }, clock);
+  return new Request(url, {
+    method,
+    headers: { authorization: `Bearer ${token}`, dpop: proof },
+    ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
+  });
+}
+
+/** A request without a connection token. */
+function anonymous(method: string, url: string, payload?: unknown): Request {
+  return new Request(url, { method, ...(payload === undefined ? {} : { body: JSON.stringify(payload) }) });
+}
+
+/** The answer of a request that creates an invite. */
+async function create(account: string, changes: Record<string, unknown> = {}): Promise<Response> {
+  return router.handle(await tokenRequest("POST", INVITES_URL, account, body(changes)));
+}
+
+/** The answer of a request that removes an invite. */
+async function remove(account: string, inviteId: string): Promise<Response> {
+  return router.handle(await tokenRequest("DELETE", `${INVITES_URL}/${inviteId}`, account));
+}
+
+/** The entries of the answer of the list of the invites of an account. */
+async function invitesOf(account: string): Promise<InviteEntry[]> {
+  const answer = await router.handle(await tokenRequest("GET", INVITES_URL, account));
+  expect(answer.status).toBe(200);
+  return (await answer.json()) as InviteEntry[];
+}
+
+/** The record of an invite in the record store. */
+async function recordOf(inviteId: string): Promise<InviteRecord> {
+  return JSON.parse(opened(await records.read("invite", inviteId))) as InviteRecord;
+}
+
+/** The title, the status and the detail of the problem document of an answer. */
+async function problemOf(response: Response): Promise<{ title: string; status: number; detail: string }> {
+  const document = (await response.json()) as { title: string; status: number; detail: string };
+  return { title: document.title, status: document.status, detail: document.detail };
+}
+
+/** An invite store over a new record store of the same data directory, as a restart of the gateway opens it. */
+async function restarted(): Promise<InviteStore> {
+  return openInviteStore(opened(await openRecordStore(dataDir, dataKey)), clock);
+}
+
+test("IDN-13: an invite needs a connection token", async () => {
+  const inviteId = id();
+  const created = await create("a1", { id: inviteId });
+  expect(created.status).toBe(201);
+  expect(await created.json()).toEqual({ id: inviteId, state: "open", expires_at: NOW + DEFAULT_EXPIRY_SECONDS });
+
+  // The record holds the hash of the redemption key, the account and the expiry, and nothing else.
+  expect(await recordOf(inviteId)).toEqual({
+    id: inviteId,
+    account: "a1",
+    keyHash: KEY_HASH,
+    state: "open",
+    expiresAt: NOW + DEFAULT_EXPIRY_SECONDS,
+    redeemer: null,
+    acceptance: null,
+  });
+
+  // A request without a connection token and a request without a proof of possession get 401 and create no invite.
+  const without = await router.handle(anonymous("POST", INVITES_URL, body()));
+  expect(without.status).toBe(401);
+  const token = await issuer.token({ sub: "a1", aud: "tukyr", scope: "tukyr", cnf: { jkt: member.thumbprint } });
+  const unbound = await router.handle(
+    new Request(INVITES_URL, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(body()) }),
+  );
+  expect(unbound.status).toBe(401);
+  expect((await invitesOf("a1")).map((entry) => entry.id)).toEqual([inviteId]);
+
+  // The identifier is the base64url of 16 bytes and the hash is the base64url of 32 bytes.
+  for (const invalid of [
+    { id: "invite-1" },
+    { id: id().slice(1) },
+    { id: `${id()}=` },
+    { key_hash: "hash" },
+    { key_hash: KEY_HASH.slice(1) },
+    { key_hash: `${KEY_HASH}=` },
+  ]) {
+    const answer = await create("a1", invalid);
+    expect(answer.status).toBe(400);
+    expect(await problemOf(answer)).toEqual({
+      title: "Invalid invite",
+      status: 400,
+      detail: invalid.id === undefined ? "The hash of the redemption key is not valid." : "The identifier of the invite is not valid.",
+    });
+  }
+  for (const payload of ["", "[]", "{}", { id: id() }, { id: id(), key_hash: KEY_HASH, state: "open" }]) {
+    expect((await router.handle(await tokenRequest("POST", INVITES_URL, "a1", payload))).status).toBe(400);
+  }
+  expect((await invitesOf("a1")).map((entry) => entry.id)).toEqual([inviteId]);
+
+  // An identifier that exists belongs to one invite.
+  const again = await create("a1", { id: inviteId });
+  expect(again.status).toBe(409);
+  expect(await problemOf(again)).toEqual({ title: "Conflict", status: 409, detail: "The invite exists." });
+  const foreign = await create("a2", { id: inviteId });
+  expect(foreign.status).toBe(409);
+  expect((await recordOf(inviteId)).account).toBe("a1");
+});
+
+test("IDN-14: the default expiry is 7 days", async () => {
+  const created = await create("a1");
+  expect(created.status).toBe(201);
+  const entry = (await created.json()) as InviteEntry;
+  expect(entry.expires_at).toBe(605800);
+
+  // An expiry in the request replaces the default.
+  const shortest = await create("a1", { expires_in: 60 });
+  expect(shortest.status).toBe(201);
+  expect(((await shortest.json()) as InviteEntry).expires_at).toBe(NOW + 60);
+  const named = await create("a1", { expires_in: DEFAULT_EXPIRY_SECONDS });
+  expect(named.status).toBe(201);
+  expect(((await named.json()) as InviteEntry).expires_at).toBe(605800);
+
+  // The expiry of the record is the expiry of the answer.
+  expect((await recordOf(entry.id)).expiresAt).toBe(605800);
+});
+
+test("IDN-15: an expiry of more than 30 days gets 400", async () => {
+  const longest = await create("a1", { expires_in: MAX_EXPIRY_SECONDS });
+  expect(longest.status).toBe(201);
+  expect(((await longest.json()) as InviteEntry).expires_at).toBe(NOW + MAX_EXPIRY_SECONDS);
+
+  for (const expiresIn of [MAX_EXPIRY_SECONDS + 1, 59, 0, -1, 1.5, "600", null]) {
+    const answer = await create("a1", { expires_in: expiresIn });
+    expect(answer.status).toBe(400);
+    expect(await problemOf(answer)).toEqual({
+      title: "Invalid invite",
+      status: 400,
+      detail: "The expiry of the invite is not valid.",
+    });
+  }
+  // The refused requests created no invite.
+  expect(await invitesOf("a1")).toHaveLength(1);
+});
+
+test("IDN-16: the twenty-first open invite gets 429", async () => {
+  const created: string[] = [];
+  for (let count = 0; count < 20; count += 1) {
+    const answer = await create("a1");
+    expect(answer.status).toBe(201);
+    created.push(((await answer.json()) as InviteEntry).id);
+  }
+
+  const refused = await create("a1");
+  expect(refused.status).toBe(429);
+  expect(await problemOf(refused)).toEqual({
+    title: "Too many invites",
+    status: 429,
+    detail: "The account has 20 open invites.",
+  });
+  expect(await invitesOf("a1")).toHaveLength(20);
+
+  // One invite less makes room for one invite.
+  const removeOne = async (): Promise<void> => {
+    const removed = created.shift();
+    if (removed === undefined) throw new Error("The test created no invite.");
+    expect((await remove("a1", removed)).status).toBe(204);
+  };
+  await removeOne();
+  const next = await create("a1");
+  expect(next.status).toBe(201);
+  expect(await invitesOf("a1")).toHaveLength(20);
+
+  // Two requests at the same moment cannot both take the last place.
+  await removeOne();
+  const [one, other] = await Promise.all([create("a1"), create("a1")]);
+  expect([one.status, other.status].sort()).toEqual([201, 429]);
+  expect(await invitesOf("a1")).toHaveLength(20);
+
+  // The limit is the limit of one account.
+  expect((await create("a2")).status).toBe(201);
+});
+
+test("IDN-17: an account reads only its own invites", async () => {
+  const first = await create("a1", { expires_in: 60 });
+  const second = await create("a1");
+  const other = await create("a2");
+  expect([first.status, second.status, other.status]).toEqual([201, 201, 201]);
+  const entries = await invitesOf("a1");
+  expect(entries).toHaveLength(2);
+  expect(await invitesOf("a2")).toHaveLength(1);
+  expect(await invitesOf("a3")).toEqual([]);
+
+  // The entries are the identifiers, the state, the expiry, the redeemer and the acceptance.
+  const firstId = ((await first.json()) as InviteEntry).id;
+  const secondId = ((await second.json()) as InviteEntry).id;
+  const otherId = ((await other.json()) as InviteEntry).id;
+  expect(entries).toEqual([
+    { id: firstId, state: "open", expires_at: NOW + 60, redeemer: null, acceptance: null },
+    { id: secondId, state: "open", expires_at: NOW + DEFAULT_EXPIRY_SECONDS, redeemer: null, acceptance: null },
+  ]);
+  expect(await invitesOf("a2")).toEqual([
+    { id: otherId, state: "open", expires_at: NOW + DEFAULT_EXPIRY_SECONDS, redeemer: null, acceptance: null },
+  ]);
+  // The answer holds no hash of a key.
+  expect(JSON.stringify(entries)).not.toContain(KEY_HASH);
+
+  // The invites are written before the answer, so a restart of the gateway keeps them.
+  const afterRestart = await restarted();
+  expect(opened(await afterRestart.list("a1")).map((record) => record.id).sort()).toEqual([firstId, secondId].sort());
+  expect(opened(await afterRestart.list("a2")).map((record) => record.id)).toEqual([otherId]);
+
+  // A request without a connection token reads no invite.
+  expect((await router.handle(anonymous("GET", INVITES_URL))).status).toBe(401);
+});
+
+test("IDN-18: a removed invite is absent", async () => {
+  const created = await create("a1");
+  const inviteId = ((await created.json()) as InviteEntry).id;
+
+  expect((await remove("a1", inviteId)).status).toBe(204);
+  expect((await remove("a1", inviteId)).status).toBe(404);
+  expect(await invitesOf("a1")).toEqual([]);
+
+  // An invite of another account is not an invite of the caller, and it stays where it is.
+  const foreign = await create("a1");
+  const foreignId = ((await foreign.json()) as InviteEntry).id;
+  const byOther = await remove("a2", foreignId);
+  expect(byOther.status).toBe(404);
+  expect(await problemOf(byOther)).toEqual({ title: "Not Found", status: 404, detail: "There is no such invite." });
+  expect((await invitesOf("a1")).map((entry) => entry.id)).toEqual([foreignId]);
+  expect((await remove("a1", foreignId)).status).toBe(204);
+
+  // A request without a connection token removes no invite.
+  const kept = await create("a1");
+  const keptId = ((await kept.json()) as InviteEntry).id;
+  expect((await router.handle(anonymous("DELETE", `${INVITES_URL}/${keptId}`))).status).toBe(401);
+  expect((await invitesOf("a1")).map((entry) => entry.id)).toEqual([keptId]);
+
+  // An expired invite has no record: it is neither listed nor removed.
+  const short = await create("a1", { expires_in: 60 });
+  const shortId = ((await short.json()) as InviteEntry).id;
+  now = NOW + 60;
+  expect((await invitesOf("a1")).map((entry) => entry.id)).toEqual([keptId]);
+  expect((await remove("a1", shortId)).status).toBe(404);
+  expect((await remove("a1", keptId)).status).toBe(204);
+  expect(opened(await records.list("invite"))).toEqual([]);
+});
