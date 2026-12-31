@@ -37,6 +37,17 @@
  * Every key is named by the base64url of its 32 public key bytes (see
  * `identity.ts`).
  *
+ * ## The safety number
+ *
+ * `safetyNumber` gives the 60 digits that two persons compare. The digits of
+ * one account come from 5200 rounds of SHA-512: the first round hashes the
+ * text `0001`, the 32 bytes of the identity key and the text of the account,
+ * and every later round hashes the last hash and the 32 bytes of the identity
+ * key. The first 30 bytes of the last hash are six numbers of 5 bytes, each
+ * taken modulo 100000 and written with 5 digits. The 30 digits of the two
+ * accounts stand in ascending order, so that both persons read the same
+ * number.
+ *
  * The module uses only the Web Crypto API and the text codecs of a browser.
  * It writes nothing to a log, and no failure names a key or a certificate.
  */
@@ -91,6 +102,30 @@ export interface ContactBook {
 
 /** The prefix of the name under which the encrypted storage holds a contact. */
 const STORAGE_PREFIX = "contact/";
+
+/** The version of the safety number, which its first round hashes. */
+const SAFETY_NUMBER_VERSION = "0001";
+
+/** The rounds of SHA-512 of the digits of one account, the first one included. */
+const SAFETY_NUMBER_ROUNDS = 5200;
+
+/** The bytes of one number of the digits of an account, and the number of the numbers. */
+const SAFETY_NUMBER_GROUP_BYTES = 5;
+const SAFETY_NUMBER_GROUPS = 6;
+
+/** The largest number of one group of digits, which is written with 5 digits. */
+const SAFETY_NUMBER_GROUP_MODULO = 100000;
+const SAFETY_NUMBER_GROUP_DIGITS = 5;
+
+/** The length of the public identity key. */
+const KEY_BYTES = 32;
+
+const BASE64URL = /^[A-Za-z0-9_-]+$/;
+
+/** The message of the error that `safetyNumber` throws for an identity key that is no key. */
+const KEY_ERROR = "The identity key is not valid.";
+
+const encoder = new TextEncoder();
 
 const INVITED = "invited";
 const INTRODUCED = "introduced";
@@ -224,6 +259,81 @@ export async function checkMember(book: ContactBook, credential: string, signatu
     return refused("changed_key");
   }
   return success(contact);
+}
+
+/**
+ * Computes the safety number of two accounts: 60 digits that are the same for both persons.
+ *
+ * Each account gives 30 digits, and the digits of the two accounts stand in
+ * ascending order. The digits of an account come from 5200 rounds of SHA-512
+ * over the text `0001`, the 32 bytes of its identity key and the text of its
+ * account, as the header comment of this module describes. An identity key
+ * that is not the base64url of 32 bytes is no key, and the function throws
+ * an error whose message names no key.
+ */
+export async function safetyNumber(
+  first: { account: string; identityKey: string },
+  second: { account: string; identityKey: string },
+): Promise<string> {
+  const digits = await Promise.all([digitsOf(first), digitsOf(second)]);
+  // Two texts of 30 digits are in ascending order when their numbers are.
+  return digits.sort().join("");
+}
+
+/** The 30 digits of one account. */
+async function digitsOf(account: { account: string; identityKey: string }): Promise<string> {
+  const key = keyBytesOf(account.identityKey);
+  let input = join(encoder.encode(SAFETY_NUMBER_VERSION), key, encoder.encode(account.account));
+  let hash = await digest(input);
+  for (let round = 1; round < SAFETY_NUMBER_ROUNDS; round += 1) {
+    input = join(hash, key);
+    hash = await digest(input);
+  }
+
+  let digits = "";
+  for (let group = 0; group < SAFETY_NUMBER_GROUPS; group += 1) {
+    const start = group * SAFETY_NUMBER_GROUP_BYTES;
+    const bytes = hash.subarray(start, start + SAFETY_NUMBER_GROUP_BYTES);
+    // Five bytes are a number below 2^40, which a `number` holds exactly.
+    const value = bytes.reduce((number, byte) => number * 256 + byte, 0) % SAFETY_NUMBER_GROUP_MODULO;
+    digits += String(value).padStart(SAFETY_NUMBER_GROUP_DIGITS, "0");
+  }
+  return digits;
+}
+
+/** The SHA-512 hash of bytes. */
+async function digest(bytes: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> {
+  return new Uint8Array(await crypto.subtle.digest("SHA-512", bytes));
+}
+
+/** The bytes of the parts one after the other. */
+function join(...parts: Uint8Array<ArrayBuffer>[]): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(parts.reduce((length, part) => length + part.length, 0));
+  let offset = 0;
+  for (const part of parts) {
+    bytes.set(part, offset);
+    offset += part.length;
+  }
+  return bytes;
+}
+
+/** The 32 bytes of an identity key in its canonical base64url form. */
+function keyBytesOf(text: string): Uint8Array<ArrayBuffer> {
+  if (!BASE64URL.test(text)) throw new Error(KEY_ERROR);
+  const padded = text.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(text.length / 4) * 4, "=");
+  let binary: string;
+  try {
+    binary = atob(padded);
+  } catch {
+    throw new Error(KEY_ERROR);
+  }
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  if (bytes.length !== KEY_BYTES) throw new Error(KEY_ERROR);
+  let canonical = "";
+  for (const byte of bytes) canonical += String.fromCharCode(byte);
+  if (btoa(canonical).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") !== text) throw new Error(KEY_ERROR);
+  return bytes;
 }
 
 /** The name under which the encrypted storage holds the contact of an account. */
