@@ -1329,6 +1329,102 @@ describe("the token exchange", () => {
     });
   });
 
+  describe("no refusal names the subject of the pair (GTW-71)", () => {
+    test("no refusal after the pair is read names the subject of the pair, in its title or in its detail", async () => {
+      const subject = "subject-of-the-pair";
+      const device = "d1";
+      // Every refusal that the exchange gives after it read the pair, each with the gateway that reaches it.
+      const cases: {
+        refusal: string;
+        status: number;
+        title: string;
+        overrides?: Record<string, string | undefined>;
+        prepare?: (h: Harness) => Promise<void>;
+        request: (h: Harness, input: { pair: AuthentikPair; bound: BoundKey; member: MemberKey }) => Promise<Response>;
+      }[] = [
+        {
+          refusal: "a binding proof that is not valid",
+          status: 401,
+          title: "Invalid binding proof",
+          request: (h, input) => h.exchange({ ...input, bindingProof: "not.a.proof" }),
+        },
+        {
+          refusal: "a signature proof that is absent",
+          status: 401,
+          title: "Invalid signature proof",
+          request: (h, input) => h.exchange({ ...input, signatureProof: null }),
+        },
+        {
+          refusal: "the limit of the account",
+          status: 429,
+          title: "Too Many Requests",
+          overrides: { TOKEN_EXCHANGE_REQUESTS_PER_MINUTE: "1" },
+          prepare: async (h) => {
+            await h.register(subject, device, await createMemberKey());
+          },
+          request: async (h, input) => {
+            expect((await h.exchange({ ...input, deviceId: device })).status).toBe(200);
+            return h.exchange({ ...input, deviceId: device });
+          },
+        },
+        {
+          refusal: "a revoked account",
+          status: 403,
+          title: "Account revoked",
+          prepare: async (h) => {
+            expect((await h.operator("POST", `/v1/accounts/${subject}/revocation`)).status).toBe(204);
+          },
+          request: (h, input) => h.exchange({ ...input, deviceId: device }),
+        },
+        {
+          refusal: "a device that is not a client device of the account",
+          status: 403,
+          title: "Device not permitted",
+          request: (h, input) => h.exchange({ ...input, deviceId: "d9" }),
+        },
+        {
+          refusal: "a service that no rule of the publish policy names",
+          status: 403,
+          title: "Service not permitted",
+          request: (h, input) => h.exchange({ ...input, deviceId: null }),
+        },
+        {
+          refusal: "a store that cannot tell whether the account is revoked",
+          status: 500,
+          title: "Internal Server Error",
+          prepare: async (h) => {
+            mkdirSync(join(h.dataDir(), "revocation", subject), { recursive: true });
+          },
+          request: (h, input) => h.exchange({ ...input, deviceId: device }),
+        },
+        {
+          refusal: "a store that cannot tell whether the device is a client device of the account",
+          status: 500,
+          title: "Internal Server Error",
+          prepare: async (h) => {
+            mkdirSync(join(h.dataDir(), "device", `${subject}%2F${device}`), { recursive: true });
+          },
+          request: (h, input) => h.exchange({ ...input, deviceId: device }),
+        },
+      ];
+
+      for (const { refusal, status, title, overrides, prepare, request } of cases) {
+        const h = await harness(overrides ?? {});
+        if (prepare !== undefined) await prepare(h);
+        const input = await memberOf(h, "refresh", subject);
+
+        const response = await request(h, input);
+
+        expect(response.status).toBe(status);
+        const body = record(await response.json());
+        // The refusal tells why the request is refused, and it does not tell who asked.
+        expect(String(body.title), refusal).not.toContain(subject);
+        expect(String(body.detail), refusal).not.toContain(subject);
+        expect(body.title).toBe(title);
+      }
+    });
+  });
+
   test("the exchange writes no line to the log", async () => {
     const h = await harness();
     await devices(h);
