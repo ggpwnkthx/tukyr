@@ -6,7 +6,9 @@
  * minute, each frame is at most `maxFrameBytes` bytes long and the data that
  * the gateway could not send yet is at most `maxUnsentBytes` bytes.
  * `DEFAULT_SESSION_LIMITS` holds the limits of the specification: 10 sessions,
- * 120 frames, 64 KiB and 1 MiB (SES-33, SES-34, SES-37, SES-39).
+ * 120 frames, 64 KiB and 1 MiB (SES-33, SES-34, SES-37, SES-39). The numbers
+ * are the defaults of the settings of `src/config.ts`, and `sessionLimitsOf`
+ * gives the limits of a configuration.
  *
  * `checkFrameRate` counts the frames that a member sends. It keeps, for each
  * session, the times of the frames of the last minute, so that a session that
@@ -23,13 +25,20 @@
  * session that nothing holds any more goes with it.
  *
  * This module is not in the `Gives` of the card M1-S2-T03:
- * `DEFAULT_SESSION_LIMITS` is the one place that holds the limits, since the
- * route of the sessions and the handshake need them and their signatures take
- * no limits, and `forgetSession` lets the handshake erase the counter of a
- * session at its close.
+ * `DEFAULT_SESSION_LIMITS` is the one place that holds the shape of the
+ * limits and their defaults, since the route of the sessions and the
+ * handshake need them and their signatures take no limits, and `forgetSession`
+ * lets the handshake erase the counter of a session at its close.
  */
 
 import type { Clock } from "../clock.ts";
+import {
+  DEFAULT_SESSION_FRAMES_PER_MINUTE,
+  DEFAULT_SESSION_MAX_FRAME_BYTES,
+  DEFAULT_SESSION_MAX_SESSIONS_PER_ACCOUNT,
+  DEFAULT_SESSION_MAX_UNSENT_BYTES,
+  type Config,
+} from "../config.ts";
 import { failure, success, type Outcome } from "../result.ts";
 import type { Session } from "./handshake.ts";
 
@@ -43,13 +52,26 @@ export interface SessionLimits {
 
 /** The limits of the specification: 10 sessions, 120 frames per minute, 64 KiB per frame and 1 MiB of unsent data. */
 export const DEFAULT_SESSION_LIMITS: SessionLimits = Object.freeze({
-  maxSessionsPerAccount: 10,
-  framesPerMinute: 120,
-  maxFrameBytes: 65_536,
-  maxUnsentBytes: 1_048_576,
+  maxSessionsPerAccount: DEFAULT_SESSION_MAX_SESSIONS_PER_ACCOUNT,
+  framesPerMinute: DEFAULT_SESSION_FRAMES_PER_MINUTE,
+  maxFrameBytes: DEFAULT_SESSION_MAX_FRAME_BYTES,
+  maxUnsentBytes: DEFAULT_SESSION_MAX_UNSENT_BYTES,
 });
 
-/** The seconds of the window of the frames of a session. */
+/** The limits of the sessions of a configuration. */
+export function sessionLimitsOf(config: Config): SessionLimits {
+  return {
+    maxSessionsPerAccount: config.sessionMaxSessionsPerAccount,
+    framesPerMinute: config.sessionFramesPerMinute,
+    maxFrameBytes: config.sessionMaxFrameBytes,
+    maxUnsentBytes: config.sessionMaxUnsentBytes,
+  };
+}
+
+/**
+ * The seconds of the window of the frames of a session: the minute of the
+ * setting `SESSION_FRAMES_PER_MINUTE`.
+ */
 const FRAME_WINDOW_SECONDS = 60;
 
 /** The code of a close for a session that exceeds a rate limit. */

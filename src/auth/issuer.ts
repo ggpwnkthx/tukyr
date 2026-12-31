@@ -21,11 +21,13 @@
  * identifiers cause no more than one read in 30 seconds. Inside that window
  * the client makes no request and answers with the keys it has, or with the
  * failure `unreadable` if the last read attempt failed. `sweep` reads the
- * keys again when the last read is an hour old (SES-16).
+ * keys again when the last read is `refreshIntervalSeconds` old, which is an
+ * hour unless the caller gives another number of seconds (SES-16).
  */
 
 import type { webcrypto } from "node:crypto";
 import type { Clock } from "../clock.ts";
+import { DEFAULT_ISSUER_KEYS_REFRESH_INTERVAL_SECONDS } from "../config.ts";
 import type { Readiness } from "../http/answers.ts";
 import { failure, success, type Failure, type Outcome } from "../result.ts";
 
@@ -43,14 +45,11 @@ export interface IssuerKeys {
   keys(kid: string): Promise<Outcome<CryptoKey[]>>;
   /** Reads the metadata of the issuer and the keys of its `jwks_uri`. */
   refresh(): Promise<Outcome<void>>;
-  /** Reads the keys again if the last read is 3600 seconds old or older. */
+  /** Reads the keys again if the last read is `refreshIntervalSeconds` old or older. */
   sweep(): Promise<void>;
   /** Tells whether the last read succeeded. */
   readable(): boolean;
 }
-
-/** The keys are read again after this many seconds (SES-16). */
-const REFRESH_INTERVAL_SECONDS = 3600;
 
 /**
  * An unknown key identifier reads the keys again only if the last read attempt
@@ -76,12 +75,17 @@ type Read = { kind: "document"; value: unknown } | { kind: "absent" } | { kind: 
  * `issuer` is the address of the issuer, for example `https://issuer.example`.
  * An address that is not an absolute `http` or `https` address gives the
  * failure `unreadable` on every read and no request.
+ *
+ * `refreshIntervalSeconds` is the age of the last read at which `sweep` reads
+ * the keys again: the setting `ISSUER_KEYS_REFRESH_INTERVAL_SECONDS` of the
+ * configuration, which defaults to the hour of SES-16.
  */
 export function createIssuerKeys(
   issuer: string,
   fetchFn: typeof fetch,
   clock: Clock,
   readiness: Readiness,
+  refreshIntervalSeconds: number = DEFAULT_ISSUER_KEYS_REFRESH_INTERVAL_SECONDS,
 ): IssuerKeys {
   const base = parseIssuer(issuer);
   let keys = new Map<string, CryptoKey[]>();
@@ -139,7 +143,7 @@ export function createIssuerKeys(
     refresh,
 
     async sweep(): Promise<void> {
-      if (lastRead !== null && clock.now() - lastRead < REFRESH_INTERVAL_SECONDS) return;
+      if (lastRead !== null && clock.now() - lastRead < refreshIntervalSeconds) return;
       await refresh();
     },
 

@@ -23,8 +23,10 @@
  * ## The lifetime of a key
  *
  * `at` is the time of the first use of the key, in seconds. A key is out of
- * its lifetime `IDEMPOTENCY_KEY_LIFETIME_SECONDS` seconds after that time:
- * `keyExpired` tells it. `find` gives the record whatever its age, because
+ * its lifetime that many seconds after that time: `keyExpired` tells it, with
+ * the `lifetimeSeconds` of its caller. That lifetime is the setting
+ * `IDEMPOTENCY_KEY_LIFETIME_SECONDS` of the configuration, which defaults to
+ * the hour of MSG-19. `find` gives the record whatever its age, because
  * the store holds no clock, and a caller compares `at` with the time of the
  * clock of the gateway. A sender that repeats a key after its lifetime gets
  * a new message, and `save` writes the record of the new first use over the
@@ -40,6 +42,7 @@
  * The record still holds no text of a message.
  */
 
+import { DEFAULT_IDEMPOTENCY_KEY_LIFETIME_SECONDS } from "../config.ts";
 import { failure, success, type Failure, type Outcome } from "../result.ts";
 import type { RecordStore } from "../store/records.ts";
 
@@ -53,7 +56,7 @@ export interface IdempotencyStore {
 const RECORD_KIND = "idempotency-key";
 
 /** The seconds a key is kept after its first use: one hour. */
-export const IDEMPOTENCY_KEY_LIFETIME_SECONDS = 3600;
+export const IDEMPOTENCY_KEY_LIFETIME_SECONDS = DEFAULT_IDEMPOTENCY_KEY_LIFETIME_SECONDS;
 
 /** One idempotency key, as its record holds it. */
 export interface IdempotencyRecord {
@@ -89,9 +92,15 @@ export function parseIdempotencyRecord(value: string): IdempotencyRecord | null 
   return { sender, key, digest, messageId, sequence, at };
 }
 
-/** Tells whether the lifetime of a key whose first use was at `at` is over at the time `now`. */
-export function keyExpired(at: number, now: number): boolean {
-  return now - at >= IDEMPOTENCY_KEY_LIFETIME_SECONDS;
+/**
+ * Tells whether the lifetime of a key whose first use was at `at` is over at
+ * the time `now`.
+ *
+ * The lifetime is `lifetimeSeconds`, which is one hour when the caller passes
+ * none.
+ */
+export function keyExpired(at: number, now: number, lifetimeSeconds: number = IDEMPOTENCY_KEY_LIFETIME_SECONDS): boolean {
+  return now - at >= lifetimeSeconds;
 }
 
 /**
@@ -126,8 +135,16 @@ function corrupt(): Failure {
  * `sweep` removes the keys whose lifetime is over; a record of the kind that
  * is not a record of the key of its identifier stops the sweep, which removes
  * nothing more.
+ *
+ * The lifetime of a key is `lifetimeSeconds`: the setting
+ * `IDEMPOTENCY_KEY_LIFETIME_SECONDS` of the configuration, which defaults to
+ * one hour. A caller that checks the age of a key with `keyExpired` passes
+ * the same number.
  */
-export function openIdempotencyStore(records: RecordStore): IdempotencyStore {
+export function openIdempotencyStore(
+  records: RecordStore,
+  lifetimeSeconds: number = IDEMPOTENCY_KEY_LIFETIME_SECONDS,
+): IdempotencyStore {
   return {
     async find(sender: string, key: string): Promise<Outcome<string>> {
       if (sender === "" || key === "") return invalidNames();
@@ -170,7 +187,7 @@ export function openIdempotencyStore(records: RecordStore): IdempotencyStore {
         }
         const record = parseIdempotencyRecord(read.value);
         if (record === null || recordId(record.sender, record.key) !== id) return corrupt();
-        if (!keyExpired(record.at, now)) continue;
+        if (!keyExpired(record.at, now, lifetimeSeconds)) continue;
         const gone = await records.remove(RECORD_KIND, id);
         if (!gone.ok) return gone;
         removed += 1;

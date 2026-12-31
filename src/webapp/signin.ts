@@ -280,7 +280,7 @@ export async function finishSignin(
   const token = await readToken(response);
   if (token === null) return refused("token_request");
 
-  const claims = await verifyToken(token, config, issuerKeys(config.oidcIssuer, fetchFn, clock), clock);
+  const claims = await verifyToken(token, config, issuerKeys(config.oidcIssuer, fetchFn, clock, config), clock);
   if (!claims.ok) {
     if (claims.kind === "unknown") return unknown(claims.cause);
     if (claims.reason === "unbound") return refused("unbound_token");
@@ -502,9 +502,10 @@ export function pageHint(request: Request, sessions: SigninSessions): PageHint {
  *
  * The client of an issuer is created at its first callback and is kept for the
  * callbacks that follow, so that they reuse the keys of its last read. The
- * client keeps the clock of its first callback.
+ * client keeps the clock and the refresh interval of the configuration of its
+ * first callback.
  */
-function issuerKeys(issuer: string, fetchFn: typeof fetch, clock: Clock): IssuerKeys {
+function issuerKeys(issuer: string, fetchFn: typeof fetch, clock: Clock, config: Config): IssuerKeys {
   let clients = issuerClients.get(fetchFn);
   if (clients === undefined) {
     clients = new Map();
@@ -512,7 +513,7 @@ function issuerKeys(issuer: string, fetchFn: typeof fetch, clock: Clock): Issuer
   }
   let client = clients.get(issuer);
   if (client === undefined) {
-    client = createIssuerKeys(issuer, fetchFn, clock, SIGNIN_READINESS);
+    client = createIssuerKeys(issuer, fetchFn, clock, SIGNIN_READINESS, config.issuerKeysRefreshIntervalSeconds);
     clients.set(issuer, client);
   }
   return client;

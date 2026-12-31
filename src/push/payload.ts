@@ -18,15 +18,17 @@
  * No payload carries an application message, the content of the message or a
  * key of a group. The functions of this module take no such value, and the
  * module reads no record of the data directory.
+ *
+ * The greatest number of characters of a display text is `maxCharacters`: the
+ * setting `MAX_DISPLAY_TEXT_CHARACTERS` of the configuration, which defaults
+ * to 128 (PSH-21).
  */
 
+import { DEFAULT_MAX_DISPLAY_TEXT_CHARACTERS } from "../config.ts";
 import { failure, success, type Outcome } from "../result.ts";
 
 /** The text of an alert for a message without a display text. */
 const GENERIC_TEXT = "You have a new message.";
-
-/** The greatest number of characters of a display text. */
-const MAX_DISPLAY_TEXT_CHARACTERS = 128;
 
 /**
  * The payload of one push notification.
@@ -51,15 +53,18 @@ interface PushPayloadJson {
 /**
  * Checks the display text of a message.
  *
- * A text of at most 128 characters is accepted, and `null` is accepted for a
- * message without a display text. A longer text gives
- * `failure("too_long", "The display text is longer than 128 characters.")`.
+ * A text of at most `maxCharacters` characters is accepted, and `null` is
+ * accepted for a message without a display text. A longer text gives
+ * `failure("too_long", "The display text is longer than <maxCharacters> characters.")`.
  * A character is one code point, so a character outside the Basic Latin
- * block counts once.
+ * block counts once. `maxCharacters` is 128 when the caller passes none.
  */
-export function checkDisplayText(text: string | null): Outcome<string | null> {
-  if (text !== null && countCharacters(text) > MAX_DISPLAY_TEXT_CHARACTERS) {
-    return failure("too_long", "The display text is longer than 128 characters.");
+export function checkDisplayText(
+  text: string | null,
+  maxCharacters: number = DEFAULT_MAX_DISPLAY_TEXT_CHARACTERS,
+): Outcome<string | null> {
+  if (text !== null && countCharacters(text) > maxCharacters) {
+    return failure("too_long", `The display text is longer than ${maxCharacters} characters.`);
   }
   return success(text);
 }
@@ -70,15 +75,17 @@ export function checkDisplayText(text: string | null): Outcome<string | null> {
  * The payload carries the message identifier, the topic, the sequence number
  * and the display text of the message. A message without a display text gets
  * the generic text, and a display text that `checkDisplayText` rejects gets
- * the generic text as well, because this function cannot fail.
+ * the generic text as well, because this function cannot fail. That check
+ * takes `maxCharacters`, which is 128 when the caller passes none.
  */
 export function messageAlertPayload(
   messageId: string,
   topic: string,
   sequence: number,
   displayText: string | null,
+  maxCharacters: number = DEFAULT_MAX_DISPLAY_TEXT_CHARACTERS,
 ): PushPayload {
-  const checked = checkDisplayText(displayText);
+  const checked = checkDisplayText(displayText, maxCharacters);
   const text = checked.ok && checked.value !== null ? checked.value : GENERIC_TEXT;
   return buildPayload(text, messageId, topic, sequence);
 }

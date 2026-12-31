@@ -9,7 +9,8 @@
  *
  * The router answers every request whose handler does not answer it:
  * 404 for a path that no route has, 405 for a method that the path does not
- * have, and 413 for a body that is larger than 128 KiB (GTW-33, GTW-34, GTW-35).
+ * have, and 413 for a body that is larger than its limit (GTW-33, GTW-34,
+ * GTW-35). That limit is 128 KiB, or the `bodyLimitBytes` of `createRouter`.
  * It adds the header `Retry-After` to every answer with status 429 (GTW-36),
  * and the headers of `tokenAnswerHeaders` to every answer to a request that
  * carries an `Authorization` header (GTW-38).
@@ -19,6 +20,7 @@
  * the `readiness` of `answers.ts`, and no other path.
  */
 
+import { DEFAULT_HTTP_BODY_LIMIT_BYTES } from "../config.ts";
 import { problem, readiness } from "./answers.ts";
 
 /** A function that answers a request of a route. */
@@ -29,9 +31,6 @@ export interface Router {
   add(method: string, path: string, handler: Handler): void;
   handle(request: Request): Promise<Response>;
 }
-
-/** The largest body the gateway accepts: 128 KiB. */
-const BODY_LIMIT_BYTES = 128 * 1024;
 
 /** The value of the header `Retry-After` of an answer with status 429. */
 const RETRY_AFTER_SECONDS = "1";
@@ -45,8 +44,13 @@ interface Route {
   handler: Handler;
 }
 
-/** Creates a router with the health paths and no other route. */
-export function createRouter(): Router {
+/**
+ * Creates a router with the health paths and no other route.
+ *
+ * The largest body that the router accepts is `bodyLimitBytes`: the setting
+ * `HTTP_BODY_LIMIT_BYTES` of the configuration, which defaults to 128 KiB.
+ */
+export function createRouter(bodyLimitBytes: number = DEFAULT_HTTP_BODY_LIMIT_BYTES): Router {
   const routes: Route[] = [];
 
   const router: Router = {
@@ -69,10 +73,10 @@ export function createRouter(): Router {
 
   /** The answer of the routes, before the headers of an answer to a token request. */
   async function answer(request: Request): Promise<Response> {
-  const body = await checkBody(request);
+  const body = await checkBody(request, bodyLimitBytes);
   if ("refused" in body) {
     return body.refused === 413
-      ? problem(413, "Content Too Large", `The body is larger than ${BODY_LIMIT_BYTES} bytes.`)
+      ? problem(413, "Content Too Large", `The body is larger than ${bodyLimitBytes} bytes.`)
       : problem(400, "Bad Request", "The body of the request cannot be read.");
   }
   const accepted = body.accepted;
@@ -120,7 +124,7 @@ function healthAnswer(healthy: boolean): Response {
 type BodyCheck = { accepted: Request } | { refused: 413 | 400 };
 
 /**
- * Checks the size of the body of a request.
+ * Checks the size of the body of a request against `limit` bytes.
  *
  * A request whose `Content-Length` is over the limit is refused without a read
  * of its body. A request without a valid `Content-Length` is read up to one
@@ -128,10 +132,10 @@ type BodyCheck = { accepted: Request } | { refused: 413 | 400 };
  * refuses the request, and otherwise the handler gets a request with the
  * bytes that the router read.
  */
-async function checkBody(request: Request): Promise<BodyCheck> {
+async function checkBody(request: Request, limit: number): Promise<BodyCheck> {
   const declared = request.headers.get("content-length");
   if (declared !== null && WHOLE_NUMBER.test(declared)) {
-    return Number(declared) > BODY_LIMIT_BYTES ? { refused: 413 } : { accepted: request };
+    return Number(declared) > limit ? { refused: 413 } : { accepted: request };
   }
 
   const body = request.body;
@@ -145,7 +149,7 @@ async function checkBody(request: Request): Promise<BodyCheck> {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > BODY_LIMIT_BYTES) {
+      if (size > limit) {
         await reader.cancel();
         return { refused: 413 };
       }
