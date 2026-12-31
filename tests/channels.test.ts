@@ -16,7 +16,8 @@ import {
   acceptPublishRequest,
   checkChannel,
   markReplied,
-  publishRequestRoutes,
+  publishRequestServices,
+  publishRoutes,
   type PublishRequest,
   type PublishStores,
 } from "../src/messaging/publish.ts";
@@ -202,7 +203,7 @@ function gateway(rules: string = RULES, store: RevocationStore = revocations): R
   const config = loaded.value;
   const check = createBoundTokenCheck(createTokenCheck(config, keys, clock), clock);
   const router = createRouter();
-  publishRequestRoutes(router, check, {
+  publishRoutes(router, check, publishRequestServices({
     policy: config.publishPolicy,
     devices,
     groups,
@@ -214,7 +215,7 @@ function gateway(rules: string = RULES, store: RevocationStore = revocations): R
     idempotency: openIdempotencyStore(records),
     limiter: createRateLimiter(120, 60, clock),
     maxChars: MAX_CHARS,
-  });
+  }));
   return router;
 }
 

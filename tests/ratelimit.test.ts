@@ -14,7 +14,7 @@ import { createRouter, type Router } from "../src/http/router.ts";
 import { openGrantStore, type GrantStore } from "../src/messaging/grants.ts";
 import { openIdempotencyStore } from "../src/messaging/idempotency.ts";
 import { pendingEventsOf, type PendingEvent } from "../src/messaging/queue.ts";
-import { publishRequestRoutes, type PublishStores } from "../src/messaging/publish.ts";
+import { publishRequestServices, publishRoutes, type PublishStores } from "../src/messaging/publish.ts";
 import { createRateLimiter } from "../src/messaging/ratelimit.ts";
 import { openTopicStore, type TopicStore } from "../src/messaging/topics.ts";
 import { failure, success, type Outcome } from "../src/result.ts";
@@ -209,7 +209,7 @@ function gateway(policy: string = RULE): Router {
   const config = loaded.value;
   const check = createRevokedCheck(createBoundTokenCheck(createTokenCheck(config, keys, clock), clock), revocations);
   const router = createRouter();
-  publishRequestRoutes(router, check, stores(config.publishPolicy));
+  publishRoutes(router, check, publishRequestServices(stores(config.publishPolicy)));
   return router;
 }
 

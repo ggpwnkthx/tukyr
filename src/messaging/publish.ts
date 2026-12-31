@@ -11,9 +11,10 @@
  *
  * ## The route
  *
- * `publishRequestRoutes` adds the route `POST /v1/messages` to a router. A
- * request with another method gets status 405 from the router, and a request
- * of another path gets status 404. The route answers in this order, and the
+ * `publishRoutes` adds the route `POST /v1/messages` to a router, with the
+ * services that `publishRequestServices` builds over the stores. A request
+ * with another method gets status 405 from the router, and a request of
+ * another path gets status 404. The route answers in this order, and the
  * first check that fails gives its status:
  *
  * | Check | Status |
@@ -147,10 +148,8 @@
  *
  * ## The size of a message
  *
- * The size of an application message is the length of its base64url text, as
- * it is for the `publish` frame (`checkApplicationMessage` of
- * `src/groups/messages.ts`). A text of more than `maxChars` characters, the
- * same maximum that the wiring passes to `publishHandler` for the frame, gets
+ * The size of an application message is the length of its base64url text. A
+ * text of more than `maxChars` characters gets
  * `problem(413, "Content Too Large", "The application message is too large.")`,
  * the status of the code `too_large` of table 4 of the specification.
  *
@@ -198,6 +197,93 @@
  * each member of the group. The identifier of a message is a UUID of version
  * 7, and its sequence number is the next number of its group and topic.
  *
+ * ## The route over the services
+ *
+ * `publishRoutes` takes its steps from a `PublishServices`: `check` reads the
+ * request, `accept` accepts it and gives the record of its message, and
+ * `alerts` requests the push notifications of the message. The route checks
+ * the connection token, calls `check` and `accept`, starts `alerts` for a
+ * message that was accepted and answers with `publishAnswer` without waiting
+ * for the alerts. It passes the account of the connection token to `accept`
+ * as the sender.
+ *
+ * `publishRequestServices` builds the services of the gateway over the
+ * stores: its `check` is `checkPublishRequest`, its `accept` finds the member
+ * of the connection token with `publishSender` and accepts the message with
+ * the steps of `acceptCheckedPublishRequest`, and its `alerts` is the hook of
+ * the push fallback, which it calls for a new message only.
+ *
+ * ## The `publish` frame
+ *
+ * `publishFrameHandler` gives the `FrameTable` its handler of the type
+ * `publish`. The frame carries the keys of the body of a publish request and,
+ * in addition, `request_id` and `epoch`, and it may carry `group_id`:
+ *
+ * | Key | Value |
+ * | --- | --- |
+ * | `request_id` | The identifier of the request, which the answer carries. |
+ * | `epoch` | The epoch of the group that the message was encrypted for. |
+ * | `group_id` | The identifier of the group of the message, when the frame names it. |
+ * | `recipient`, `channel`, `topic`, `message` | The keys of the body of a publish request. |
+ * | `ttl_seconds`, `display_text`, `idempotency_key` | The optional keys of the body of a publish request. |
+ *
+ * The sender is the member of the `Session`, and no key of the frame names
+ * it. A key of the frame that this table does not name is not read. The
+ * handler reads the frame with the rules of the body of a publish request,
+ * and then accepts its message with the steps of
+ * `acceptCheckedPublishRequest`, which runs `checkChannel` with the member of
+ * the session as sender. The first check that fails gives an `error` frame
+ * with the code and the status of table 4 of the messaging specification:
+ *
+ * | Check | Code and status |
+ * | --- | --- |
+ * | the frame is not a `publish` frame, or its request identifier, epoch, recipient, topic, channel, application message, time to live, display text or idempotency key is not valid | `bad_request`, 400 |
+ * | the sender has sent 120 publish requests in the last minute | `rate_limited`, 429 |
+ * | the application message is larger than `maxChars` characters | `too_large`, 413 |
+ * | the channel, the grant, the group, the membership or the device of the recipient fails its check | the code of the check |
+ * | the group of the channel, the sender and the recipient is not the group that the frame names | `conflict`, 409 |
+ * | the idempotency key of the sender belongs to another application message | `conflict`, 409 |
+ * | the epoch of the message is not the epoch of the group | `conflict`, 409 |
+ * | a store fails | the reason of the failure, 500 |
+ *
+ * A frame that is not valid is read before the limiter, like the body of a
+ * request, and it is not counted. Every frame that was read is counted by
+ * the limiter, whatever the answer is. A frame that repeats an idempotency
+ * key with the same application message gets the identifier and the sequence
+ * number of the first message before the group is read again, so the answer
+ * is the first message even when a commit moved the epoch of the group on
+ * since the first message.
+ *
+ * The epoch of the frame is checked inside the turn of the group, with the
+ * record of the group that the acceptance reads there: a commit that ends the
+ * epoch before the message takes its turn refuses the message with
+ * `conflict`, and nothing is written for it. The handler stores the
+ * application message with `storeApplicationMessage` before the first record
+ * of the message is written, and the acceptance writes the record of the kind
+ * `message`, the event of the group and one pending event for each member.
+ * An accepted frame is answered with a `published` frame.
+ *
+ * The handler answers every rejected frame with an `error` frame and closes
+ * no session. A check whose outcome is an `Unknown` is given as it is, and
+ * the caller of the `FrameTable` closes the session.
+ *
+ * ## The alerts of a message
+ *
+ * The alerts of a message are started for a message that was newly accepted,
+ * and the answer of the route and of the frame does not wait for them: a
+ * push service can take 31 seconds to answer. A hook of the alerts that
+ * rejects or that throws changes no answer, and its rejection is caught.
+ *
+ * ## The copy of a message
+ *
+ * The record of the kind `message` and the event of the group hold the text
+ * of an application message, like the record of the kind `application-message`
+ * does. `droppingMessageCopies` of `src/groups/messages.ts` removes the three
+ * records when the last pending event of the message leaves the queue, so a
+ * wiring passes the store of that function to the code that takes a pending
+ * event out of the queue. A message that gets no pending event at all is
+ * dropped inside the turn of its group, as soon as it is accepted.
+ *
  * The module writes no line to a log, and no device token leaves the device
  * store.
  */
@@ -207,9 +293,12 @@ import type { Clock } from "../clock.ts";
 import type { PublishPolicy } from "../config.ts";
 import { openEventLog } from "../groups/events.ts";
 import { withGroupLock, type GroupRecord, type GroupStore } from "../groups/groups.ts";
+import { dropCopiesWhenLast, storeApplicationMessage } from "../groups/messages.ts";
 import { problem } from "../http/answers.ts";
 import type { Router } from "../http/router.ts";
 import { failure, success, type Failure, type Outcome, type Unknown } from "../result.ts";
+import type { FrameHandler } from "../session/frames.ts";
+import type { Session } from "../session/handshake.ts";
 import type { DeviceStore } from "../store/devices.ts";
 import type { RecordStore } from "../store/records.ts";
 import type { RevocationStore } from "../store/revocations.ts";
@@ -288,6 +377,20 @@ const CHANNELS: ReadonlySet<string> = new Set(["device", "service", "conversatio
 
 /** The seconds between two removals of the idempotency keys whose lifetime is over. */
 const KEY_SWEEP_INTERVAL_SECONDS = 60;
+
+/** The status of every code of table 4 of the messaging specification. */
+const CODE_STATUS: ReadonlyMap<string, number> = new Map([
+  ["bad_request", 400],
+  ["unauthorized", 401],
+  ["forbidden", 403],
+  ["not_found", 404],
+  ["conflict", 409],
+  ["too_large", 413],
+  ["rate_limited", 429],
+]);
+
+/** The status of a check that failed because of a store: no code of table 4 names it. */
+const STORE_FAILURE_STATUS = 500;
 
 /** The requests of one sender and one idempotency key that wait for the request before them. */
 const keyTurns = new Map<string, Promise<void>>();
@@ -591,6 +694,22 @@ export async function acceptPublishRequest(
   account: string,
   stores: PublishStores,
 ): Promise<Outcome<MessageRecord>> {
+  return acceptRequest(request, sender, account, stores, {});
+}
+
+/**
+ * Accepts a publish request like `acceptPublishRequest`, with what the sender
+ * names about the group of its message and with the step that runs for a
+ * message whose identifier, sequence number and expiry time are known and
+ * whose first record is not written yet.
+ */
+async function acceptRequest(
+  request: PublishRequest,
+  sender: string,
+  account: string,
+  stores: PublishStores,
+  options: AcceptOptions,
+): Promise<Outcome<MessageRecord>> {
   if (!CHANNELS.has(request.channel) || !isTopic(request.topic) || !isRecipient(request.recipient)) return invalidNames();
   if (!isName(account) || !isName(sender)) return invalidSender();
   if (!BASE64URL.test(request.message)) return invalidMessage();
@@ -607,7 +726,9 @@ export async function acceptPublishRequest(
     return found;
   }
   const groupId = found.value.id;
-  return withGroupLock(groupId, () => acceptInGroup(request, sender, account, groupId, stores));
+  // The group of the channel, the sender and the recipient is the group that the sender named, when it named one.
+  if (options.groupId !== undefined && options.groupId !== groupId) return groupMismatch();
+  return withGroupLock(groupId, () => acceptInGroup(request, sender, account, groupId, stores, options));
 }
 
 /**
@@ -669,6 +790,39 @@ export async function acceptCheckedPublishRequest(
   account: string,
   stores: PublishStores,
 ): Promise<Outcome<PublishedMessage>> {
+  const accepted = await acceptChecked(request, member, account, stores, {});
+  if (!accepted.ok) return accepted;
+  return success({ messageId: accepted.value.messageId, sequence: accepted.value.sequence });
+}
+
+/** What a caller of `acceptChecked` gets for an accepted request. */
+interface AcceptedPublish {
+  messageId: string;
+  sequence: number;
+  /** The identifier of the group of the message. */
+  groupId: string;
+  /** The record of a new message, or `null` when the idempotency key gave the first message again. */
+  record: MessageRecord | null;
+}
+
+/** What a caller of `acceptChecked` asks for in addition to the steps of `acceptCheckedPublishRequest`. */
+interface AcceptOptions {
+  /** The group that the sender names, which must be the group of the channel, the sender and the recipient. */
+  groupId?: string;
+  /** The epoch that the sender encrypted its message for, which must be the epoch of the group inside the turn of the group. */
+  epoch?: number;
+  /** A step that runs for a new message after it got its identifier, its sequence number and its expiry time, and before its first record is written. */
+  beforeQueue?: (message: MessageRecord) => Promise<Outcome<void>>;
+}
+
+/** The steps of `acceptCheckedPublishRequest`, with the group and the record of a new message. */
+async function acceptChecked(
+  request: PublishRequest,
+  member: string,
+  account: string,
+  stores: PublishStores,
+  options: AcceptOptions,
+): Promise<Outcome<AcceptedPublish>> {
   const who = qualifiedSender(member, account);
 
   // The limit is asked before the policy and before any store is read: every request of a sender is counted.
@@ -687,12 +841,13 @@ export async function acceptCheckedPublishRequest(
 
   const channel = await checkChannel(request, who, stores.grants, stores.policy, stores.groups, stores.devices);
   if (!channel.ok) return checkFailure(channel);
+  const groupId = channel.value;
 
   const key = request.idempotencyKey;
-  if (key === "") return acceptAndMark(request, member, account, stores);
+  if (key === "") return acceptAndMark(request, member, account, stores, options);
 
   const digest = await messageDigest(request.message);
-  return withKeyTurn(JSON.stringify([who, key]), async (): Promise<Outcome<PublishedMessage>> => {
+  return withKeyTurn(JSON.stringify([who, key]), async (): Promise<Outcome<AcceptedPublish>> => {
     const now = stores.clock.now();
     await sweepKeys(stores.idempotency, now);
 
@@ -704,11 +859,11 @@ export async function acceptCheckedPublishRequest(
       if (record === null) return corruptKey();
       if (!keyExpired(record.at, now)) {
         if (record.digest !== digest) return failure("conflict", "The idempotency key belongs to another message.");
-        return success({ messageId: record.messageId, sequence: record.sequence });
+        return success({ messageId: record.messageId, sequence: record.sequence, groupId, record: null });
       }
     }
 
-    const accepted = await acceptPublishRequest(request, member, account, stores);
+    const accepted = await acceptRequest(request, member, account, stores, options);
     if (!accepted.ok) return checkFailure(accepted);
     // The message is accepted before its key is kept: a key that cannot be kept is lost, and the outcome does not change.
     await stores.idempotency.save(who, key, digest, accepted.value.id, stores.clock.now(), accepted.value.sequence);
@@ -717,7 +872,7 @@ export async function acceptCheckedPublishRequest(
     if (request.channel === "conversation" && !isServiceMember(member)) {
       await markReplied(stores.grants, request.recipient, account);
     }
-    return success({ messageId: accepted.value.id, sequence: accepted.value.sequence });
+    return success({ messageId: accepted.value.id, sequence: accepted.value.sequence, groupId, record: accepted.value });
   });
 }
 
@@ -727,13 +882,14 @@ async function acceptAndMark(
   member: string,
   account: string,
   stores: PublishStores,
-): Promise<Outcome<PublishedMessage>> {
-  const accepted = await acceptPublishRequest(request, member, account, stores);
+  options: AcceptOptions,
+): Promise<Outcome<AcceptedPublish>> {
+  const accepted = await acceptRequest(request, member, account, stores, options);
   if (!accepted.ok) return checkFailure(accepted);
   if (request.channel === "conversation" && !isServiceMember(member)) {
     await markReplied(stores.grants, request.recipient, account);
   }
-  return success({ messageId: accepted.value.id, sequence: accepted.value.sequence });
+  return success({ messageId: accepted.value.id, sequence: accepted.value.sequence, groupId: accepted.value.groupId, record: accepted.value });
 }
 
 /**
@@ -764,42 +920,6 @@ async function sweepKeys(keys: IdempotencyStore, now: number): Promise<void> {
   await keys.sweep(now);
 }
 
-/**
- * Adds the route `POST /v1/messages` to a router.
- *
- * A request with another method gets status 405, and a request without a
- * valid connection token gets status 401 and changes nothing. A request whose
- * body is not a publish request gets status 400. Then the route finds the
- * member of the token, calls `acceptCheckedPublishRequest` and answers its
- * outcome: status 202 with the keys `message_id` and `sequence` for an
- * accepted message, the status of table 4 of the messaging specification for
- * the failure of a check, and status 500 for the failure of a store.
- *
- * The route holds no state of its own, and it writes nothing to a log.
- *
- * `check` checks the connection token of the request, which is a bound check
- * when the gateway wires one.
- */
-export function publishRequestRoutes(router: Router, check: TokenCheck, stores: PublishStores): void {
-  router.add("POST", PATH, async (request: Request): Promise<Response> => {
-    const claims = await check(request);
-    if (!claims.ok) return problem(401, "Unauthorized", "The connection token is absent or not valid.");
-
-    const checked = await checkPublishRequest(request, claims.value, stores.devices, stores.groups);
-    if (!checked.ok) {
-      return checked.kind === "failure" && checked.reason === "bad_request"
-        ? problem(400, "Invalid request", checked.message)
-        : problem(500, "Internal Server Error", "The gateway could not read the publish request.");
-    }
-
-    const sender = await publishSender(claims.value, stores.devices, stores.records);
-    if (!sender.ok) {
-      return problem(500, "Internal Server Error", "The gateway could not find the member of the connection token.");
-    }
-    return publishOutcome(await acceptCheckedPublishRequest(checked.value, sender.value, claims.value.subject, stores));
-  });
-}
-
 /** The answer of the route to the outcome of `acceptCheckedPublishRequest`. */
 function publishOutcome(outcome: Outcome<PublishedMessage>): Response {
   if (outcome.ok) return publishAnswer(202, outcome.value.messageId, outcome.value.sequence);
@@ -807,6 +927,8 @@ function publishOutcome(outcome: Outcome<PublishedMessage>): Response {
     switch (outcome.reason) {
       case "bad_request":
         return problem(400, "Invalid request", outcome.message);
+      case "unauthorized":
+        return problem(401, "Unauthorized", outcome.message);
       case "forbidden":
         return problem(403, "Forbidden", outcome.message);
       case "not_found":
@@ -822,6 +944,260 @@ function publishOutcome(outcome: Outcome<PublishedMessage>): Response {
     }
   }
   return problem(500, "Internal Server Error", "The gateway could not accept the message.");
+}
+
+/**
+ * Builds the `published` frame of an accepted `publish` frame.
+ *
+ * The frame carries the type `published` and the keys `request_id`,
+ * `message_id` and `sequence`.
+ */
+export function publishedFrame(requestId: string, messageId: string, sequence: number): object {
+  return { type: "published", request_id: requestId, message_id: messageId, sequence };
+}
+
+/**
+ * Builds the `error` frame of a rejected `publish` frame.
+ *
+ * The frame carries the type `error` and the keys `request_id`, `code` and
+ * `status`. The status of a code of table 4 of the messaging specification is
+ * the status of that table, and the status of a check that failed because of
+ * a store is 500.
+ */
+export function errorFrame(requestId: string, code: string, status: number): object {
+  return { type: "error", request_id: requestId, code, status };
+}
+
+/**
+ * The three steps of the route `POST /v1/messages` that a caller gives to
+ * `publishRoutes`.
+ */
+export interface PublishServices {
+  check(request: Request, claims: TokenClaims): Promise<Outcome<PublishRequest>>;
+  accept(request: PublishRequest, sender: string): Promise<Outcome<MessageRecord>>;
+  alerts(message: MessageRecord): Promise<void>;
+}
+
+/**
+ * Adds the route `POST /v1/messages` to a router.
+ *
+ * The route checks the connection token of the request, and a request without
+ * a valid connection token gets status 401 and calls no method of the
+ * services. Then it calls `services.check` with the request and the claims of
+ * the token, and `services.accept` with the request that `check` gave and the
+ * account of the token as the sender. It answers with `publishAnswer`: status
+ * 202 with the keys `message_id` and `sequence` for an accepted message, the
+ * status of table 4 of the messaging specification for the failure of a
+ * check, and status 500 for the failure of a store.
+ *
+ * The route starts `services.alerts` with the record of a message that was
+ * accepted and does not wait for it: the answer of an accepted message does
+ * not wait for a push service. A hook of the alerts that rejects or that
+ * throws changes no answer, and its rejection is caught.
+ *
+ * A method of the services that throws gives the route no answer, and the
+ * server of `createServer` answers the request with status 500.
+ */
+export function publishRoutes(router: Router, check: TokenCheck, services: PublishServices): void {
+  router.add("POST", PATH, async (request: Request): Promise<Response> => {
+    const claims = await check(request);
+    if (!claims.ok) return problem(401, "Unauthorized", "The connection token is absent or not valid.");
+
+    const checked = await services.check(request, claims.value);
+    if (!checked.ok) return publishOutcome(checked);
+
+    const accepted = await services.accept(checked.value, claims.value.subject);
+    if (!accepted.ok) return publishOutcome(accepted);
+
+    // The message is accepted: the alerts start now, and the answer does not wait for them.
+    startAlerts(() => services.alerts(accepted.value));
+    return publishAnswer(202, accepted.value.id, accepted.value.sequence);
+  });
+}
+
+/**
+ * Starts the alerts of a message without waiting for them.
+ *
+ * The function is called after the message was accepted. It returns at once,
+ * whatever the alerts do: a hook that rejects, or that throws before it
+ * returns its promise, gives a rejection that is caught here, so that it
+ * never becomes an unhandled rejection and never changes the answer of the
+ * accepted message. The hook of the push fallback writes its own failures to
+ * the log.
+ */
+function startAlerts(alerts: () => Promise<void>): void {
+  try {
+    void alerts().catch(() => {
+      // The alerts of an accepted message failed: the answer of the message stays the answer of an accepted message.
+    });
+  } catch {
+    // A hook that throws before it returns a promise failed like a hook that rejects.
+  }
+}
+
+/**
+ * Builds the services of the route `POST /v1/messages` over the stores.
+ *
+ * `check` is `checkPublishRequest`, and it remembers the claims of the
+ * connection token of the request it read. `accept` finds the member of that
+ * token with `publishSender` and accepts the message with the steps of
+ * `acceptCheckedPublishRequest`, so that a publish request over HTTP gets the
+ * same status for the same check as a `publish` frame. `accept` gives the
+ * record of a new message. For a repeated idempotency key it gives a record
+ * that holds the identifier and the sequence number of the first message and
+ * the other fields of the repeated request, and the expiry time that a
+ * message of that request would get now: no new message was accepted.
+ *
+ * `alerts` is the given hook, which it calls for the record of a new message
+ * only: a repeated idempotency key is not a new message and asks for no
+ * alert. A hook that is absent sends nothing. The route does not wait for
+ * the hook, and a hook that rejects or that throws changes no answer.
+ */
+export function publishRequestServices(
+  stores: PublishStores,
+  alerts?: (message: MessageRecord) => Promise<void>,
+): PublishServices {
+  const claimsOf = new WeakMap<PublishRequest, TokenClaims>();
+  const newMessages = new WeakSet<MessageRecord>();
+
+  return {
+    async check(request: Request, claims: TokenClaims): Promise<Outcome<PublishRequest>> {
+      const checked = await checkPublishRequest(request, claims, stores.devices, stores.groups);
+      if (checked.ok) claimsOf.set(checked.value, claims);
+      return checked;
+    },
+
+    async accept(request: PublishRequest, sender: string): Promise<Outcome<MessageRecord>> {
+      const claims = claimsOf.get(request);
+      if (claims === undefined || claims.subject !== sender) {
+        return failure("invalid", "The publish request was not checked with the connection token of its sender.");
+      }
+      const member = await publishSender(claims, stores.devices, stores.records);
+      if (!member.ok) return member;
+
+      const accepted = await acceptChecked(request, member.value, claims.subject, stores, {});
+      if (!accepted.ok) return accepted;
+      const record = accepted.value.record;
+      if (record !== null) {
+        newMessages.add(record);
+        return success(record);
+      }
+
+      const settings = await readSettings(stores.topics, request.recipient, request.topic);
+      if (!settings.ok) return settings;
+      return success({
+        id: accepted.value.messageId,
+        sender: member.value,
+        recipient: request.recipient,
+        channel: request.channel,
+        groupId: accepted.value.groupId,
+        topic: request.topic,
+        sequence: accepted.value.sequence,
+        expiresAt: messageExpiry(settings.value, request.ttlSeconds, stores.clock.now()),
+        message: request.message,
+      });
+    },
+
+    async alerts(message: MessageRecord): Promise<void> {
+      if (alerts === undefined || !newMessages.has(message)) return;
+      await alerts(message);
+    },
+  };
+}
+
+/**
+ * Gives the `FrameTable` its handler of the type `publish`.
+ *
+ * The handler reads the frame that the section "The `publish` frame` of this
+ * module describes and accepts its message with the steps of
+ * `acceptCheckedPublishRequest`, whose sender is the member of the session.
+ * The epoch of the frame is checked inside the turn of the group, and the
+ * message is stored with `storeApplicationMessage` before the acceptance
+ * writes the record of the kind `message`, the event of the group and the
+ * pending events.
+ *
+ * The handler answers an accepted frame with `publishedFrame` and a rejected
+ * frame with `errorFrame`, and it closes no session. A check whose outcome is
+ * an `Unknown` is given as it is.
+ *
+ * `alerts` is the hook of the push fallback, which the handler starts for a
+ * new message after the message is accepted. The answer of the frame does
+ * not wait for the hook. A hook that is absent sends nothing, and a hook
+ * that rejects or that throws changes no answer.
+ */
+export function publishFrameHandler(
+  stores: PublishStores,
+  alerts?: (message: MessageRecord) => Promise<void>,
+): FrameHandler {
+  return async (session: Session, frame: object): Promise<Outcome<object>> => {
+    const fields = ownFields(frame);
+    const requestId = typeof fields.request_id === "string" ? fields.request_id : "";
+    const read = readPublishFrame(fields);
+    if (!read.ok) return rejected(requestId, read);
+
+    // The sender is the member of the session, and the epoch of the frame is checked inside the turn of the group.
+    const accepted = await acceptChecked(read.value.request, session.member, session.account, stores, {
+      groupId: read.value.groupId,
+      epoch: read.value.epoch,
+      beforeQueue: (message: MessageRecord) => storeApplicationMessage(stores.records, message.groupId, message.id, message.message),
+    });
+    if (!accepted.ok) return rejected(requestId, accepted);
+
+    const record = accepted.value.record;
+    if (record !== null && alerts !== undefined) startAlerts(() => alerts(record));
+    return success(publishedFrame(requestId, accepted.value.messageId, accepted.value.sequence));
+  };
+}
+
+/** The own properties of a frame besides its type. */
+function ownFields(frame: object): Record<string, unknown> {
+  const fields: Record<string, unknown> = {};
+  for (const key of Object.keys(frame)) {
+    if (key !== "type") fields[key] = (frame as Record<string, unknown>)[key];
+  }
+  return fields;
+}
+
+/** The request of a `publish` frame and what the frame names about the group of its message. */
+interface PublishFrame {
+  request: PublishRequest;
+  /** The group that the frame names, or `undefined` when it names none. */
+  groupId: string | undefined;
+  /** The epoch that the message was encrypted for. */
+  epoch: number;
+}
+
+/**
+ * Reads a `publish` frame whose keys are the own properties of the frame
+ * besides its type.
+ *
+ * The request identifier must be a text, the epoch a whole number that is not
+ * negative, and the group identifier, when the frame has one, a text that is
+ * not empty. The other keys are read with the rules of the body of a publish
+ * request.
+ */
+function readPublishFrame(fields: Record<string, unknown>): Outcome<PublishFrame> {
+  if (typeof fields.request_id !== "string") return malformedFrame();
+  const { group_id: groupId, epoch } = fields;
+  if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 0) return malformedFrame();
+  if (groupId !== undefined && (typeof groupId !== "string" || groupId === "")) return malformedFrame();
+
+  const request = publishRequestOf(fields);
+  if (!request.ok) return request;
+  return success({ request: request.value, groupId, epoch });
+}
+
+/**
+ * The answer of the handler of a `publish` frame to a check that failed.
+ *
+ * A failure becomes an `error` frame: the code is the reason of the failure
+ * and the status is the status of that code in table 4 of the messaging
+ * specification, or 500 for the reason of a failure of a store. An unknown is
+ * given as it is.
+ */
+function rejected(requestId: string, outcome: Failure | Unknown): Outcome<object> {
+  if (outcome.kind === "unknown") return outcome;
+  return success(errorFrame(requestId, outcome.reason, CODE_STATUS.get(outcome.reason) ?? STORE_FAILURE_STATUS));
 }
 
 /**
@@ -908,6 +1284,7 @@ async function acceptInGroup(
   account: string,
   groupId: string,
   stores: PublishStores,
+  options: AcceptOptions,
 ): Promise<Outcome<MessageRecord>> {
   const current = await stores.groups.read(groupId);
   if (!current.ok) {
@@ -918,6 +1295,9 @@ async function acceptInGroup(
   if (group.broken) return noGroup();
   // A commit can remove the sender after `checkChannel` read the group: the membership is checked inside the turn.
   if (!isMemberOfGroup(group, account, sender)) return notMember();
+  // A commit can end the epoch after `checkChannel` read the group: the epoch of the sender is checked inside the turn,
+  // before anything is written for the message.
+  if (options.epoch !== undefined && options.epoch !== group.epoch) return epochMismatch();
 
   const sequence = await nextSequence(stores.records, group.id, request.topic);
   if (!sequence.ok) return sequence;
@@ -939,6 +1319,12 @@ async function acceptInGroup(
     message: request.message,
   };
 
+  // The step of the caller runs before the first record of the message is written: nothing is written for a message it refuses.
+  if (options.beforeQueue !== undefined) {
+    const prepared = await options.beforeQueue(message);
+    if (!prepared.ok) return prepared;
+  }
+
   // The message is an event of its group: the event log gives it the next number of the group.
   const event = await openEventLog(stores.records).append(group.id, "message", group.epoch, sender, request.message);
   if (!event.ok) return event;
@@ -957,6 +1343,12 @@ async function acceptInGroup(
     expiresAt,
   };
   const added = await addPendingEvent(stores.records, group, pending);
+  // A message that no member waits for must not stay in the data directory: its copies go when no pending event of it
+  // is in the queue, and the events that were written before a failure keep the copies of their message.
+  if (!added.ok || added.value === 0) {
+    const dropped = await dropCopiesWhenLast(stores.records, pending);
+    if (!dropped.ok) return dropped;
+  }
   if (!added.ok) return added;
   return success(message);
 }
@@ -976,8 +1368,15 @@ async function readRequest(request: Request): Promise<Outcome<PublishRequest>> {
     return malformed();
   }
   if (!isRecord(parsed)) return malformed();
+  return publishRequestOf(parsed);
+}
 
-  const { recipient, channel, topic, message, ttl_seconds: ttlSeconds, display_text: displayText, idempotency_key: idempotencyKey } = parsed;
+/**
+ * Checks the fields of the body of a publish request, or of a `publish`
+ * frame, whose keys are the own properties of the given object.
+ */
+function publishRequestOf(fields: Record<string, unknown>): Outcome<PublishRequest> {
+  const { recipient, channel, topic, message, ttl_seconds: ttlSeconds, display_text: displayText, idempotency_key: idempotencyKey } = fields;
   if (typeof recipient !== "string" || typeof channel !== "string" || typeof topic !== "string" || typeof message !== "string") {
     return malformed();
   }
@@ -1190,6 +1589,18 @@ function noGrant(): Failure {
 
 function noRuleOrGrant(): Failure {
   return failure("forbidden", "No rule and no grant permit this service.");
+}
+
+function groupMismatch(): Failure {
+  return failure("conflict", "The group of the frame is not the group of this channel, sender and recipient.");
+}
+
+function epochMismatch(): Failure {
+  return failure("conflict", "The epoch of the message is not the epoch of the group.");
+}
+
+function malformedFrame(): Failure {
+  return failure("bad_request", "The publish frame is not valid.");
 }
 
 function notMember(): Failure {
