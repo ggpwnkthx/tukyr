@@ -31,7 +31,11 @@
  * `replied` or `revoked`. When another invite of the same creator and the same
  * redeemer is waiting at that moment, the new invite keeps the earlier state
  * of that invite, so that every waiting invite of the two accounts carries the
- * state that the grant had before the first of them.
+ * state that the grant had before the first of them. If the grant is absent or
+ * revoked although such an invite waits, the redeemer blocked the creator
+ * after that redemption and permits again with this one: every waiting invite
+ * of the same creator and the same redeemer then carries `absent` or
+ * `revoked`.
  *
  * A decline puts the grant of the redeemer for the creator back to that state,
  * and removes the grant if the state is `absent`. It does so only when no
@@ -60,9 +64,10 @@
  *
  * ## The grants and the state of the invite
  *
- * A redemption writes its grant before it saves the invite. A grant that
- * cannot be written leaves the invite in its earlier state and gives status
- * 500, and an invite that cannot be saved puts that grant back. An acceptance
+ * A redemption writes the other waiting invites that it marks and then its
+ * grant before it saves the invite. A write that fails puts back what the
+ * redemption wrote and gives status 500, so that the invite stays in its
+ * earlier state. An acceptance
  * writes the other waiting invites and then its grant before it saves the
  * state of the invite, and puts back what it wrote when a write fails. A
  * decline saves the invite last: when that write fails, the invite stays
@@ -111,6 +116,9 @@ const GRANTED = "granted";
 
 /** The earlier state of a grant that did not exist. */
 const ABSENT = "absent";
+
+/** The state of a grant whose permission the account took away. */
+const REVOKED = "revoked";
 
 /** The bytes of a redemption key. */
 const KEY_BYTES = 32;
@@ -200,10 +208,29 @@ export function redemptionRoutes(
 
     const before = await readGrant(grants, redeemer, creator);
     if (before === null) return problem(500, "Internal Server Error", "The gateway could not read the grant.");
-    const earlier = await earlierState(creator, redeemer, invite.id, before);
-    if (earlier === null) return problem(500, "Internal Server Error", "The gateway could not read the invites of the account.");
+    const found = await earlierState(creator, redeemer, invite.id, before);
+    if (found === null) return problem(500, "Internal Server Error", "The gateway could not read the invites of the account.");
+    const { earlier, others } = found;
+
+    // The other waiting invites of the two accounts carry the same earlier state: the ones that do not have it
+    // yet are written before the grant.
+    const marked: InviteRecord[] = [];
+    if (others.length > 0 && (!before.ok || before.value === REVOKED)) {
+      for (const other of others) {
+        if (other.grantBefore === earlier) continue;
+        const saved = await store.save({ ...other, grantBefore: earlier });
+        if (!saved.ok) {
+          await putBackInvites(marked);
+          return problem(500, "Internal Server Error", "The gateway could not store the redemption.");
+        }
+        marked.push(other);
+      }
+    }
     const written = await grants.set(redeemer, creator, GRANTED);
-    if (!written.ok) return problem(500, "Internal Server Error", "The gateway could not write the grant.");
+    if (!written.ok) {
+      await putBackInvites(marked);
+      return problem(500, "Internal Server Error", "The gateway could not write the grant.");
+    }
 
     const waiting: InviteRecord = {
       ...invite,
@@ -216,8 +243,10 @@ export function redemptionRoutes(
     };
     const saved = await store.save(waiting);
     if (!saved.ok) {
-      // The invite stays as it was, so the grant that this redemption wrote goes back.
+      // The invite stays as it was, so the grant that this redemption wrote and the other invites that it marked
+      // go back.
       await putBack(grants, redeemer, creator, before);
+      await putBackInvites(marked);
       if (saved.kind === "failure" && saved.reason === "not_found") return notFound();
       return problem(500, "Internal Server Error", "The gateway could not store the redemption.");
     }
@@ -225,25 +254,35 @@ export function redemptionRoutes(
   }
 
   /**
-   * The earlier state of the grant of the redeemer for the creator that the record of a redemption keeps,
-   * or `null` if the invites of the creator cannot be read.
+   * The earlier state of the grant of the redeemer for the creator that the record of a redemption keeps, and the
+   * other waiting invites of the same creator and the same redeemer that must carry it too.
+   * Gives `null` if the invites of the creator cannot be read.
    *
-   * It is the state of the grant before the redemption. When another invite
-   * of the same creator and the same redeemer is waiting, it is the earlier
-   * state of that invite: the two redemptions share one grant, and the state
-   * that a decline must give back is the state before the first of them. If
-   * the grant is absent although that invite waits, the redeemer blocked the
-   * creator after that redemption and permits again with this one: the earlier
-   * state is then `absent`.
+   * The earlier state is the state of the grant before the redemption. When
+   * another invite of the same creator and the same redeemer is waiting, it is
+   * the earlier state of that invite: the redemptions share one grant, and the
+   * state that a decline must give back is the state before the first of them.
+   * If the grant is absent or revoked although that invite waits, the redeemer
+   * blocked the creator after that redemption and permits again with this one:
+   * the earlier state of every waiting invite of the two accounts is then
+   * `absent` or `revoked`.
    */
-  async function earlierState(creator: string, redeemer: string, self: string, before: Outcome<string>): Promise<string | null> {
+  async function earlierState(
+    creator: string,
+    redeemer: string,
+    self: string,
+    before: Outcome<string>,
+  ): Promise<{ earlier: string; others: InviteRecord[] } | null> {
     const listed = await store.list(creator);
     if (!listed.ok) return null;
-    const other = listed.value.find(
+    const others = listed.value.filter(
       (record) => record.id !== self && record.state === WAITING && record.redeemer === redeemer,
     );
-    if (other === undefined) return before.ok ? before.value : ABSENT;
-    return before.ok ? other.grantBefore ?? ABSENT : ABSENT;
+    const first = others[0];
+    if (first === undefined) return { earlier: before.ok ? before.value : ABSENT, others };
+    if (!before.ok) return { earlier: ABSENT, others };
+    if (before.value === REVOKED) return { earlier: REVOKED, others };
+    return { earlier: first.grantBefore ?? ABSENT, others };
   }
 
   /** Decides about the redemption of an invite, under the locks of the invite and of the two accounts. */

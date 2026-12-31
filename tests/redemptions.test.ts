@@ -789,3 +789,75 @@ test("IDN-31: a failing list of the invites refuses a redemption", async () => {
   expect((await redeem(invite, "a2")).status).toBe(200);
   expect(await stateOf(grants, "a2", "a1")).toBe("granted");
 });
+
+test("IDN-31: a block between two redemptions holds in both orders of the decline", async () => {
+  // The redeemer has a grant, redeems the first invite, blocks the creator by removing the grant, and redeems the
+  // second invite.
+  for (const order of [1, 2]) {
+    const one = await createInvite("a1");
+    const two = await createInvite("a1");
+    expect((await grants.set("a2", "a1", "granted")).ok).toBe(true);
+    expect((await redeem(one, "a2")).status).toBe(200);
+    expect(opened(await invites.read(one.id)).grantBefore).toBe("granted");
+    expect((await grants.remove("a2", "a1")).ok).toBe(true);
+    expect((await redeem(two, "a2")).status).toBe(200);
+    // Both invites carry the earlier state `absent`.
+    expect(opened(await invites.read(one.id)).grantBefore).toBe("absent");
+    expect(opened(await invites.read(two.id)).grantBefore).toBe("absent");
+
+    // The block holds, whichever invite the creator declines first.
+    const [earlier, later] = order === 1 ? [one, two] : [two, one];
+    expect((await decide(earlier.id, "a1", "declined")).status).toBe(200);
+    expect((await decide(later.id, "a1", "declined")).status).toBe(200);
+    expect(await stateOf(grants, "a2", "a1")).toBeNull();
+  }
+
+  // The same with a grant that the redeemer revoked between the two redemptions.
+  for (const order of [1, 2]) {
+    const one = await createInvite("a1");
+    const two = await createInvite("a1");
+    expect((await grants.set("a3", "a1", "granted")).ok).toBe(true);
+    expect((await redeem(one, "a3")).status).toBe(200);
+    expect((await grants.set("a3", "a1", "revoked")).ok).toBe(true);
+    expect((await redeem(two, "a3")).status).toBe(200);
+    expect(opened(await invites.read(one.id)).grantBefore).toBe("revoked");
+    expect(opened(await invites.read(two.id)).grantBefore).toBe("revoked");
+
+    const [earlier, later] = order === 1 ? [one, two] : [two, one];
+    expect((await decide(earlier.id, "a1", "declined")).status).toBe(200);
+    expect((await decide(later.id, "a1", "declined")).status).toBe(200);
+    expect(await stateOf(grants, "a3", "a1")).toBe("revoked");
+  }
+});
+
+test("IDN-31: a redemption that cannot write another invite writes nothing", async () => {
+  const one = await createInvite("a1");
+  const two = await createInvite("a1");
+  expect((await grants.set("a2", "a1", "granted")).ok).toBe(true);
+  expect((await redeem(one, "a2")).status).toBe(200);
+  expect((await grants.remove("a2", "a1")).ok).toBe(true);
+
+  // The second redemption writes the first invite, then the grant, then itself. Each of the three writes fails in turn.
+  const failures = [
+    routes(failingSaves(invites, [one.id]), grants),
+    routes(invites, failingGrants(grants, (account, sender) => account === "a2" && sender === "a1")),
+    routes(failingSaves(invites, [two.id]), grants),
+  ];
+  for (const failing of failures) {
+    const refused = await failing.handle(
+      await tokenRequest("POST", `${INVITES_URL}/${two.id}/redemption`, "a2", { key: two.key, acceptance: ACCEPTANCE }),
+    );
+    expect(refused.status).toBe(500);
+    // Nothing was written: no grant, the first invite keeps its earlier state, the second invite stays open.
+    expect(await stateOf(grants, "a2", "a1")).toBeNull();
+    expect(opened(await invites.read(one.id)).grantBefore).toBe("granted");
+    expect(await inviteOf("a1", two.id)).toMatchObject({ state: "open", redeemer: null, acceptance: null });
+  }
+
+  // A store that writes again redeems the invite, and the block holds in both orders of the decline.
+  expect((await redeem(two, "a2")).status).toBe(200);
+  expect(opened(await invites.read(one.id)).grantBefore).toBe("absent");
+  expect((await decide(two.id, "a1", "declined")).status).toBe(200);
+  expect((await decide(one.id, "a1", "declined")).status).toBe(200);
+  expect(await stateOf(grants, "a2", "a1")).toBeNull();
+});
