@@ -212,7 +212,7 @@ export function tokenExchangeRoute(router: Router, parts: ExchangeParts): void {
     if (!member.ok) return memberRefusal(member, deviceId);
 
     const now = clock.now();
-    const expiry = Math.min(expiresAt, now + config.tokenMaxLifetimeSeconds);
+    const expiry = mintedExpiry(expiresAt, now, config.tokenMaxLifetimeSeconds);
     const minted = await own.mint(
       { subject: account, audience: config.oidcAudience, scope: config.oidcScope, jkt: signatureJkt, expiresAt: expiry },
       clock,
@@ -260,6 +260,15 @@ async function readRequest(request: Request): Promise<Outcome<ExchangeRequest>> 
     bindingProof,
     deviceId: typeof deviceId === "string" ? deviceId : null,
   });
+}
+
+/**
+ * The expiry of a minted token in whole seconds since the Unix epoch: the
+ * time at which the pair expires, or the time after the longest lifetime of
+ * a token, whichever comes first.
+ */
+export function mintedExpiry(pairExpiresAt: number, now: number, maxLifetimeSeconds: number): number {
+  return Math.min(pairExpiresAt, now + maxLifetimeSeconds);
 }
 
 /** The answer to a token pair that `verifyTokenPair` refused. */
