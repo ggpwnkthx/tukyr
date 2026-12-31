@@ -43,9 +43,15 @@
  * ## The end of a request
  *
  * A request with no activity on its connection for 10 seconds ends (PSH-45).
- * The adapter aborts the request when the endpoint sends neither its answer
- * headers nor a piece of its body for 10 seconds, and it gives the result
- * `unknown` with no reason.
+ * The 10 seconds cover the time until the answer: the adapter aborts the
+ * request when the endpoint sends no answer headers for 10 seconds, and it
+ * gives the result `unknown` with no reason.
+ *
+ * The status of an answer counts as soon as it is there. The adapter needs the
+ * status and the headers of an answer only, so it releases the body of every
+ * answer at once: it cancels the body, and an error of the cancel is ignored.
+ * A body that breaks off or that never ends cannot turn an answer with a
+ * status into a request without an answer.
  *
  * ## The result
  *
@@ -86,7 +92,7 @@ const KEY_ID_BYTES = 65;
 /** The fewest bytes of the `auth` secret of a subscription. */
 const AUTH_BYTES = 16;
 
-/** The seconds without activity on the connection after which a request ends. */
+/** The seconds without an answer after which a request ends. */
 const INACTIVITY_SECONDS = 10;
 
 /** The seconds for which the VAPID header of a request is valid: half of the day that RFC 8292 allows. */
@@ -297,29 +303,30 @@ function cannotEncrypt(): ReturnType<typeof failure> {
   return failure("encryption", "The payload cannot be encrypted with the keys of the subscription.");
 }
 
+/** The answer of a provider: its status and its headers, which are all that the adapter reads. */
+interface Answer {
+  status: number;
+  headers: Headers;
+}
+
 /**
- * Sends one request and gives the answer of the provider, or `null` when the
- * request ends without an answer.
+ * Sends one request and gives the status and the headers of the answer of the
+ * provider, or `null` when the request ends without an answer.
  *
- * The request ends when no activity reaches the connection for 10 seconds:
- * the timer starts when the request goes out, and it starts again when the
- * answer headers arrive and when a piece of the body arrives. The body is read
- * to its end, so that the connection can be used again.
+ * The request ends when the endpoint sends no answer for 10 seconds. The
+ * status of an answer counts as soon as it is there: the body of the answer is
+ * cancelled at once and is never read, so that a body that breaks off or that
+ * never ends cannot fail a request whose answer has a status, and a cancel
+ * that fails does not fail the request either.
  */
 async function request(
   fetchFn: typeof fetch,
   url: string,
   headers: Headers,
   body: Uint8Array,
-): Promise<Response | null> {
+): Promise<Answer | null> {
   const controller = new AbortController();
-  const end = (): void => controller.abort();
-  let timer: ReturnType<typeof setTimeout> = setTimeout(end, INACTIVITY_SECONDS * 1000);
-  const activity = (): void => {
-    clearTimeout(timer);
-    timer = setTimeout(end, INACTIVITY_SECONDS * 1000);
-  };
-
+  const timer = setTimeout(() => controller.abort(), INACTIVITY_SECONDS * 1000);
   try {
     const answer = await fetchFn(url, {
       method: "POST",
@@ -328,16 +335,8 @@ async function request(
       redirect: "manual",
       signal: controller.signal,
     });
-    activity();
-    const reader = answer.body?.getReader();
-    if (reader !== undefined) {
-      for (;;) {
-        const piece = await reader.read();
-        if (piece.done) break;
-        activity();
-      }
-    }
-    return answer;
+    await answer.body?.cancel().catch(() => undefined);
+    return { status: answer.status, headers: answer.headers };
   } catch {
     // No answer came: the request was aborted, or the connection failed.
     return null;

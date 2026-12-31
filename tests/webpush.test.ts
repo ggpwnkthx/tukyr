@@ -11,11 +11,15 @@
  * signal of the request.
  *
  * The test push service records each request and answers with the status that
- * the test chooses, or it accepts the request and sends no answer. The tests
- * decrypt the recorded body with the keys of the subscription. The decryption
- * uses the HKDF and the AES-GCM of `node:crypto`, so that it does not repeat
- * the derivation of the adapter, and it reads the example of RFC 8291 as the
- * standard body of the encoding.
+ * the test chooses, or it accepts the request and sends no answer. It can also
+ * answer with a body that breaks off after its first piece, or with a body
+ * that never ends: the status of an answer counts as soon as it is there, and
+ * the adapter reads no body.
+ *
+ * The tests decrypt the recorded body with the keys of the subscription. The
+ * decryption uses the HKDF and the AES-GCM of `node:crypto`, so that it does
+ * not repeat the derivation of the adapter, and it reads the example of
+ * RFC 8291 as the standard body of the encoding.
  */
 
 import { afterEach, beforeEach, expect, jest, test } from "bun:test";
@@ -23,7 +27,7 @@ import { createDecipheriv, createHmac, hkdfSync } from "node:crypto";
 import type { Clock } from "../src/clock.ts";
 import { loadConfig, type Config } from "../src/config.ts";
 import type { DnsLookup } from "../src/push/endpoint.ts";
-import type { PushOptions, PushSender } from "../src/push/fallback.ts";
+import type { PushOptions, PushResult, PushSender } from "../src/push/fallback.ts";
 import { messageAlertPayload, offlineAlertPayload, type PushPayload } from "../src/push/payload.ts";
 import { subscriptionToken, type WebPushSubscription } from "../src/push/subscription.ts";
 import { createWebPushAdapter, encryptPayload } from "../src/push/webpush.ts";
@@ -87,22 +91,13 @@ interface TestPushService {
   location: string | null;
   /** A silent service accepts the request and sends no answer. */
   silent: boolean;
+  /** The body of the next answers: no body, a body that breaks off after its first piece, or a body that never ends. */
+  answerBody: "none" | "broken" | "endless";
+  /** Tells whether the adapter released the body of an answer before its end. */
+  released: boolean;
   /** Resolves when the service has recorded one more request. */
   waitForRequest(): Promise<void>;
   close(): Promise<void>;
-}
-
-/** The body of an answer whose pieces the test sends one at a time. */
-interface SlowBody {
-  body: ReadableStream<Uint8Array>;
-  /** Resolves when the reader of the body waits for the next piece. */
-  waiting(): Promise<void>;
-  /** Sends one piece. */
-  send(): void;
-  /** Ends the body. */
-  end(): void;
-  /** Ends the body with an error. */
-  fail(reason: unknown): void;
 }
 
 /** The base64url text of a number of bytes. */
@@ -179,6 +174,8 @@ function createTestPushService(): TestPushService {
     retryAfter: null,
     location: null,
     silent: false,
+    answerBody: "none",
+    released: false,
     waitForRequest(): Promise<void> {
       return new Promise<void>((resolve) => waiting.push(resolve));
     },
@@ -202,6 +199,47 @@ function createTestPushService(): TestPushService {
       const headers = new Headers();
       if (service.retryAfter !== null) headers.set("retry-after", service.retryAfter);
       if (service.location !== null) headers.set("location", service.location);
+
+      if (service.answerBody === "broken") {
+        // The body breaks off: the service sends one piece and then destroys the connection.
+        let pieces = 0;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const connection = (request as Request & { socket?: { destroy(): void } }).socket;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            pull(controller: ReadableStreamDefaultController<Uint8Array>): void {
+              pieces += 1;
+              if (pieces > 1) return;
+              controller.enqueue(Buffer.from("piece"));
+              timer = setTimeout(() => connection?.destroy(), 100);
+            },
+            cancel(): void {
+              clearTimeout(timer);
+              service.released = true;
+            },
+          }),
+          { status: service.status, headers },
+        );
+      }
+      if (service.answerBody === "endless") {
+        // The body never ends: the service sends one byte every half second.
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            async pull(controller: ReadableStreamDefaultController<Uint8Array>): Promise<void> {
+              await new Promise<void>((resolve) => setTimeout(resolve, 500));
+              try {
+                controller.enqueue(Buffer.from("x"));
+              } catch {
+                // The adapter released the body while the service waited for the next piece.
+              }
+            },
+            cancel(): void {
+              service.released = true;
+            },
+          }),
+          { status: service.status, headers },
+        );
+      }
       return new Response(null, { status: service.status, headers });
     },
   });
@@ -301,61 +339,10 @@ async function claimsOf(header: string | undefined): Promise<Record<string, unkn
   return JSON.parse(Buffer.from(tokenClaims, "base64url").toString("utf8")) as Record<string, unknown>;
 }
 
-/**
- * Creates a body that sends its pieces when the test lets it.
- *
- * The first piece is sent at once, and each later piece is sent when the
- * reader of the body waits for it and the test calls `send` or `end`.
- */
-function slowBody(): SlowBody {
-  const waiting: (() => void)[] = [];
-  let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
-  let release: ((piece: Uint8Array | null) => void) | null = null;
-  let pieces = 1;
-
-  const body = new ReadableStream<Uint8Array>({
-    start(stream: ReadableStreamDefaultController<Uint8Array>): void {
-      controller = stream;
-      stream.enqueue(Buffer.from("piece-1"));
-    },
-    async pull(stream: ReadableStreamDefaultController<Uint8Array>): Promise<void> {
-      const next = new Promise<Uint8Array | null>((resolve) => {
-        release = resolve;
-      });
-      for (const resolve of waiting.splice(0)) resolve();
-      const piece = await next;
-      // The stream is closed or broken already when the test ended it meanwhile.
-      if (stream.desiredSize === null) return;
-      if (piece === null) stream.close();
-      else stream.enqueue(piece);
-    },
-  });
-
-  return {
-    body,
-    waiting(): Promise<void> {
-      return new Promise<void>((resolve) => waiting.push(resolve));
-    },
-    send(): void {
-      pieces += 1;
-      release?.(Buffer.from(`piece-${pieces}`));
-    },
-    end(): void {
-      release?.(null);
-    },
-    fail(reason: unknown): void {
-      controller?.error(reason);
-    },
-  };
-}
-
-/** The `fetchFn` of an adapter whose answer is a body that the test sends piece by piece. */
-function slowService(answer: SlowBody): typeof fetch {
-  return ((_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const signal = init?.signal;
-    signal?.addEventListener("abort", () => answer.fail(signal.reason));
-    return Promise.resolve(new Response(answer.body, { status: 201 }));
-  }) as unknown as typeof fetch;
+/** Lets the event loop run until a condition holds, and tells whether it holds within two seconds. */
+async function until(condition: () => boolean): Promise<boolean> {
+  for (let attempt = 0; attempt < 400 && !condition(); attempt += 1) await Bun.sleep(5);
+  return condition();
 }
 
 let clock: Clock;
@@ -398,10 +385,20 @@ test("PSH-41: the test push service decrypts the payload", async () => {
   );
   expect((await decrypt(example, await exampleReceiver())).toString("utf8")).toBe("When I grow up, I want to be a watermelon");
 
-  const outcome = await adapter.send(device("d1", "client"), PAYLOAD, options("alerts"));
+  // The wire form of a payload comes from its `toJSON`, which the adapter keeps by stringifying the payload itself:
+  // a copy that spreads the payload carries the key `messageId` instead of the key `message_id`.
+  expect(JSON.stringify({ ...PAYLOAD })).toContain('"messageId"');
 
-  expect(outcome).toEqual(SENT);
-  expect(service.requests).toHaveLength(1);
+  // One call of the adapter sends one request and retries nothing itself, so that every attempt of a push
+  // notification runs the check of the endpoint again.
+  const send = async (): Promise<Outcome<PushResult>> => {
+    const before = service.requests.length;
+    const outcome = await adapter.send(device("d1", "client"), PAYLOAD, options("alerts"));
+    expect(service.requests.length).toBe(before + 1);
+    return outcome;
+  };
+
+  expect(await send()).toEqual(SENT);
   const request = requestAt(0);
   expect(request.method).toBe("POST");
   expect(request.path).toBe("/e1");
@@ -421,52 +418,66 @@ test("PSH-41: the test push service decrypts the payload", async () => {
     sequence: 1,
   });
 
-  // The request is signed with the VAPID key pair of the gateway.
-  expect(await claimsOf(request.headers.authorization)).toEqual({
+  // The request is signed with the VAPID key pair of the gateway. The token is valid for 12 hours, and its audience
+  // is the origin of the endpoint.
+  const claims = await claimsOf(request.headers.authorization);
+  expect(claims).toEqual({
     aud: "https://push.test",
     exp: NOW + VAPID_LIFETIME_SECONDS,
     sub: "mailto:ops@tukyr.test",
   });
+  expect(Number(claims.exp) - NOW).toBeLessThanOrEqual(24 * 60 * 60);
 
   // Every request carries its own salt and its own ephemeral key, so two requests of one payload differ.
-  expect(await adapter.send(device("d1", "client"), PAYLOAD, options("alerts"))).toEqual(SENT);
+  expect(await send()).toEqual(SENT);
   expect(requestAt(1).body.equals(request.body)).toBe(false);
   expect(await payloadOf(requestAt(1).body)).toEqual(await payloadOf(request.body));
 
   // The answer of the provider gives the result and the reason of table 2 of the push specification.
   service.status = 429;
   service.retryAfter = "5";
-  expect(await adapter.send(device("d1", "client"), PAYLOAD, options("alerts"))).toEqual(
-    success({ result: "rejected", reason: "rate_limited", status: 429, retryAfter: 5 }),
-  );
+  expect(await send()).toEqual(success({ result: "rejected", reason: "rate_limited", status: 429, retryAfter: 5 }));
+  // The `Retry-After` header is read as a date as well: the seconds from the time of the clock until the date.
+  service.retryAfter = new Date((NOW + 20) * 1000).toUTCString();
+  expect(await send()).toEqual(success({ result: "rejected", reason: "rate_limited", status: 429, retryAfter: 20 }));
+  service.retryAfter = new Date((NOW - 20) * 1000).toUTCString();
+  expect(await send()).toEqual(success({ result: "rejected", reason: "rate_limited", status: 429, retryAfter: 0 }));
+  // A header that is neither a number of seconds nor a date is no `Retry-After`.
+  service.retryAfter = "soon";
+  expect(await send()).toEqual(success({ result: "rejected", reason: "rate_limited", status: 429, retryAfter: null }));
   service.status = 503;
   service.retryAfter = null;
-  expect(await adapter.send(device("d1", "client"), PAYLOAD, options("alerts"))).toEqual(
-    success({ result: "rejected", reason: "error", status: 503, retryAfter: null }),
-  );
+  expect(await send()).toEqual(success({ result: "rejected", reason: "error", status: 503, retryAfter: null }));
   service.status = 410;
-  expect(await adapter.send(device("d1", "client"), PAYLOAD, options("alerts"))).toEqual(
-    success({ result: "rejected", reason: "unregistered", status: 410, retryAfter: null }),
-  );
+  expect(await send()).toEqual(success({ result: "rejected", reason: "unregistered", status: 410, retryAfter: null }));
 
   // A redirect is an answer like every other status, and the adapter sends no second request to the location.
   service.status = 301;
   service.location = "/other";
-  expect(await adapter.send(device("d1", "client"), PAYLOAD, options("alerts"))).toEqual(
-    success({ result: "rejected", reason: "rejected", status: 301, retryAfter: null }),
-  );
-  expect(service.requests.map((entry) => entry.path)).toEqual(["/e1", "/e1", "/e1", "/e1", "/e1", "/e1"]);
+  expect(await send()).toEqual(success({ result: "rejected", reason: "rejected", status: 301, retryAfter: null }));
+  const attempts = service.requests.length;
+  expect(attempts).toBe(9);
+  expect(service.requests.every((entry) => entry.path === "/e1")).toBe(true);
 
-  // The endpoint is checked again before each send: a host that resolves to a private address gets no request.
+  // The endpoint is checked again before each attempt: a host that resolves to a private address gets no request.
   addresses = ["127.0.0.1"];
   expect(await adapter.send(device("d1", "client"), PAYLOAD, options("alerts"))).toEqual(NO_ANSWER);
-  expect(service.requests).toHaveLength(6);
+  expect(service.requests).toHaveLength(attempts);
 
-  // A device whose token is no subscription gets no request either.
+  // A device whose token is no subscription gets the result `unknown` as well, without a request and without an
+  // error: a token that is no JSON subscription, a subscription without an endpoint and a subscription whose
+  // endpoint is no `https` address.
   addresses = [PUBLIC_ADDRESS];
-  const tokenless: DeviceRecord = { ...device("d1", "client"), token: null };
-  expect(await adapter.send(tokenless, PAYLOAD, options("alerts"))).toEqual(NO_ANSWER);
-  expect(service.requests).toHaveLength(6);
+  for (const token of [
+    null,
+    "not a subscription",
+    '{"endpoint": 5}',
+    subscriptionToken({ ...receiver.subscription, endpoint: `http://${HOST}/e1` }),
+  ]) {
+    const other: DeviceRecord = { ...device("d1", "client"), token };
+    expect(await adapter.send(other, PAYLOAD, options("alerts"))).toEqual(NO_ANSWER);
+  }
+  expect(service.requests).toHaveLength(attempts);
 });
 
 test("PSH-42: the payload before the encryption is at most 3993 bytes", async () => {
@@ -481,23 +492,35 @@ test("PSH-42: the payload before the encryption is at most 3993 bytes", async ()
   expect(await adapter.send(device("d1", "client"), payload, options(payload.topic))).toEqual(SENT);
   expect(await decrypt(requestAt(0).body)).toEqual(plain);
 
-  // The size is counted in bytes before the encryption. A payload of exactly 3993 bytes is encrypted,
-  // and one byte more is refused and sends no request.
-  const build = (text: string): PushPayload => ({ text, messageId: "m1", topic: "t".repeat(64), sequence: 1 });
-  const overhead = Buffer.byteLength(JSON.stringify(build("")), "utf8");
-  const largest = build("x".repeat(3993 - overhead));
+  // The size is counted in bytes before the encryption. A payload of exactly 3993 bytes is encrypted, and one byte
+  // more is refused and sends no request. The text is set on the payload itself, so that the wire form of the
+  // payload stays the form of the payload module.
+  const sized = (text: string): PushPayload => {
+    const payload = messageAlertPayload("m1", "t".repeat(64), 1, "x".repeat(128));
+    payload.text = text;
+    return payload;
+  };
+  const overhead = Buffer.byteLength(JSON.stringify(sized("")), "utf8");
+  const largest = sized("x".repeat(3993 - overhead));
   expect(Buffer.byteLength(JSON.stringify(largest), "utf8")).toBe(3993);
-  expect((await encryptPayload(largest, receiver.subscription)).ok).toBe(true);
+  const encryptedLargest = await encryptPayload(largest, receiver.subscription);
+  expect(encryptedLargest.ok).toBe(true);
+  expect(await payloadOf(Buffer.from(value(encryptedLargest)))).toEqual({
+    text: largest.text,
+    message_id: "m1",
+    topic: "t".repeat(64),
+    sequence: 1,
+  });
 
   const refused = failure("too_large", "The payload is larger than 3993 bytes.");
-  const tooLarge = build("x".repeat(3994 - overhead));
+  const tooLarge = sized("x".repeat(3994 - overhead));
   expect(Buffer.byteLength(JSON.stringify(tooLarge), "utf8")).toBe(3994);
   expect(await encryptPayload(tooLarge, receiver.subscription)).toEqual(refused);
   expect(await adapter.send(device("d1", "client"), tooLarge, options(tooLarge.topic))).toEqual(refused);
   expect(service.requests).toHaveLength(1);
 
   // A text whose characters take two bytes each is counted with its bytes.
-  const wide = build("é".repeat(3993 - overhead));
+  const wide = sized("é".repeat(3993 - overhead));
   expect(Buffer.byteLength(JSON.stringify(wide), "utf8")).toBeGreaterThan(3993);
   expect(await encryptPayload(wide, receiver.subscription)).toEqual(refused);
 
@@ -568,44 +591,30 @@ test("PSH-45: a request without an answer ends after 10 seconds", async () => {
   service.silent = false;
   expect(await adapter.send(device("d1", "client"), PAYLOAD, options("alerts"))).toEqual(SENT);
 
-  // The 10 seconds count from the last activity on the connection. An answer that sends a piece every 9 seconds
-  // for 27 seconds stays on its way, and an answer that sends no piece for 10 seconds ends with `unknown`.
-  jest.useFakeTimers();
-  try {
-    const active = slowBody();
-    const activeAdapter = createWebPushAdapter(config, slowService(active), clock, lookup);
-    let settled = false;
-    const running = activeAdapter.send(device("d1", "client"), PAYLOAD, options("alerts")).then((outcome) => {
-      settled = true;
-      return outcome;
-    });
-    await active.waiting();
-    for (let seconds = 0; seconds < 27; seconds += 9) {
-      jest.advanceTimersByTime(9_000);
-      expect(settled).toBe(false);
-      if (seconds < 18) {
-        active.send();
-        await active.waiting();
-      }
-    }
-    active.end();
-    expect(await running).toEqual(SENT);
+});
 
-    const stalled = slowBody();
-    const stalledAdapter = createWebPushAdapter(config, slowService(stalled), clock, lookup);
-    let ended = false;
-    const stuck = stalledAdapter.send(device("d1", "client"), PAYLOAD, options("alerts")).then((outcome) => {
-      ended = true;
-      return outcome;
-    });
-    await stalled.waiting();
-    jest.advanceTimersByTime(9_999);
-    expect(ended).toBe(false);
-    jest.advanceTimersByTime(1);
-    expect(await stuck).toEqual(NO_ANSWER);
-  } finally {
-    jest.useRealTimers();
-  }
+test("201 with a body that breaks off is sent", async () => {
+  // The test push service answers with status 201, sends one piece of the body and then destroys the connection.
+  service.answerBody = "broken";
+
+  // The status counts as soon as it is there: the adapter releases the body and never reads it, so the broken body
+  // does not turn the answer into a request without an answer.
+  expect(await adapter.send(device("d1", "client"), PAYLOAD, options("alerts"))).toEqual(SENT);
+  expect(service.requests).toHaveLength(1);
+  expect(await until(() => service.released)).toBe(true);
+});
+
+test("201 with a body that never ends is sent at once", async () => {
+  // The test push service answers with status 201 and a body that sends one byte every half second and never ends.
+  service.answerBody = "endless";
+  const started = Date.now();
+
+  // The adapter waits for the answer and not for the body: the result is there with the first byte of the body, long
+  // before the body ends, and the body is released.
+  expect(await adapter.send(device("d1", "client"), PAYLOAD, options("alerts"))).toEqual(SENT);
+  expect(Date.now() - started).toBeLessThan(3_000);
+  expect(service.requests).toHaveLength(1);
+  expect(await until(() => service.released)).toBe(true);
 });
 
 test("PSH-46: the Topic header is the topic", async () => {
