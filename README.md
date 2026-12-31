@@ -15,12 +15,12 @@ The gateway reads its settings from environment variables. These settings are re
 | --- | --- |
 | `DATA_DIR` | The directory of the data of the gateway. It is created when it does not exist. |
 | `DATA_KEY_FILE` | A file of mode `0600` that holds the base64url of the key that seals the device tokens. |
-| `VAPID_SUBJECT`, `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY_FILE` | The VAPID key pair of Web Push. They are not required when `PUSH_ADAPTERS` is set to a list without `webpush`. |
 
 A start that lacks a required setting, or that has a setting that is not valid, writes one line that names each setting and stops with the exit code 1.
 
 Every other setting is optional and has a default. `src/config.ts` lists them all: `PORT` (8080), the token issuer (`OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_SCOPE`), `ORIGIN_ALLOWLIST`, `PUBLISH_POLICY`, `OPERATOR_KEYS`, `PUBLIC_ORIGIN` and the limits of the gateway. A few of them decide what the gateway accepts:
 
+- Web Push needs `VAPID_SUBJECT`, `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY_FILE`, all three or none. Without them the gateway starts, writes the warning `push_disabled` and sends no push notification. If `PUSH_ADAPTERS` names `webpush`, the start fails without them.
 - No session opens until `OIDC_ISSUER`, `OIDC_AUDIENCE` and `OIDC_SCOPE` are set.
 - A session that carries an `Origin` header needs that origin in `ORIGIN_ALLOWLIST`.
 - A service can publish only when a rule of `PUBLISH_POLICY` permits it.
