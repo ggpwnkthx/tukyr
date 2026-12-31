@@ -83,7 +83,7 @@ import type { FrameHandler } from "../session/frames.ts";
 import type { Session } from "../session/handshake.ts";
 import type { RecordStore } from "../store/records.ts";
 import type { EventLog } from "./events.ts";
-import { withGroupLock, type GroupRecord, type GroupStore } from "./groups.ts";
+import { isGroupMember, withGroupLock, type GroupRecord, type GroupStore } from "./groups.ts";
 
 /** The kind of the record of an application message in the record store. */
 const RECORD_KIND = "application-message";
@@ -125,7 +125,7 @@ export async function checkApplicationMessage(
   if (epoch !== record.epoch) {
     return failure("conflict", "The epoch of the message is not the epoch of the group.");
   }
-  if (!record.members.includes(session.member)) {
+  if (!isGroupMember(record, session)) {
     return failure("forbidden", "The sender is not a member of the group.");
   }
   if (message.length > maxChars) {

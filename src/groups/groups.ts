@@ -215,6 +215,30 @@ export function withGroupLock<T>(id: string, run: () => Promise<Outcome<T>>): Pr
 }
 
 /**
+ * Tells whether the member of a session is a member of a group.
+ *
+ * The record of a group holds the bare names of its members: the device
+ * identifier of a client device, or `service:<account>` for a service. A
+ * device identifier is not secret, and another account can hold it after the
+ * device was removed or taken over, so the name alone does not make the
+ * session a member: the account of the session must fit the group as well.
+ *
+ * The session is a member only if the record holds its member and
+ *
+ * - the member is the device identifier of a client device: the accounts of
+ *   the group hold the account of the session;
+ * - the member is the service of the session, `service:<account>`: the
+ *   service of the group is the account of the session.
+ *
+ * A session without an account or without a member is a member of no group.
+ */
+export function isGroupMember(record: GroupRecord, session: Session): boolean {
+  if (!record.members.includes(session.member)) return false;
+  if (session.member === `${SERVICE_MEMBER}${session.account}`) return record.service === session.account;
+  return record.accounts.includes(session.account);
+}
+
+/**
  * Marks a group as broken and gives its record.
  *
  * A member can find that a commit that the gateway accepted is not valid, and
