@@ -9,11 +9,18 @@
  * finishes the requests that are in flight and then every open session is
  * closed with code 1012. `trackOpenSessions` wraps a session registry, so
  * that the stop can read every open session of the registry.
+ *
+ * The file is the entry point of the process as well: `bun run src/main.ts`
+ * starts the gateway with `startGateway` of `src/gateway.ts` and the
+ * environment of the process, writes the lines of the log with `logEvent`,
+ * and stops the gateway on `SIGTERM` and on `SIGINT`.
  */
 
 import type { Config } from "./config.ts";
+import { startGateway } from "./gateway.ts";
 import { problem, type Readiness } from "./http/answers.ts";
 import type { Router } from "./http/router.ts";
+import { logEvent } from "./logger.ts";
 import { failure, success, unknown, type Outcome } from "./result.ts";
 import type { Session } from "./session/handshake.ts";
 import type { SessionRegistry } from "./session/registry.ts";
@@ -162,4 +169,52 @@ export function createServer(
       await current.stop();
     },
   };
+}
+
+/**
+ * The entry point of the process.
+ *
+ * A start that fails writes the message of its failure to the log and stops
+ * the process with the exit code 1. The message of `loadConfig` names each
+ * setting that is missing or not valid (GTW-3).
+ *
+ * The first stop signal stops the gateway in order: the server accepts no
+ * new request, the requests that are in flight are finished, and then every
+ * session is closed with code 1012. The process ends with the exit code 0
+ * when the stop is done. A second signal while the stop runs is ignored.
+ *
+ * No line of the log holds the configuration or a part of it.
+ */
+async function run(): Promise<void> {
+  const started = await startGateway(process.env);
+  if (!started.ok) {
+    const failed = started.kind === "failure" ? { reason: started.reason, detail: started.message } : { reason: "unknown", detail: started.cause };
+    logEvent("error", "gateway_start_failed", failed);
+    process.exit(1);
+  }
+  const gateway = started.value;
+  logEvent("info", "gateway_started", { port: gateway.port });
+
+  let stopping = false;
+  const stop = (signal: string): void => {
+    if (stopping) return;
+    stopping = true;
+    logEvent("info", "gateway_stopping", { signal });
+    gateway
+      .stop()
+      .then(() => {
+        logEvent("info", "gateway_stopped", { signal });
+        process.exit(0);
+      })
+      .catch((error: unknown) => {
+        logEvent("error", "gateway_stop_failed", { signal, reason: error instanceof Error ? error.message : String(error) });
+        process.exit(1);
+      });
+  };
+  process.on("SIGTERM", () => stop("SIGTERM"));
+  process.on("SIGINT", () => stop("SIGINT"));
+}
+
+if (import.meta.main) {
+  await run();
 }

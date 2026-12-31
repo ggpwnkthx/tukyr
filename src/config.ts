@@ -38,6 +38,26 @@ export interface Config {
   dataDir: string;
   port: number;
   originAllowlist: string[];
+  /**
+   * The origin at which the gateway is reached, for example
+   * `https://gateway.example`, or the empty text when the setting
+   * `PUBLIC_ORIGIN` is absent.
+   *
+   * The gateway listens without TLS of its own, and the modules of the
+   * sessions, of the files of the web app and of the proofs of possession
+   * demand an `https` address: they refuse a session whose request is not
+   * encrypted, they answer 400 to a request of the web app whose URL is
+   * `http`, and a proof of possession is valid for the URL of its request
+   * only. The composition builds the request that a module sees with this
+   * origin, so that a module sees the address that the client used.
+   *
+   * The setting is for a deployment in which a proxy in front of the gateway
+   * ends TLS: the operator is responsible for the encryption in front of the
+   * gateway when it is set, because the gateway cannot check that the
+   * connection to the proxy is encrypted. The gateway reads no forwarded
+   * header (`X-Forwarded-Proto` is not read, SES-3 is deferred).
+   */
+  publicOrigin: string;
   // The token issuer.
   oidcIssuer: string;
   oidcAudience: string;
@@ -90,6 +110,19 @@ export interface Config {
 
 const DEFAULT_PORT = 8080;
 const DEFAULT_TOKEN_MAX_LIFETIME_SECONDS = 3600;
+
+/**
+ * The largest number of seconds a setting may hold when its value becomes the
+ * delay of a timer of the runtime: `setTimeout` takes at most 2147483647
+ * milliseconds, and it fires at once above that.
+ *
+ * The settings whose value becomes a timer are `AUTHENTICATE_TIMEOUT_SECONDS`
+ * (the timer of the first frame of a session), `PUSH_RETRY_DELAYS_SECONDS`
+ * (the waits between two attempts of a push notification) and
+ * `WEBPUSH_INACTIVITY_SECONDS` (the end of a request to a push service that
+ * sends no answer).
+ */
+const MAX_TIMER_SECONDS = 2_147_483;
 
 /*
  * The defaults of the limits. A module that takes a limit through a parameter
@@ -232,6 +265,7 @@ export function loadConfig(env: Record<string, string | undefined>): Outcome<Con
   const dataDir = required(env, "DATA_DIR", invalid);
   const port = integer(env, "PORT", DEFAULT_PORT, 0, 65535, invalid);
   const originAllowlist = list(env, "ORIGIN_ALLOWLIST", parseOrigin, invalid);
+  const publicOrigin = optionalOrigin(env, "PUBLIC_ORIGIN", invalid);
   const oidcIssuer = optionalUrl(env, "OIDC_ISSUER", invalid);
   const oidcAudience = text(env, "OIDC_AUDIENCE");
   const oidcScope = text(env, "OIDC_SCOPE");
@@ -269,7 +303,7 @@ export function loadConfig(env: Record<string, string | undefined>): Outcome<Con
   const sessionFramesPerMinute = integer(env, "SESSION_FRAMES_PER_MINUTE", DEFAULT_SESSION_FRAMES_PER_MINUTE, 1, Number.MAX_SAFE_INTEGER, invalid);
   const sessionMaxFrameBytes = integer(env, "SESSION_MAX_FRAME_BYTES", DEFAULT_SESSION_MAX_FRAME_BYTES, 1, Number.MAX_SAFE_INTEGER, invalid);
   const sessionMaxUnsentBytes = integer(env, "SESSION_MAX_UNSENT_BYTES", DEFAULT_SESSION_MAX_UNSENT_BYTES, 1, Number.MAX_SAFE_INTEGER, invalid);
-  const authenticateTimeoutSeconds = integer(env, "AUTHENTICATE_TIMEOUT_SECONDS", DEFAULT_AUTHENTICATE_TIMEOUT_SECONDS, 1, Number.MAX_SAFE_INTEGER, invalid);
+  const authenticateTimeoutSeconds = integer(env, "AUTHENTICATE_TIMEOUT_SECONDS", DEFAULT_AUTHENTICATE_TIMEOUT_SECONDS, 1, MAX_TIMER_SECONDS, invalid);
   const heartbeatIntervalSeconds = integer(env, "HEARTBEAT_INTERVAL_SECONDS", DEFAULT_HEARTBEAT_INTERVAL_SECONDS, 1, Number.MAX_SAFE_INTEGER, invalid);
   const heartbeatTimeoutSeconds = integer(env, "HEARTBEAT_TIMEOUT_SECONDS", DEFAULT_HEARTBEAT_TIMEOUT_SECONDS, 1, Number.MAX_SAFE_INTEGER, invalid);
   const issuerKeysRefreshIntervalSeconds = integer(
@@ -309,11 +343,11 @@ export function loadConfig(env: Record<string, string | undefined>): Outcome<Con
     "PUSH_RETRY_DELAYS_SECONDS",
     DEFAULT_PUSH_RETRY_DELAYS_SECONDS,
     1,
-    Number.MAX_SAFE_INTEGER,
+    MAX_TIMER_SECONDS,
     invalid,
   );
   const webpushMaxPayloadBytes = integer(env, "WEBPUSH_MAX_PAYLOAD_BYTES", DEFAULT_WEBPUSH_MAX_PAYLOAD_BYTES, 1, WEBPUSH_MAX_PAYLOAD_BYTES, invalid);
-  const webpushInactivitySeconds = integer(env, "WEBPUSH_INACTIVITY_SECONDS", DEFAULT_WEBPUSH_INACTIVITY_SECONDS, 1, Number.MAX_SAFE_INTEGER, invalid);
+  const webpushInactivitySeconds = integer(env, "WEBPUSH_INACTIVITY_SECONDS", DEFAULT_WEBPUSH_INACTIVITY_SECONDS, 1, MAX_TIMER_SECONDS, invalid);
   const vapidLifetimeSeconds = integer(env, "VAPID_LIFETIME_SECONDS", DEFAULT_VAPID_LIFETIME_SECONDS, 1, VAPID_LIFETIME_SECONDS, invalid);
 
   // A secret file that cannot be read makes its setting invalid, and a secret
@@ -336,6 +370,27 @@ export function loadConfig(env: Record<string, string | undefined>): Outcome<Con
   const oidcClientSecret = secret("OIDC_CLIENT_SECRET_FILE", oidcClientSecretFile);
   const dataKey = secret("DATA_KEY_FILE", dataKeyFile);
   const vapidPrivateKey = secret("VAPID_PRIVATE_KEY_FILE", vapidPrivateKeyFile);
+
+  // A session must answer a heartbeat before the next one reaches it: a
+  // timeout that is not larger than the interval closes the session between
+  // two heartbeat frames. The setting that must be larger is named.
+  if (
+    !invalid.includes("HEARTBEAT_INTERVAL_SECONDS") &&
+    !invalid.includes("HEARTBEAT_TIMEOUT_SECONDS") &&
+    heartbeatTimeoutSeconds <= heartbeatIntervalSeconds
+  ) {
+    invalid.push("HEARTBEAT_TIMEOUT_SECONDS");
+  }
+  // The lifetime of a message on a topic without settings cannot be longer
+  // than the largest lifetime of a topic. The setting that must not be above
+  // the other is named.
+  if (
+    !invalid.includes("MESSAGE_DEFAULT_TTL_SECONDS") &&
+    !invalid.includes("MESSAGE_MAX_TTL_SECONDS") &&
+    messageDefaultTtlSeconds > messageMaxTtlSeconds
+  ) {
+    invalid.push("MESSAGE_DEFAULT_TTL_SECONDS");
+  }
 
   // The VAPID settings are valid only together (PSH-48): a setting that is
   // given without the others names the settings that are missing. A gateway
@@ -369,6 +424,7 @@ export function loadConfig(env: Record<string, string | undefined>): Outcome<Con
     dataDir,
     port,
     originAllowlist,
+    publicOrigin,
     oidcIssuer,
     oidcAudience,
     oidcScope,
@@ -600,6 +656,33 @@ function parseUrl(entry: string): URL | null {
   if (url.protocol !== "https:" && url.protocol !== "http:") return null;
   if (url.username !== "" || url.password !== "") return null;
   return url;
+}
+
+/**
+ * The `https` origin of a text, or `null` if the text is not an `https`
+ * address whose path is `/` and that has no query and no fragment.
+ *
+ * The composition uses this function for the public origin that a caller
+ * passes to `startGateway` as well, so that the option and the setting
+ * `PUBLIC_ORIGIN` are checked by the same rule.
+ */
+export function httpsOrigin(value: string): string | null {
+  const url = parseUrl(value);
+  if (url === null || url.protocol !== "https:") return null;
+  if (url.pathname !== "/" || url.search !== "" || url.hash !== "") return null;
+  return url.origin;
+}
+
+/** An optional setting that is an `https` origin, or the empty text when the setting is absent. */
+function optionalOrigin(env: Record<string, string | undefined>, name: string, invalid: string[]): string {
+  const value = present(env, name);
+  if (value === undefined) return "";
+  const origin = httpsOrigin(value);
+  if (origin === null) {
+    invalid.push(name);
+    return "";
+  }
+  return origin;
 }
 
 /** An origin is the scheme, the host and the port of an `http` or `https` address, without a path. */
