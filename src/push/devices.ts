@@ -7,6 +7,15 @@
  * keys `device_id`, `platform` and `token`, and a client device also sends the
  * key `key_packages`.
  *
+ * A device that the account does not hold yet has no connection token: it
+ * registers with a registration token, which the token exchange mints for the
+ * device it names (`src/auth/registration.ts`). This route is the only route
+ * that accepts a registration token, and a registration token is good for the
+ * device it names alone: a registration whose device identifier is not the
+ * `device_id` of the token gets status 403 before anything is written, so that
+ * it cannot take a device of another account over either. The removal of a
+ * device takes a connection token alone.
+ *
  * The account of a registration is the subject of the connection token. A
  * registration with a new device identifier creates the device and answers
  * with status 201, and a registration with a device identifier that the
@@ -93,6 +102,7 @@
  */
 
 import type { ProofCheck } from "../auth/dpop.ts";
+import type { RegistrationChecks } from "../auth/registration.ts";
 import type { TokenCheck } from "../auth/tokens.ts";
 import type { Config } from "../config.ts";
 import { problem } from "../http/answers.ts";
@@ -160,6 +170,12 @@ const DEVICE_RECORD_KIND = "device";
  * device of another account with the same token closes the open sessions of
  * the removed device when it gets the registry, and a caller without a
  * registry closes no session. The header comment of this module tells why.
+ *
+ * `registrationChecks` holds the checks of a registration token. A caller
+ * without them takes a connection token alone, as before. With them, a request
+ * whose token is no connection token is checked as a registration token: the
+ * device identifier of the registration must be the `device_id` of the token,
+ * or the request gets status 403 and nothing is written.
  */
 export function registerDevice(
   router: Router,
@@ -170,18 +186,40 @@ export function registerDevice(
   records: RecordStore,
   lookup?: DnsLookup,
   registry?: SessionRegistry,
+  registrationChecks?: RegistrationChecks,
 ): void {
   router.add("POST", "/v1/devices", async (request) => {
-    const claims = await check(request);
-    if (!claims.ok) return problem(401, "Unauthorized", "The request has no valid connection token.");
-    const possession = await proof(request);
-    if (!possession.ok) return problem(401, "Unauthorized", "The request has no valid proof of possession.");
+    // The connection token of the request is checked as before. A request that
+    // has none may carry a registration token, which names its device.
+    const connection = await check(request);
+    let account: string;
+    let named: string | null = null;
+    if (connection.ok) {
+      const possession = await proof(request);
+      if (!possession.ok) return problem(401, "Unauthorized", "The request has no valid proof of possession.");
+      account = connection.value.subject;
+    } else {
+      if (registrationChecks === undefined) return problem(401, "Unauthorized", "The request has no valid connection token.");
+      const claims = await registrationChecks.token(request, connection);
+      if (!claims.ok) return problem(401, "Unauthorized", "The request has no valid connection token.");
+      const possession = await registrationChecks.proof(request, claims.value);
+      if (!possession.ok) return problem(401, "Unauthorized", "The request has no valid proof of possession.");
+      account = claims.value.subject;
+      named = claims.value.deviceId;
+    }
 
     const parsed = parseRegistration(await request.text());
     if (parsed.kind !== "success") {
       return problem(400, "Bad Request", parsed.kind === "failure" ? parsed.message : parsed.cause);
     }
     const registration = parsed.value;
+
+    // A registration token is good for the device it names alone. The check
+    // comes before the first write, so a registration of another device takes
+    // no device over.
+    if (named !== null && registration.deviceId !== named) {
+      return problem(403, "Forbidden", "The device identifier of the registration is not the device of the registration token.");
+    }
 
     // A tokenless device receives no push notification, so its platform needs
     // no adapter.
@@ -211,7 +249,6 @@ export function registerDevice(
       token = subscriptionToken(subscription.value);
     }
 
-    const account = claims.value.subject;
     // The registrations of one device identifier take their turn, whatever
     // route they use, so that two requests of two accounts for one identifier
     // cannot both pass the check.

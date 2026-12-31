@@ -63,6 +63,13 @@
  * credential, which is `verifyOperatorRequest` bound to the configuration,
  * to the clock and to one set of nonces.
  *
+ * The route of the registration of a device gets, beside those checks, the
+ * checks of a registration token (`createRegistrationChecks`) when the
+ * gateway has a token exchange: a request whose token is no connection token
+ * may carry a registration token of the key of the gateway, which is good for
+ * the device it names alone. No other route takes a registration token, and a
+ * gateway without a token exchange has no registration token.
+ *
  * ## The live session
  *
  * The route `GET /v1/connect` of `sessionRoutes` answers the handshake of a
@@ -141,6 +148,7 @@ import { createIssuerKeys, type IssuerKeys } from "./auth/issuer.ts";
 import { createGatewayKey, type GatewayKey } from "./auth/minted.ts";
 import type { ExchangeIssuerKeys } from "./auth/pair.ts";
 import { verifyOperatorRequest } from "./auth/operator.ts";
+import { createRegistrationChecks } from "./auth/registration.ts";
 import { createRevokedCheck } from "./auth/revoked.ts";
 import { createTokenCheck, type TokenCheck } from "./auth/tokens.ts";
 import { systemClock, type Clock } from "./clock.ts";
@@ -876,7 +884,10 @@ async function createExchange(
 function registerRoutes(router: Router, parts: RouteParts): void {
   const { config, clock, fetchFn, lookup, webAppDir, stores, checks, keys, registry, revocations, signin, signinKeys, publishStores, publisher } = parts;
 
-  registerDevice(router, stores.devices, checks.revoked, checks.proof, config, stores.dropping, lookup, registry);
+  // A registration token exists only with the token exchange, whose key signs it.
+  const registrationChecks =
+    parts.exchangeKey === null ? undefined : createRegistrationChecks(keys, config, clock, revocations);
+  registerDevice(router, stores.devices, checks.revoked, checks.proof, config, stores.dropping, lookup, registry, registrationChecks);
   removeDevice(router, stores.devices, checks.revoked, checks.proof, registry, stores.dropping);
   serviceKeyPackages(router, stores.pool, checks.bound, checks.plain, config.maxAvailableKeyPackages);
   keyPackageRoutes(router, stores.pool, checks.bound);
