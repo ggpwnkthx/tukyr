@@ -1,0 +1,18 @@
+{
+  "name": "tukyr",
+  "version": "0.1.0",
+  "description": "Tukyr messaging gateway: one TypeScript process on the Bun runtime.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "start": "bun run src/main.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "check": "bun run typecheck && bun run test"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "typescript": "^5.9.3"
+  }
+}
