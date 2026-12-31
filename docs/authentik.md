@@ -87,7 +87,7 @@ The names are those of the administration interface of authentik; check them in 
 | Encryption key | None. | The gateway cannot read an encrypted ID token. |
 | Scopes | The scope mappings of section 3.3. | The gateway needs the scope `tukyr`, the binding and, for a service, a refresh token. |
 | Subject mode | A readable and stable mode, the same for every provider. | Section 3.4. |
-| Access token validity | 30 minutes, which is at most `TOKEN_MAX_LIFETIME_SECONDS` of the gateway (3600 seconds by default). | The gateway refuses an access token whose lifetime is longer. A service exchanges a fresh pair about every half hour. |
+| Access token validity | 30 minutes, which is a recommendation and is at most `TOKEN_MAX_LIFETIME_SECONDS` of the gateway (3600 seconds by default). The default of authentik is one hour (`hours=1`), which equals the default of `TOKEN_MAX_LIFETIME_SECONDS`. | The gateway refuses an access token whose lifetime is longer. A service exchanges a fresh pair about every half hour. |
 | Refresh token validity | The time after which a service needs a new bootstrap. | Section 3.5. |
 | Redirect URI | `https://gateway.example/auth/callback`, for the provider of the web sign-in. | The gateway receives the code of the sign-in at this address. |
 
