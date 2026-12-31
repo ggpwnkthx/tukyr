@@ -10,7 +10,9 @@
  * ## The request
  *
  * - The header `Authorization` carries the access token after the scheme
- *   `DPoP`.
+ *   `DPoP`. The exchange takes the access token there and nowhere else: a
+ *   header that is absent, that names another scheme or that carries a bare
+ *   token carries no access token of the exchange.
  * - The header `DPoP` carries the signature proof: an ordinary proof of
  *   possession (`dpop+jwt`) that the Ed25519 signature key of the member
  *   signs for this request.
@@ -26,8 +28,12 @@
  * The exchange stops at the first failed check and answers with the reason of
  * that check:
  *
- * 1. the request is an exchange request: the `Authorization` header names the
- *    access token after the scheme `DPoP`, and the body has the keys above,
+ * 1. the body has the keys above, or the request is an invalid exchange
+ *    request. Then the access token is read: it is the token of the
+ *    `Authorization` header after the scheme `DPoP`, whatever the case of the
+ *    scheme. A header that is absent, that names another scheme or that
+ *    carries a bare token gives no access token, and that is an invalid
+ *    access token,
  * 2. the token pair is checked against the listed issuer of the access token
  *    (`verifyTokenPair`): the access token, the ID token, the `cnf` claim of
  *    the ID token, the `jti` of both tokens and the `sub` of both tokens. An
@@ -57,8 +63,8 @@
  *
  * | Status | Title | Reason |
  * | --- | --- | --- |
- * | 400 | `Invalid exchange request` | the request is not an exchange request |
- * | 401 | `Invalid access token` | the access token, or its issuer, is not valid for the exchange |
+ * | 400 | `Invalid exchange request` | the body is not a JSON object with exactly the keys `id_token` and `binding_proof` and optionally `device_id` |
+ * | 401 | `Invalid access token` | the access token is absent, is not carried after the scheme `DPoP`, or is not valid for the exchange |
  * | 401 | `Invalid ID token` | the ID token is not valid for the issuer of the access token |
  * | 401 | `Unbound token` | the ID token has no `cnf` claim |
  * | 401 | `Unsupported binding key` | the `cnf` claim holds no key that the gateway accepts |
@@ -106,11 +112,8 @@ export interface ExchangeParts {
   revocations: RevocationStore;
 }
 
-/** An exchange request whose form is valid. */
-interface ExchangeRequest {
-  accessToken: string;
-  /** The signature proof of the `DPoP` header, or `null` if the header is absent. */
-  signatureProof: string | null;
+/** The body of an exchange request whose form is valid. */
+interface ExchangeBody {
   idToken: string;
   bindingProof: string;
   /** The device of the request, or `null` for the request of a service. */
@@ -123,7 +126,13 @@ const EXCHANGE_PATH = "/v1/token";
 /** The seconds of the window of the limit of the exchange requests of an account. */
 const WINDOW_SECONDS = 60;
 
-/** The `Authorization` header of an exchange request: the scheme `DPoP` and the access token. */
+/**
+ * The `Authorization` header of an exchange request: the scheme `DPoP` and
+ * the access token. The scheme of an `Authorization` header is compared
+ * without the case of its letters. The checks that the other routes share
+ * read their token after the scheme `Bearer` or `DPoP` or alone, and they
+ * stay as they are.
+ */
 const AUTHORIZATION = /^DPoP[ \t]+([^\s]+)$/i;
 
 /** The keys of the body of an exchange request. */
@@ -150,7 +159,8 @@ const REFUSALS = {
 type Refusal = keyof typeof REFUSALS;
 
 const MESSAGES = {
-  request: "The request is not an exchange request: the Authorization header must carry the access token after the scheme DPoP, and the body must be a JSON object with exactly the keys id_token and binding_proof and optionally device_id.",
+  request: "The body of the request is not a JSON object with exactly the keys id_token and binding_proof and optionally device_id.",
+  no_access_token: "The request carries no access token after the scheme DPoP.",
   own_token: "A connection token of the gateway is not a token of an issuer of the exchange.",
   revoked: "The account of the token pair is revoked.",
   device: "The device is not a client device of the account of the token pair.",
@@ -171,9 +181,14 @@ export function tokenExchangeRoute(router: Router, parts: ExchangeParts): void {
   const rateLimited = `The account exceeds ${config.tokenExchangeRequestsPerMinute} token exchange requests per minute.`;
 
   router.add("POST", EXCHANGE_PATH, async (request: Request): Promise<Response> => {
-    const read = await readRequest(request);
-    if (!read.ok) return refused("request", read);
-    const { accessToken, signatureProof, idToken, bindingProof, deviceId } = read.value;
+    const body = await readBody(request);
+    if (!body.ok) return refused("request", body);
+    const { idToken, bindingProof, deviceId } = body.value;
+
+    const accessToken = readAccessToken(request);
+    if (typeof accessToken !== "string") return refused("access_token", accessToken);
+    // The signature proof of the `DPoP` header, or `null` if the header is absent.
+    const signatureProof = request.headers.get("dpop");
 
     // The issuer of the access token is read before its signature is checked.
     // A token of the gateway itself is refused here, whatever it claims.
@@ -227,19 +242,14 @@ export function tokenExchangeRoute(router: Router, parts: ExchangeParts): void {
 }
 
 /**
- * Reads the exchange request: the access token of the `Authorization` header,
- * the signature proof of the `DPoP` header and the body.
+ * Reads the body of an exchange request.
  *
  * The body must be a JSON object whose keys are `id_token`, `binding_proof`
- * and optionally `device_id`. The two tokens and the binding proof must be
+ * and optionally `device_id`. The ID token and the binding proof must be
  * strings, and `device_id` must be a string that is not empty, or `null`.
  * Everything else is the failure `request`.
  */
-async function readRequest(request: Request): Promise<Outcome<ExchangeRequest>> {
-  const header = request.headers.get("authorization");
-  const accessToken = header === null ? undefined : AUTHORIZATION.exec(header.trim())?.[1];
-  if (accessToken === undefined) return requestFailure();
-
+async function readBody(request: Request): Promise<Outcome<ExchangeBody>> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(await request.text());
@@ -253,13 +263,21 @@ async function readRequest(request: Request): Promise<Outcome<ExchangeRequest>> 
   if (typeof idToken !== "string" || typeof bindingProof !== "string") return requestFailure();
   if (deviceId !== undefined && deviceId !== null && (typeof deviceId !== "string" || deviceId === "")) return requestFailure();
 
-  return success({
-    accessToken,
-    signatureProof: request.headers.get("dpop"),
-    idToken,
-    bindingProof,
-    deviceId: typeof deviceId === "string" ? deviceId : null,
-  });
+  return success({ idToken, bindingProof, deviceId: typeof deviceId === "string" ? deviceId : null });
+}
+
+/**
+ * Reads the access token of an exchange request: the token of the
+ * `Authorization` header after the scheme `DPoP`.
+ *
+ * A header that is absent, that names another scheme or that carries no token
+ * after the scheme gives the failure `access_token`.
+ */
+function readAccessToken(request: Request): string | Failure {
+  const header = request.headers.get("authorization");
+  const accessToken = header === null ? undefined : AUTHORIZATION.exec(header.trim())?.[1];
+  if (accessToken === undefined) return failure("access_token", MESSAGES.no_access_token);
+  return accessToken;
 }
 
 /**

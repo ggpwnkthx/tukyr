@@ -652,12 +652,32 @@ describe("the token exchange", () => {
       }
     });
 
-    test("an Authorization header without the scheme DPoP is refused with 400", async () => {
+    test("an Authorization header without the scheme DPoP gives 401 Invalid access token", async () => {
       const h = await harness();
       const { bound, member, pair } = await memberOf(h);
 
-      for (const authorization of [null, `Bearer ${pair.accessToken}`, pair.accessToken, "DPoP", `Basic ${pair.accessToken}`]) {
-        await expectProblem(await h.exchange({ pair, bound, member, authorization }), 400, "Invalid exchange request");
+      // No header, another scheme, a bare token and a scheme without a token.
+      for (const authorization of [null, `Bearer ${pair.accessToken}`, pair.accessToken, "DPoP", `Basic ${pair.accessToken}`, `DPoP ${pair.accessToken} extra`]) {
+        const detail = await expectProblem(await h.exchange({ pair, bound, member, authorization }), 401, "Invalid access token");
+        expect(detail).toBe("The request carries no access token after the scheme DPoP.");
+      }
+      // The header is checked after the form of the body: a body that is not an exchange body is refused first.
+      await expectProblem(await h.exchange({ pair, bound, member, authorization: null, body: "not json" }), 400, "Invalid exchange request");
+      await expectProblem(await h.exchange({ pair, bound, member, authorization: `Bearer ${pair.accessToken}`, body: JSON.stringify({ id_token: "a" }) }), 400, "Invalid exchange request");
+      // The header is checked before the token pair: a request without an access token is refused as such, whatever its tokens.
+      const brokenPair = { accessToken: withChangedSignature(pair.accessToken), idToken: pair.idToken };
+      const detail = await expectProblem(await h.exchange({ pair: brokenPair, bound, member, authorization: null }), 401, "Invalid access token");
+      expect(detail).toBe("The request carries no access token after the scheme DPoP.");
+    });
+
+    test("the scheme DPoP is compared without the case of its letters", async () => {
+      const h = await harness();
+      await devices(h);
+      const { bound, member, pair } = await memberOf(h);
+
+      for (const scheme of ["DPoP", "dpop", "DpOp"]) {
+        const { token } = await minted(await h.exchange({ pair, bound, member, deviceId: "d1", authorization: `${scheme} ${pair.accessToken}` }));
+        expect(partOf(token, 1).sub).toBe("a1");
       }
     });
 
