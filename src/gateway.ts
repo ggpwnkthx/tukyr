@@ -162,6 +162,7 @@ import { commitInvalidHandler, createGroupSync, syncingDevices, syncingRouter, t
 import { problem, readiness, type Readiness } from "./http/answers.ts";
 import { createRouter, type Handler, type Router } from "./http/router.ts";
 import { inviteRoutes, openInviteStore, type InviteStore } from "./invites/invites.ts";
+import { redemptionRoutes } from "./invites/redemptions.ts";
 import { logEvent } from "./logger.ts";
 import { stopGateway, trackOpenSessions } from "./main.ts";
 import { deliverPendingEvents, receiptHandler, type DeliveryLimits } from "./messaging/delivery.ts";
@@ -910,6 +911,7 @@ function registerRoutes(router: Router, parts: RouteParts): void {
   keyPackageRoutes(router, stores.pool, checks.bound);
   grantRoutes(router, stores.grants, checks.bound, checks.operator);
   inviteRoutes(router, stores.invites, checks.bound, clock);
+  redemptionRoutes(router, stores.invites, stores.grants, checks.bound, clock);
   topicRoutes(router, stores.topics, checks.bound, checks.operator, config.messageMaxTtlSeconds);
   revocationRoutes(router, revocations, config, clock);
   // The alerts of a publish request over HTTP deliver the pending events that it wrote, and then request the push notifications.
