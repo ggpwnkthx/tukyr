@@ -7,14 +7,32 @@
  * 1. the gateway has a configured token issuer,
  * 2. the token has three base64url parts, and its header is a JSON object,
  * 3. the type of the header is `at+jwt`,
- * 4. the algorithm of the header is one of `OIDC_ALGORITHMS`,
- * 5. the signature is valid for the key of the `kid` of the header,
+ * 4. the algorithm of the header is permitted for the key that the `kid` names,
+ * 5. the signature is valid for that key,
  * 6. the payload is a JSON object with a subject and whole seconds for `iat` and `exp`,
- * 7. the issuer and the audience are the configured ones,
+ * 7. the issuer and the audience are the expected ones,
  * 8. the scope contains the configured scope,
  * 9. the lifetime `exp` minus `iat` is not longer than `TOKEN_MAX_LIFETIME_SECONDS`,
  * 10. the time of the clock is not before `nbf` (or `iat`, if the token has no `nbf`) and before `exp`,
  * 11. the `cnf` claim holds a `jkt`.
+ *
+ * A token has two possible key sources. A token whose `kid` is the identifier
+ * of the key of the gateway, the member `own` of `IssuerKeys`, is checked with
+ * that key alone: its algorithm must be `EdDSA`, whatever `OIDC_ALGORITHMS`
+ * permits, and its issuer must be the issuer of that key. Every other token is
+ * checked with the keys of the token issuer, with the algorithms of
+ * `OIDC_ALGORITHMS` and with the configured issuer. The two sources stay
+ * apart: a token of the issuer that claims the issuer of the gateway key is
+ * refused because the key of the gateway did not sign it, and a token of the
+ * gateway key that claims the configured issuer is refused because it does not
+ * name the issuer of that key. A gateway without a token issuer refuses every
+ * token, whatever its content.
+ *
+ * `readSignedToken` holds the steps 2 to 10 for a signed token of any type. It
+ * takes the type, the algorithms, the issuer, the audience, the scope and the
+ * maximum lifetime from its rules, and it reads no `cnf` claim. `verifyToken`
+ * uses it for both key sources, and the token exchange uses it to read the
+ * tokens of an issuer.
  *
  * The payload is read only after the signature is checked, so that no claim of
  * an unsigned token is interpreted. The check keeps no token, no claim and no
@@ -46,6 +64,9 @@ export type TokenCheck = (request: Request) => Promise<Outcome<TokenClaims>>;
 
 /** The type of a connection token in its header. */
 const TOKEN_TYPE = "at+jwt";
+
+/** The algorithm of the key of the gateway, the only algorithm of a token that this key signed. */
+const GATEWAY_ALGORITHM = "EdDSA";
 
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
 
@@ -84,21 +105,64 @@ const ALGORITHMS = new Map<string, webcrypto.Algorithm | webcrypto.RsaPssParams 
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
-/**
- * Checks a connection token and gives its claims.
- *
- * The result is a failure with one of the reasons of `MESSAGES`, or the
- * failure of the issuer keys if their metadata cannot be read.
- */
-export async function verifyToken(
-  token: string,
-  config: Config,
-  keys: IssuerKeys,
-  clock: Clock,
-): Promise<Outcome<TokenClaims>> {
-  // A gateway without a token issuer refuses every token, whatever its content.
-  if (config.oidcIssuer === "") return refused("no_issuer");
+/** The rules of a signed token that `readSignedToken` checks. */
+export interface SignedTokenRules {
+  /** The types that the header of the token may have. */
+  types: readonly string[];
+  /** The signature algorithms that the header of the token may have. */
+  algorithms: readonly string[];
+  /** The issuer that the token must name. */
+  issuer: string;
+  /** The audience that the token must have. */
+  audience: string;
+  /** The scope that the token must contain, or `null` if the token needs no scope. */
+  scope: string | null;
+  /** The longest lifetime `exp` minus `iat` that the token may have. */
+  maxLifetimeSeconds: number;
+}
 
+/** A signed token that `readSignedToken` checked. */
+export interface SignedToken {
+  /** The header of the token. */
+  header: Record<string, unknown>;
+  /** The payload of the token. */
+  payload: Record<string, unknown>;
+  /** The subject of the token. */
+  subject: string;
+  /** The audiences of the token. */
+  audiences: string[];
+  /** The scopes of the token: the words of its `scope` claim, or an empty list if it has none. */
+  scopes: string[];
+  /** The `iat` of the token in whole seconds since the Unix epoch. */
+  issuedAt: number;
+  /** The `exp` of the token in whole seconds since the Unix epoch. */
+  expiresAt: number;
+  /** The `nbf` of the token, or its `iat` if it has no `nbf`. */
+  notBefore: number;
+}
+
+/**
+ * Checks a signed token against its rules and gives its header, its payload and its claims.
+ *
+ * The checks are the steps 2 to 10 of `verifyToken`, in that order and with
+ * the same reasons: the form of the token, the type of its header, the
+ * algorithm of its header, the signature, the form of its payload, the issuer,
+ * the audience, the scope, the lifetime and the time of the clock. The claim
+ * `cnf` is not read.
+ *
+ * `keysOf` gives the keys of a key identifier. The token must be signed by one
+ * of the keys of its `kid`; a `kid` without a key gives the failure
+ * `signature`, and a failure of `keysOf` is the result of the read.
+ *
+ * A rule `scope` of `null` skips the check of the scope alone: a token whose
+ * `scope` claim is absent or is not a scope gives an empty list of scopes.
+ */
+export async function readSignedToken(
+  token: string,
+  rules: SignedTokenRules,
+  keysOf: (kid: string) => Promise<Outcome<CryptoKey[]>>,
+  clock: Clock,
+): Promise<Outcome<SignedToken>> {
   const parts = token.split(".");
   if (parts.length !== 3) return refused("malformed");
   const headerPart = parts[0];
@@ -112,18 +176,18 @@ export async function verifyToken(
   if (header === null) return refused("malformed");
   // An extension of the header that the gateway must understand is not supported.
   if (header.crit !== undefined) return refused("malformed");
-  if (header.typ !== TOKEN_TYPE) return refused("type");
+  if (typeof header.typ !== "string" || !rules.types.includes(header.typ)) return refused("type");
 
   const alg = typeof header.alg === "string" ? header.alg : "";
   const algorithm = ALGORITHMS.get(alg);
-  if (algorithm === undefined || !config.oidcAlgorithms.includes(alg)) return refused("algorithm");
+  if (algorithm === undefined || !rules.algorithms.includes(alg)) return refused("algorithm");
 
   const signature = decodeBytes(signaturePart);
   if (signature === null) return refused("malformed");
 
   const kid = header.kid;
   if (typeof kid !== "string" || kid === "") return refused("signature");
-  const found = await keys.keys(kid);
+  const found = await keysOf(kid);
   if (!found.ok) return found;
 
   const signed = new TextEncoder().encode(`${headerPart}.${payloadPart}`);
@@ -152,21 +216,81 @@ export async function verifyToken(
   const notBeforeClaim = payload.nbf;
   if (notBeforeClaim !== undefined && !isWholeSeconds(notBeforeClaim)) return refused("malformed");
 
-  if (payload.iss !== config.oidcIssuer) return refused("issuer");
+  if (payload.iss !== rules.issuer) return refused("issuer");
 
   const audiences = stringList(payload.aud);
-  if (audiences === null || !audiences.includes(config.oidcAudience)) return refused("audience");
+  if (audiences === null || !audiences.includes(rules.audience)) return refused("audience");
 
   const scopes = scopeList(payload.scope);
-  if (scopes === null || !scopes.includes(config.oidcScope)) return refused("scope");
+  if (rules.scope !== null && (scopes === null || !scopes.includes(rules.scope))) return refused("scope");
 
-  if (expiresAt - issuedAt > config.tokenMaxLifetimeSeconds) return refused("lifetime");
+  if (expiresAt - issuedAt > rules.maxLifetimeSeconds) return refused("lifetime");
 
   const now = clock.now();
   const notBefore = notBeforeClaim ?? issuedAt;
   if (now < notBefore) return refused("not_yet_valid");
   if (now >= expiresAt) return refused("expired");
 
+  return success({
+    header,
+    payload,
+    subject,
+    audiences,
+    scopes: scopes ?? [],
+    issuedAt,
+    expiresAt,
+    notBefore,
+  });
+}
+
+/**
+ * Checks a connection token and gives its claims.
+ *
+ * The token is read with `readSignedToken`, by the key of the gateway if the
+ * `kid` of its header is the identifier of that key and by the keys of the
+ * token issuer otherwise. Then the `cnf` claim of the token must hold a `jkt`.
+ *
+ * The result is a failure with one of the reasons of `MESSAGES`, or the
+ * failure of the issuer keys if their metadata cannot be read.
+ */
+export async function verifyToken(
+  token: string,
+  config: Config,
+  keys: IssuerKeys,
+  clock: Clock,
+): Promise<Outcome<TokenClaims>> {
+  // A gateway without a token issuer refuses every token, whatever its content.
+  if (config.oidcIssuer === "") return refused("no_issuer");
+
+  const own = keys.own;
+  let rules: SignedTokenRules;
+  let keysOf: (kid: string) => Promise<Outcome<CryptoKey[]>>;
+  if (own !== undefined && headerOf(token)?.kid === own.kid) {
+    rules = {
+      types: [TOKEN_TYPE],
+      algorithms: [GATEWAY_ALGORITHM],
+      issuer: own.issuer,
+      audience: config.oidcAudience,
+      scope: config.oidcScope,
+      maxLifetimeSeconds: config.tokenMaxLifetimeSeconds,
+    };
+    keysOf = async (): Promise<Outcome<CryptoKey[]>> => success([own.publicKey]);
+  } else {
+    rules = {
+      types: [TOKEN_TYPE],
+      algorithms: config.oidcAlgorithms,
+      issuer: config.oidcIssuer,
+      audience: config.oidcAudience,
+      scope: config.oidcScope,
+      maxLifetimeSeconds: config.tokenMaxLifetimeSeconds,
+    };
+    keysOf = (kid: string): Promise<Outcome<CryptoKey[]>> => keys.keys(kid);
+  }
+
+  const read = await readSignedToken(token, rules, keysOf, clock);
+  if (!read.ok) return read;
+
+  const { payload, subject, audiences, scopes, expiresAt, notBefore } = read.value;
   const confirmation = payload.cnf;
   const jkt = isRecord(confirmation) ? confirmation.jkt : undefined;
   if (typeof jkt !== "string" || jkt === "") return refused("unbound");
@@ -196,6 +320,16 @@ export function createTokenCheck(config: Config, keys: IssuerKeys, clock: Clock)
     if (token === undefined || token === null) return refused("missing");
     return verifyToken(token, config, keys, clock);
   };
+}
+
+/**
+ * The header of a token, or `null` if the token has no header that is a JSON
+ * object. The header is not authenticated, so only the `kid` is read from it.
+ */
+function headerOf(token: string): Record<string, unknown> | null {
+  const parts = token.split(".");
+  const headerPart = parts.length === 3 ? parts[0] : undefined;
+  return headerPart === undefined ? null : decodePart(headerPart);
 }
 
 /** The failure of a reason of `MESSAGES`. */

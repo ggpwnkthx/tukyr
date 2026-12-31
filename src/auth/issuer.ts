@@ -29,6 +29,7 @@ import type { webcrypto } from "node:crypto";
 import type { Clock } from "../clock.ts";
 import { DEFAULT_ISSUER_KEYS_REFRESH_INTERVAL_SECONDS } from "../config.ts";
 import type { Readiness } from "../http/answers.ts";
+import type { GatewayKey } from "./minted.ts";
 import { failure, success, type Failure, type Outcome } from "../result.ts";
 
 /** The public keys of the token issuer for the checks of connection tokens. */
@@ -49,6 +50,14 @@ export interface IssuerKeys {
   sweep(): Promise<void>;
   /** Tells whether the last read succeeded. */
   readable(): boolean;
+  /**
+   * The key of the gateway, if it mints connection tokens of its own.
+   *
+   * `createIssuerKeys` does not set this member. A gateway that mints tokens
+   * adds the key to the keys it got, so that `verifyToken` checks a token of
+   * that key with it and with no key of the issuer.
+   */
+  readonly own?: GatewayKey;
 }
 
 /**
