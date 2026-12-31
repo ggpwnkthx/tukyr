@@ -69,9 +69,15 @@
  * directory with records.
  *
  * The log holds one entry for each event that waits in the queue, and `due`
- * removes the entry of every event that is gone, so the log holds no entry of
- * an event that a receipt, the expiry or the removal of a device took out of
- * the queue. An expired event is not due, and it asks for no alert (MSG-30).
+ * and `late` remove the entry of every event that is gone, so the log holds no
+ * entry of an event that a receipt, the expiry or the removal of a device
+ * took out of the queue. An expired event is not due, and it asks for no alert
+ * (MSG-30).
+ *
+ * An entry holds the time of the last send of its event, which `due` reads
+ * (MSG-36), and the time of its first send, which `late` reads (MSG-47). A
+ * later send changes the last send only, so an event that was sent again is
+ * still late for the alert, whatever the order of the periodic work is.
  *
  * ## The time of the delivery and the second send of an event
  *
@@ -106,7 +112,7 @@
  * ## What the delivery reads and writes
  *
  * The delivery writes no record besides the entries of the receipt log, which
- * hold the time of a send and the time of a receipt and nothing else: the
+ * hold the times of the sends and the time of a receipt and nothing else: the
  * text of a message is in the frame that the session sends and nowhere else.
  * It reads the pending events of the member of the session only, and it asks
  * the confirmation log for that member only, so the barrier of a member holds
@@ -146,21 +152,24 @@ const served = new WeakSet<Session>();
 /**
  * The entry of the receipt log of one pending event.
  *
- * `sentAt` is the time of the last send of the event and `receiptAt` the time
- * of its first receipt. A time that the log does not hold is `null`: the log
- * holds no send for an event that was delivered without it, and no receipt
- * for an event whose receipt did not arrive.
+ * `sentAt` is the time of the last send of the event, `firstSentAt` the time
+ * of its first send, which a later send does not change, and `receiptAt` the
+ * time of its first receipt. A time that the log does not hold is `null`: the
+ * log holds no send for an event that was delivered without it, and no
+ * receipt for an event whose receipt did not arrive.
  */
 interface ReceiptEntry {
   sentAt: number | null;
+  firstSentAt: number | null;
   receiptAt: number | null;
 }
 
-/** The log of the last send and of the receipt of every pending event. */
+/** The log of the sends and of the receipt of every pending event. */
 export interface ReceiptLog {
   sent(eventId: string, at: number): Promise<Outcome<void>>;
   receipt(eventId: string, at: number): Promise<Outcome<void>>;
   due(now: number): Promise<Outcome<string[]>>;
+  late(now: number): Promise<Outcome<string[]>>;
 }
 
 /** The kinds of the events that are a barrier (section 4.6 of the specification of groups). */
@@ -348,18 +357,27 @@ async function barrierReady(log: ConfirmationLog, member: string, barrier: Pendi
  * the record of the pending event. The log keeps no entry in memory: a
  * restart of the gateway keeps the times of the sends and of the receipts.
  *
- * `sent` records the time of the last send of an event. `receipt` records the
- * time of its first receipt and keeps the time of the last send. `due` gives
- * the identifiers of the events whose receipt is late: the event is still in
- * the queue, the log holds a send and no receipt for it, and 30 seconds
- * passed since the last send. An event whose receipt arrived is never due
+ * `sent` records the time of the last send of an event and keeps the time of
+ * its first send. `receipt` records the time of its first receipt and keeps
+ * the times of the sends. `due` gives the identifiers of the events whose
+ * receipt is late for a second send: the event is still in the queue, the log
+ * holds a send and no receipt for it, and 30 seconds passed since the last
+ * send (MSG-36). `late` gives the identifiers of the events whose receipt is
+ * late for an alert: the event is still in the queue and did not expire, the
+ * log holds a send and no receipt for it, and 30 seconds passed since the
+ * first send (MSG-47). An event whose receipt arrived is never due or late
  * again.
  *
- * `due` lists an entry only when the pending event of the entry is still in
- * the queue, and it removes the entry of every event that is gone: an event
- * whose receipt removed it, an expired event and the events of a device that
- * was removed. The log then holds no entry of an event that no longer waits,
- * and an expired event is not due (MSG-30).
+ * The record of an entry holds the time of the first send only when it is not
+ * the time of the last send: a record without it, which is the record of an
+ * event that was sent once and the record of an event that was written before
+ * the first send was kept, counts its last send as its first send.
+ *
+ * `due` and `late` list an entry only when the pending event of the entry is
+ * still in the queue, and they remove the entry of every event that is gone:
+ * an event whose receipt removed it, an expired event and the events of a
+ * device that was removed. The log then holds no entry of an event that no
+ * longer waits, and an expired event is not due (MSG-30).
  *
  * An identifier that is empty and a time that is not a number of seconds give
  * `failure("invalid", ...)`, and a record that is not an entry gives
@@ -373,7 +391,8 @@ export function openReceiptLog(records: RecordStore): ReceiptLog {
       if (!valid.ok) return valid;
       const entry = await readEntry(records, eventId);
       if (!entry.ok) return entry;
-      return writeEntry(records, eventId, { sentAt: at, receiptAt: entry.value?.receiptAt ?? null });
+      const firstSentAt = entry.value?.firstSentAt ?? at;
+      return writeEntry(records, eventId, { sentAt: at, firstSentAt, receiptAt: entry.value?.receiptAt ?? null });
     },
 
     async receipt(eventId: string, at: number): Promise<Outcome<void>> {
@@ -381,33 +400,55 @@ export function openReceiptLog(records: RecordStore): ReceiptLog {
       if (!valid.ok) return valid;
       const entry = await readEntry(records, eventId);
       if (!entry.ok) return entry;
-      return writeEntry(records, eventId, { sentAt: entry.value?.sentAt ?? null, receiptAt: entry.value?.receiptAt ?? at });
+      const sentAt = entry.value?.sentAt ?? null;
+      return writeEntry(records, eventId, {
+        sentAt,
+        firstSentAt: entry.value?.firstSentAt ?? sentAt,
+        receiptAt: entry.value?.receiptAt ?? at,
+      });
     },
 
-    async due(now: number): Promise<Outcome<string[]>> {
-      if (!Number.isFinite(now)) return failure("invalid", "The time of the receipt check must be a number of seconds.");
-      const ids = await records.list(RECEIPT_RECORD_KIND);
-      if (!ids.ok) return ids;
+    due(now: number): Promise<Outcome<string[]>> {
+      return listed(records, now, (entry) => isDue(entry, now));
+    },
 
-      const late: string[] = [];
-      for (const id of ids.value) {
-        const entry = await readEntry(records, id);
-        if (!entry.ok) return entry;
-        // Another call removed the entry after the list.
-        if (entry.value === null) continue;
-        const waiting = await pendingEventOfId(records, id);
-        if (!waiting.ok) {
-          if (!isAbsent(waiting)) return waiting;
-          // The event is gone: its entry goes with it.
-          const removed = await records.remove(RECEIPT_RECORD_KIND, id);
-          if (!removed.ok && !(removed.kind === "failure" && removed.reason === "not_found")) return removed;
-          continue;
-        }
-        if (isDue(entry.value, now)) late.push(id);
-      }
-      return success(late);
+    late(now: number): Promise<Outcome<string[]>> {
+      return listed(records, now, (entry, event) => isLate(entry, now) && event.expiresAt >= now);
     },
   };
+}
+
+/**
+ * Gives the identifiers of the entries of the receipt log that `names` lists
+ * at a time, and removes the entry of every event that is gone from the
+ * queue.
+ */
+async function listed(
+  records: RecordStore,
+  now: number,
+  names: (entry: ReceiptEntry, event: PendingEvent) => boolean,
+): Promise<Outcome<string[]>> {
+  if (!Number.isFinite(now)) return failure("invalid", "The time of the receipt check must be a number of seconds.");
+  const ids = await records.list(RECEIPT_RECORD_KIND);
+  if (!ids.ok) return ids;
+
+  const found: string[] = [];
+  for (const id of ids.value) {
+    const entry = await readEntry(records, id);
+    if (!entry.ok) return entry;
+    // Another call removed the entry after the list.
+    if (entry.value === null) continue;
+    const waiting = await pendingEventOfId(records, id);
+    if (!waiting.ok) {
+      if (!isAbsent(waiting)) return waiting;
+      // The event is gone: its entry goes with it.
+      const removed = await records.remove(RECEIPT_RECORD_KIND, id);
+      if (!removed.ok && !(removed.kind === "failure" && removed.reason === "not_found")) return removed;
+      continue;
+    }
+    if (names(entry.value, waiting.value)) found.push(id);
+  }
+  return success(found);
 }
 
 /**
@@ -548,9 +589,16 @@ async function readEntry(records: RecordStore, eventId: string): Promise<Outcome
   return entry === null ? corruptEntry() : success(entry);
 }
 
-/** Writes the entry of the receipt log of an event. */
+/**
+ * Writes the entry of the receipt log of an event.
+ *
+ * The record holds the time of the first send only when it is not the time
+ * of the last send.
+ */
 function writeEntry(records: RecordStore, eventId: string, entry: ReceiptEntry): Promise<Outcome<void>> {
-  return records.write(RECEIPT_RECORD_KIND, eventId, JSON.stringify(entry));
+  const { sentAt, firstSentAt, receiptAt } = entry;
+  const text = firstSentAt === sentAt ? { sentAt, receiptAt } : { sentAt, firstSentAt, receiptAt };
+  return records.write(RECEIPT_RECORD_KIND, eventId, JSON.stringify(text));
 }
 
 /** Checks the identifier of an event and a time of the receipt log. */
@@ -566,9 +614,14 @@ function isInFlight(entry: ReceiptEntry): boolean {
   return entry.sentAt !== null && entry.receiptAt === null;
 }
 
-/** Tells whether the receipt of an event is late at a time. */
+/** Tells whether the receipt of an event is late for a second send at a time: 30 seconds passed since its last send (MSG-36). */
 function isDue(entry: ReceiptEntry, now: number): boolean {
   return entry.sentAt !== null && entry.receiptAt === null && now - entry.sentAt >= RESEND_SECONDS;
+}
+
+/** Tells whether the receipt of an event is late for an alert at a time: 30 seconds passed since its first send (MSG-47). */
+function isLate(entry: ReceiptEntry, now: number): boolean {
+  return entry.firstSentAt !== null && entry.receiptAt === null && now - entry.firstSentAt >= RESEND_SECONDS;
 }
 
 /** The entry of a record of the receipt log, or `null` if the record is not an entry. */
@@ -583,7 +636,10 @@ function parseEntry(value: string): ReceiptEntry | null {
   const { sentAt, receiptAt } = parsed;
   if (sentAt !== null && (typeof sentAt !== "number" || !Number.isFinite(sentAt))) return null;
   if (receiptAt !== null && (typeof receiptAt !== "number" || !Number.isFinite(receiptAt))) return null;
-  return { sentAt, receiptAt };
+  // A record without the time of the first send counts its last send as its first send.
+  const first = Object.hasOwn(parsed, "firstSentAt") ? parsed.firstSentAt : sentAt;
+  if (first !== null && (typeof first !== "number" || !Number.isFinite(first))) return null;
+  return { sentAt, firstSentAt: first, receiptAt };
 }
 
 /** The identifier of an event in the receipt log: the identifier of the record of its pending event. */
