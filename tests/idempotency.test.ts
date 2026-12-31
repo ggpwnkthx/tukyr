@@ -16,7 +16,8 @@ import { messageDigest, openIdempotencyStore } from "../src/messaging/idempotenc
 import { pendingEventsOf, type PendingEvent } from "../src/messaging/queue.ts";
 import {
   acceptCheckedPublishRequest,
-  publishRequestRoutes,
+  publishRequestServices,
+  publishRoutes,
   type PublishRequest,
   type PublishStores,
 } from "../src/messaging/publish.ts";
@@ -220,7 +221,7 @@ function gateway(policy: string = RULE): Router {
   const config = loaded.value;
   const check = createRevokedCheck(createBoundTokenCheck(createTokenCheck(config, keys, clock), clock), revocations);
   const router = createRouter();
-  publishRequestRoutes(router, check, stores(config.publishPolicy));
+  publishRoutes(router, check, publishRequestServices(stores(config.publishPolicy)));
   return router;
 }
 

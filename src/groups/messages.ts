@@ -66,10 +66,13 @@
  * carries the keys `group_id`, `epoch` and `message`, and it queues no
  * pending event for the message. The handler of the type `publish` that the
  * gateway wires is `publishFrameHandler` of `src/messaging/publish.ts`
- * (M2-S2-T08): it reads the keys of a publish request, checks them with
- * `checkApplicationMessage` and stores the message with
- * `storeApplicationMessage` before it queues one pending event for each
+ * (M2-S2-T08): it reads the keys of a publish request and stores the message
+ * with `storeApplicationMessage` before it queues one pending event for each
  * member.
+ *
+ * `publishHandler` must not be wired beside `publishFrameHandler`, because
+ * each would append its own event: one message would get two event numbers.
+ * A wiring binds `publishFrameHandler` alone.
  *
  * An accepted message is an event of its group: when the handler has a log,
  * it appends a `message` event with the epoch of the group, the member of the
@@ -89,13 +92,15 @@
  * ## The copy of a message
  *
  * `removeApplicationMessage` removes the record of one application message.
- * `droppingMessageCopies` gives a record store that calls it: the store
- * removes the copies of a message when the last pending event of that message
- * leaves the queue, so that the data directory keeps no copy of a message
- * after its last pending event is gone (GTW-19). The gateway passes that
- * store to the code that takes a pending event out of the queue: the handler
- * of a `receipt` frame, the removal of the expired events and the removal of
- * the events of a device.
+ * `dropCopiesWhenLast` removes the copies of a message whose last pending
+ * event is gone, and `droppingMessageCopies` gives a record store that calls
+ * it when a pending event is removed: the data directory keeps no copy of a
+ * message after its last pending event is gone (GTW-19). The gateway passes
+ * that store to the code that takes a pending event out of the queue: the
+ * handler of a `receipt` frame, the removal of the expired events and the
+ * removal of the events of a device. `acceptInGroup` of
+ * `src/messaging/publish.ts` calls `dropCopiesWhenLast` for a message that
+ * gets no pending event at all.
  *
  * A message has up to three records that hold its text: the record of the
  * kind `application-message` of this module, the record of the kind `message`
@@ -218,10 +223,7 @@ export async function removeApplicationMessage(
  *
  * The store does what the given store does, and its `remove` does one thing
  * more for a record of the kind `pending-event`: it reads the pending event,
- * removes it, and then looks whether another pending event of the same group
- * and the same message is still in the queue. When none is left, it calls
- * `removeApplicationMessage` for the message and removes the record of the
- * kind `message` and the record of the kind `group-event` of the event.
+ * removes it, and then calls `dropCopiesWhenLast` for it.
  *
  * The check and the removals run in the turn of the group
  * (`withGroupLock`), so that they cannot fall between the writes of the
@@ -261,20 +263,34 @@ export function droppingMessageCopies(records: RecordStore): RecordStore {
 }
 
 /**
- * Removes the copies of the message of a pending event that left the queue,
- * when no pending event of that message is in the queue any more.
+ * Removes the copies of the message of a pending event when no pending event
+ * of that message is in the queue any more.
+ *
+ * The pending events of one message share the group and the number of its
+ * event, because the identifier of a pending event is the account, the
+ * member, the group and the number. The function compares the identifiers of
+ * the queue with the group and the number of the event, and it reads no
+ * pending event.
+ *
+ * When no pending event of the group and the number is left, it calls
+ * `removeApplicationMessage` for the message and removes the record of the
+ * kind `message` and the record of the kind `group-event` of the event. An
+ * event that is not a message event, a commit or a welcome, has no copy of a
+ * message and removes nothing, and so an event whose record of the group
+ * events is gone.
+ *
+ * The caller holds the turn of the group (`withGroupLock`) while it calls
+ * the function, so that the check cannot fall between the writes of the
+ * pending events of a message that is being accepted. The function itself
+ * takes no turn.
  */
-async function dropCopiesWhenLast(records: RecordStore, event: PendingEvent): Promise<Outcome<void>> {
+export async function dropCopiesWhenLast(records: RecordStore, event: PendingEvent): Promise<Outcome<void>> {
   const listed = await records.list(PENDING_EVENT_KIND);
   if (!listed.ok) return listed;
+  const number = String(event.number);
   for (const id of listed.value) {
-    const other = await pendingEventOfId(records, id);
-    if (!other.ok) {
-      // A record that is not a pending event and a record that went between the list and the read hold no event.
-      if (other.kind === "failure" && (other.reason === "not_found" || other.reason === "invalid")) continue;
-      return other;
-    }
-    if (other.value.groupId === event.groupId && other.value.messageId === event.messageId) return success(undefined);
+    const parts = id.split("/");
+    if (parts.length === 4 && parts[2] === event.groupId && parts[3] === number) return success(undefined);
   }
 
   // The log of the group events holds the text of the message: without its record there is nothing to remove.
@@ -292,7 +308,11 @@ async function dropCopiesWhenLast(records: RecordStore, event: PendingEvent): Pr
   return records.remove(GROUP_EVENT_KIND, `${event.groupId}/${event.number}`);
 }
 
-/** Reads the pending event of the identifier of its record, or a failure when the identifier names no pending event. */
+/**
+ * Reads the pending event of the identifier of its record, or a failure when
+ * the identifier names no pending event. It reads the record that is about to
+ * be removed, and no other record of the queue.
+ */
 function pendingEventOfId(records: RecordStore, id: string): Promise<Outcome<PendingEvent>> {
   const parts = id.split("/");
   const account = parts[0] ?? "";

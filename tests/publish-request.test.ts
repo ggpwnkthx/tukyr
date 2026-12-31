@@ -16,7 +16,8 @@ import { openIdempotencyStore } from "../src/messaging/idempotency.ts";
 import { pendingEventsOf, type PendingEvent } from "../src/messaging/queue.ts";
 import {
   checkPublishRequest,
-  publishRequestRoutes,
+  publishRequestServices,
+  publishRoutes,
   publishSender,
   type MessageRecord,
   type PublishRequest,
@@ -188,7 +189,7 @@ function gateway(policy: string = RULE, store: RevocationStore = revocations): R
   const config = loaded.value;
   const check = createRevokedCheck(createBoundTokenCheck(createTokenCheck(config, keys, clock), clock), store);
   const router = createRouter();
-  publishRequestRoutes(router, check, {
+  publishRoutes(router, check, publishRequestServices({
     policy: config.publishPolicy,
     devices,
     groups,
@@ -200,7 +201,7 @@ function gateway(policy: string = RULE, store: RevocationStore = revocations): R
     idempotency: openIdempotencyStore(records),
     limiter: createRateLimiter(120, 60, clock),
     maxChars: MAX_CHARS,
-  });
+  }));
   return router;
 }
 
