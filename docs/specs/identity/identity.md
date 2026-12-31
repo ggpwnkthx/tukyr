@@ -72,6 +72,8 @@ The person who opens the link knows the identity key of the creator.
 That person answers with an acceptance that only a holder of the invite secret can make.
 Thus one link gives each of the two persons the identity key of the other.
 Two persons can also trade two links, and the result is the same.
+The client library derives a redemption key of 32 bytes from the invite secret and writes it as base64url text without padding.
+The gateway stores only the SHA-256 hash of the UTF-8 bytes of that text, also as base64url text without padding.
 A stolen link lets the thief redeem it first, thus the creator decides about each redemption.
 
 ### 4.4 The states of an invite
