@@ -31,6 +31,11 @@
  * is older than 60 seconds, and it adds an entry only for a proof that passes
  * every check. An entry without such a time, which `verifyProof` did not add,
  * counts as a used `jti` and stays in the list, because its age is unknown.
+ *
+ * The steps 1, 2, 5 and 6 are the same for every kind of proof of possession,
+ * whatever key signed it. `readProofHeader` holds the steps 1 and 2, and
+ * `checkProofClaims` holds the steps 5 and 6: the binding proof of the token
+ * exchange (`binding.ts`) uses them for its own key and its own algorithm.
  */
 
 import type { Clock } from "../clock.ts";
@@ -106,20 +111,9 @@ export async function verifyProof(
   clock: Clock,
   used: Set<string>,
 ): Promise<Outcome<ProofClaims>> {
-  const parts = proof.split(".");
-  if (parts.length !== 3) return refused("malformed");
-  const headerPart = parts[0];
-  const payloadPart = parts[1];
-  const signaturePart = parts[2];
-  if (headerPart === undefined || payloadPart === undefined || signaturePart === undefined) {
-    return refused("malformed");
-  }
-
-  const header = decodePart(headerPart);
-  if (header === null) return refused("malformed");
-  // An extension of the header that the gateway must understand is not supported.
-  if (header.crit !== undefined) return refused("malformed");
-  if (header.typ !== PROOF_TYPE) return refused("type");
+  const read = readProofHeader(proof);
+  if (!read.ok) return read;
+  const { headerPart, payloadPart, signaturePart, header } = read.value;
   if (header.alg !== ALGORITHM) return refused("algorithm");
 
   // The gateway knows the key of the member only by its thumbprint, so it
@@ -161,6 +155,66 @@ export async function verifyProof(
   const payload = decodePart(payloadPart);
   if (payload === null) return refused("malformed");
 
+  return checkProofClaims(payload, request, clock, used);
+}
+
+/** The header of a proof of possession and the base64url parts of the proof. */
+export interface ProofHeader {
+  /** The base64url part of the header. */
+  headerPart: string;
+  /** The base64url part of the payload. */
+  payloadPart: string;
+  /** The base64url part of the signature. */
+  signaturePart: string;
+  /** The header of the proof. */
+  header: Record<string, unknown>;
+}
+
+/**
+ * Reads the header of a proof of possession and gives it with the parts of the proof.
+ *
+ * This is the steps 1 and 2 of `verifyProof`: the proof has three base64url
+ * parts, its header is a JSON object without a `crit` member, and the type of
+ * the header is `dpop+jwt`. The result is a failure with the reason `malformed`
+ * or `type`.
+ */
+export function readProofHeader(proof: string): Outcome<ProofHeader> {
+  const parts = proof.split(".");
+  if (parts.length !== 3) return refused("malformed");
+  const headerPart = parts[0];
+  const payloadPart = parts[1];
+  const signaturePart = parts[2];
+  if (headerPart === undefined || payloadPart === undefined || signaturePart === undefined) {
+    return refused("malformed");
+  }
+
+  const header = decodePart(headerPart);
+  if (header === null) return refused("malformed");
+  // An extension of the header that the gateway must understand is not supported.
+  if (header.crit !== undefined) return refused("malformed");
+  if (header.typ !== PROOF_TYPE) return refused("type");
+
+  return success({ headerPart, payloadPart, signaturePart, header });
+}
+
+/**
+ * Checks the claims of a proof of possession for a request and gives them.
+ *
+ * This is the steps 5 and 6 of `verifyProof`: the claims `htm`, `htu`, `iat`,
+ * `jti` and `ath` are valid for the request, and the `jti` was not used in the
+ * last 60 seconds. The payload must be the payload of a proof whose signature
+ * was checked, because its claims are interpreted here.
+ *
+ * The result is a failure with the reason `claims` or `replay`. A proof that
+ * passes every check adds its `jti` to `used`; a proof that fails a check adds
+ * nothing.
+ */
+export async function checkProofClaims(
+  payload: Record<string, unknown>,
+  request: Request,
+  clock: Clock,
+  used: Set<string>,
+): Promise<Outcome<ProofClaims>> {
   const { htm, htu, iat, jti, ath } = payload;
   if (
     typeof htm !== "string" ||
@@ -247,14 +301,14 @@ function tokenOf(request: Request): string | null {
 }
 
 /** The bytes of a base64url part, or `null` if the part is not base64url in its canonical form. */
-function decodeBytes(part: string): Uint8Array<ArrayBuffer> | null {
+export function decodeBytes(part: string): Uint8Array<ArrayBuffer> | null {
   if (!BASE64URL.test(part)) return null;
   const decoded = Buffer.from(part, "base64url");
   return decoded.toString("base64url") === part ? new Uint8Array(decoded) : null;
 }
 
 /** The JSON object of a base64url part, or `null` if the part is not base64url, not UTF-8 or not such an object. */
-function decodePart(part: string): Record<string, unknown> | null {
+export function decodePart(part: string): Record<string, unknown> | null {
   const bytes = decodeBytes(part);
   if (bytes === null) return null;
   let text: string;
