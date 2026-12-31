@@ -463,17 +463,18 @@ Expected: `5 pass`, `0 fail`; exit code 0.
 **Steps**
 1. Create `src/client/client.ts`. `createClient` calls `openSealedStore`, `loadIdentity`, `openContactBook`, `openConnectionTokens`, `openGroupEngine`, `ensureDevice`, `openConnection`, `openInbox`, `openOutbox`, `openConversations` and `openTimers` in this order.
 2. If one step gives no success, close each part that is open and give the result of that step.
-3. `invite` creates an invite and gives its link. `redeem` sends the acceptance. It pins the identity key of the link only if the answer names the account of the link, else give `failure("link", "The invite link is not valid.")`.
-4. Create `scripts/demo-m5-s2.ts` with `runConversationDemo`. Two clients trade a link, exchange two texts and set a timer.
-5. Read the data directory of the gateway during the run and search for the two texts.
-6. Write the five lines of the section Demonstration and stop each process.
+3. `invite` creates an invite and gives its link. `redeem` stores the link and sends the acceptance. If the answer names another account than the link, remove the link and give `failure("link", "The invite link is not valid.")`.
+4. After each connection, and before the check of a welcome of an unknown account, read each stored redemption. Pin the key of the link for the state `accepted`, and remove the link for `declined`.
+5. Create `scripts/demo-m5-s2.ts` with `runConversationDemo`. Two clients trade a link, exchange two texts and set a timer.
+6. Read the data directory of the gateway during the run and search for the two texts.
+7. Write the five lines of the section Demonstration and stop each process.
 
 **Tests**
 
 | Test name | File | Asserts |
 | --- | --- | --- |
 | `LIB-20 LIB-30: two persons exchange disappearing messages` | `tests/demo-m5-s2.test.ts` | The first line is `message request from a2` and the last line is `message deleted after 60 seconds`. |
-| `IDN-40: a link that names another account pins nothing` | same | A link of `a3` that names `a2` gives the failure `link`, and the pinned key of `a2` is the same. |
+| `IDN-40: a changed link pins nothing` | same | A link of `a3` that names `a2` gives the failure `link`. A link of `a1` with another identity key pins `0` keys, and `a1` gets `0` message requests. |
 | `LIB-2: the gateway holds no text` | same | The count of files that contain `hello from a1` is `0`. |
 
 **Acceptance**

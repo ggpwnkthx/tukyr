@@ -3,7 +3,7 @@
 Milestone: M5 private messages
 Sprint: M5-S1
 Depends on: M4-S1
-Requirements: IDN 1-3, 5-11, 13-34, 36-39; LIB 2; PSH 54
+Requirements: IDN 1-3, 5-11, 13-34, 36-39, 42-44; LIB 2; PSH 54
 Specifications: docs/specs/identity/identity.md, docs/specs/client/client-library.md, docs/specs/push/push.md
 Tasks: 8
 New dependencies: none
@@ -125,7 +125,7 @@ Expected: `4 pass`, `0 fail`; exit code 0.
 
 - Size: small
 - Depends on: M5-S1-T02
-- Implements: IDN-1, IDN-2, IDN-3
+- Implements: IDN-1, IDN-2, IDN-3, IDN-44
 - Read: docs/specs/identity/identity.md section 4.2 "The device certificate"
 - Files: create `src/client/identity.ts`; create `tests/client-identity.test.ts`
 - Gives:
@@ -143,7 +143,7 @@ Expected: `4 pass`, `0 fail`; exit code 0.
 1. Create `src/client/identity.ts`. `loadIdentity` reads the keys from `SealedStore` and makes two Ed25519 key pairs if the storage holds none.
 2. The certificate is `payload.signature` in base64url. The payload is JSON with the members `v`, `account`, `device_id`, `identity_key` and `signature_key` in this order, and `v` is 1.
 3. The identity key signs the text `tukyr device certificate v1`, a zero byte and the payload.
-4. `readCertificate` checks the form and the signature. For each fault give `failure("certificate", "The device certificate is not valid.")`.
+4. `readCertificate` checks the form, refuses a key of small order and checks the signature. For each fault give `failure("certificate", "The device certificate is not valid.")`.
 5. If the stored account is not the given account, give `failure("account", "The storage belongs to another account.")`.
 
 **Tests**
@@ -153,6 +153,7 @@ Expected: `4 pass`, `0 fail`; exit code 0.
 | `IDN-1: the identity key stays the same after a second start` | `tests/client-identity.test.ts` | Two calls of `loadIdentity` on one storage give the same `identityKey`, and an empty storage gives another one. |
 | `IDN-2: a changed certificate is refused` | same | A certificate with one changed byte gives the failure `certificate`. |
 | `IDN-3: the certificate names the account, the device and the keys` | same | `readCertificate` gives `a1`, `d1`, the identity key and the signature key of the client. |
+| `IDN-44: a key of small order is refused` | same | A certificate with the neutral point as identity key gives the failure `certificate`. |
 | `IDN-1: the storage of another account is refused` | same | `loadIdentity` for `a2` on the storage of `a1` gives the failure `account`. |
 
 **Acceptance**
@@ -162,7 +163,7 @@ bun test tests/client-identity.test.ts
 bun run check
 ```
 
-Expected: `4 pass`, `0 fail`; exit code 0.
+Expected: `5 pass`, `0 fail`; exit code 0.
 
 **Done when**
 - [ ] No exported function gives the private identity key.
@@ -173,7 +174,7 @@ Expected: `4 pass`, `0 fail`; exit code 0.
 
 - Size: medium
 - Depends on: none
-- Implements: IDN-13, IDN-14, IDN-15, IDN-16, IDN-17, IDN-18, IDN-39
+- Implements: IDN-13, IDN-14, IDN-15, IDN-16, IDN-17, IDN-18, IDN-39, IDN-42
 - Read: docs/specs/identity/identity.md section 4.4 "The states of an invite"
 - Files: create `src/invites/invites.ts`; change `src/gateway.ts`; create `tests/invites.test.ts`
 - Gives:
@@ -192,7 +193,7 @@ Expected: `4 pass`, `0 fail`; exit code 0.
 4. For an account with 20 invites in the state `open` answer `problem(429, "Too many invites", "The account has 20 open invites.")`.
 5. For an `id` that exists answer `problem(409, "Conflict", "The invite exists.")`. A new invite gets status 201 with `id`, `state` and `expires_at`.
 6. `GET /v1/invites` gives the invites of the account with `id`, `state`, `expires_at`, `redeemer` and `acceptance`.
-7. `DELETE /v1/invites/{invite}` answers 204, and 404 for an invite of another account.
+7. `GET /v1/invites/{invite}/redemption` gives the redeemer `id`, `account`, `state` and `expires_at`, and 404 to each other account. `DELETE /v1/invites/{invite}` answers 204, and 404 for an invite of another account.
 8. In `src/gateway.ts`, wire `inviteRoutes` with the check that demands a proof of possession.
 
 **Tests**
@@ -205,6 +206,7 @@ Expected: `4 pass`, `0 fail`; exit code 0.
 | `IDN-16: the twenty-first open invite gets 429` | same | After 20 invites the next one gives status `429`, and after one `DELETE` it gives status `201`. |
 | `IDN-17: an account reads only its own invites` | same | `a1` with two invites and `a2` with one invite read `2` and `1` entries. |
 | `IDN-39: a late redemption leaves time for the decision` | same | An invite that `a2` redeems 60 seconds before its expiry has `expires_at` equal to `604800` seconds after the redemption. |
+| `IDN-42: the redeemer reads the decision` | same | `a2` reads `a1` with the states `waiting` and `accepted`, and `a3` gets status `404`. |
 | `IDN-18: a removed invite is absent` | same | `DELETE` gives status `204`, a second `DELETE` gives `404`, and a `DELETE` by `a2` of an invite of `a1` gives `404`. |
 
 **Acceptance**
@@ -214,7 +216,7 @@ bun test tests/invites.test.ts
 bun run check
 ```
 
-Expected: `7 pass`, `0 fail`; exit code 0.
+Expected: `8 pass`, `0 fail`; exit code 0.
 
 **Done when**
 - [ ] The module has no field for an invite secret.
@@ -344,7 +346,7 @@ Expected: `5 pass`, `0 fail`; exit code 0.
 
 **Steps**
 1. Create `src/client/contacts.ts`. One contact is one stored value with the state `invited`, `introduced`, `verified` or `changed`.
-2. `pin` with the state `invited` replaces an earlier key, and it keeps the state `verified` for the same key. `pin` with the state `introduced` never replaces a key and never lowers a state.
+2. `pin` with `invited` keeps the state `verified` for the same key and gives the failure `changed_key` for another key. `pin` with `replaced` is the confirmation of the person and gives the state `invited`. `pin` with the state `introduced` never replaces a key and never lowers a state.
 3. `present` gives the failure `unknown_member` for an account without a contact and stores nothing. It keeps a contact with the same key. For another key it sets the state `changed`, stores the new key as `presentedKey` and keeps the pinned key.
 4. `verify` takes the key that the person compared, pins it and sets `verified`. If it is neither the pinned key nor `presentedKey`, give `failure("changed_key", "The identity key of the contact changed.")`.
 5. `checkMember` calls `readCertificate` and gives `failure("certificate", "The device certificate is not valid.")` or `failure("leaf_key", "The certificate names another signature key.")`.
@@ -359,7 +361,7 @@ Expected: `5 pass`, `0 fail`; exit code 0.
 | `IDN-7 IDN-34: another identity key sets the contact to changed` | same | A certificate of a new key for `a2` gives the failure `changed_key`, and the state is `changed`. |
 | `IDN-8: a token that the gateway signed is no evidence` | same | A valid minted connection token for `a2` as credential gives the failure `certificate`. |
 | `IDN-33: one link gives both identity keys` | same | After `parseInviteLink` and `openAcceptance`, each book holds the key of the other with the state `invited`. |
-| `IDN-36: a pinned key changes only after a link or a confirmation` | same | After 5 calls of `present` the pinned key is the same, and after `pin` with `invited` it is the new key. |
+| `IDN-36: a pinned key changes only after a link or a confirmation` | same | After 5 calls of `present` the pinned key is the same, and after `pin` with `replaced` it is the new key. |
 | `IDN-36: a key that arrives during the comparison is not confirmed` | same | After `present` of a second new key, `verify` with the first new key gives the failure `changed_key`, and the pinned key is the same. |
 | `IDN-38: only a confirmation gives the state verified` | same | The state is `invited` after the link and `verified` after `verify`. |
 
@@ -381,7 +383,7 @@ Expected: `8 pass`, `0 fail`; exit code 0.
 
 - Size: medium
 - Depends on: M5-S1-T01, M5-S1-T05, M5-S1-T07
-- Implements: IDN-32, IDN-37
+- Implements: IDN-32, IDN-37, IDN-43
 - Read: docs/specs/identity/identity.md section 4.6 "The safety number"
 - Files: change `src/client/contacts.ts`; create `scripts/demo-m5-s1.ts`; create `tests/demo-m5-s1.test.ts`
 - Gives:
@@ -413,6 +415,7 @@ Expected: `8 pass`, `0 fail`; exit code 0.
 | --- | --- | --- |
 | `IDN-37: both clients compute the same safety number` | `tests/demo-m5-s1.test.ts` | The two results are equal and match `^[0-9]{60}$`, and another identity key gives another result. |
 | `IDN-32: the log holds no value of an invite` | same | The log lines of the run contain neither the identifier, nor the redemption key, nor the acceptance, and the count of matches is `0`. |
+| `IDN-43: a link replaces a pinned key only after a confirmation` | same | `pin` of a new key with `invited` gives the failure `changed_key`, and with `replaced` it gives the state `invited`. |
 | `IDN-37: the demonstration writes its four lines` | same | The first line is `invite created by a1` and the last line is `false member refused`. |
 
 **Acceptance**
@@ -422,7 +425,7 @@ bun test tests/demo-m5-s1.test.ts
 bun run check
 ```
 
-Expected: `3 pass`, `0 fail`; exit code 0.
+Expected: `4 pass`, `0 fail`; exit code 0.
 
 **Done when**
 - [ ] The script keeps no process and no file after its end.
@@ -442,7 +445,7 @@ bun run check
 bun test tests/keypackages-mls.test.ts tests/client-store.test.ts tests/client-identity.test.ts tests/invites.test.ts tests/redemptions.test.ts tests/client-invites.test.ts tests/client-contacts.test.ts tests/demo-m5-s1.test.ts
 ```
 
-Expected: exit code 0; `42 pass`, `0 fail`.
+Expected: exit code 0; `45 pass`, `0 fail`.
 
 ## Demonstration
 

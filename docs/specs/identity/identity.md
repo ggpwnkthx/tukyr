@@ -75,6 +75,10 @@ Two persons can also trade two links, and the result is the same.
 The client library derives a redemption key of 32 bytes from the invite secret and writes it as base64url text without padding.
 The gateway stores only the SHA-256 hash of the UTF-8 bytes of that text, also as base64url text without padding.
 A stolen link lets the thief redeem it first, thus the creator decides about each redemption.
+A person who changes the link on its way can put another identity key into it.
+The creator cannot open the acceptance of a changed link, because the acceptance depends on the identity key.
+Thus the redeemer pins the key of the link only after the creator accepted the redemption.
+A gateway that lies about the decision can hide such a change, and only the safety number shows it.
 
 ### 4.4 The states of an invite
 
@@ -183,7 +187,10 @@ Each number modulo 100000 gives 5 digits, with zeros in front.
 - **IDN-36** The client library must replace a pinned key only after a new invite link or a confirmed safety number.
 - **IDN-37** The client library must compute one safety number of 60 digits for the two accounts of a conversation.
 - **IDN-38** The client library must set a contact to `verified` only when the application confirms the safety number.
-- **IDN-40** The client library must not pin the key of an invite link if another account created the invite.
+- **IDN-40** The client library must pin the key of an invite link only after the creator accepted the redemption.
+- **IDN-42** The gateway must give the redeemer of an invite the creator and the state of the redemption.
+- **IDN-43** The client library must replace a pinned key with the key of a link only after a confirmation.
+- **IDN-44** The client library must refuse an identity key or a signature key of small order.
 - **IDN-41** The client library must refuse a taken key package whose device certificate names another account than requested.
 
 ## 6. Verification
@@ -229,5 +236,8 @@ Each number modulo 100000 gives 5 digits, with zeros in front.
 | IDN-36 | Present a new identity key five times. Make sure that the pinned key stays the same. Trade a new invite link. Make sure that the pinned key is the new key. |
 | IDN-37 | Compute the safety number on both clients. Make sure that the two results have 60 digits and are equal. Change one identity key. Make sure that the result differs. |
 | IDN-38 | Trade an invite link. Make sure that the state is `invited`. Confirm the safety number. Make sure that the state is `verified`. |
-| IDN-40 | Redeem a link of `a3` that names the account `a2`. Make sure that the pinned key of `a2` stays the same. |
+| IDN-40 | Redeem a link of `a3` that names the account `a2`. Make sure that the pinned key of `a2` stays the same. Replace the identity key in a link of `a1` and redeem it. Make sure that `a1` cannot open the acceptance and that the library pins no key. |
+| IDN-42 | Redeem an invite of `a1` as `a2`. Read the redemption as `a2` before and after the decision. Make sure that the answers name `a1` and the states `waiting` and `accepted`. Read it as `a3`. Make sure that the answer has status 404. |
+| IDN-43 | Open a link of the contact `a2` with another identity key. Make sure that the pinned key stays the same before the confirmation and changes after it. |
+| IDN-44 | Read a certificate whose identity key is the neutral point of the curve. Make sure that the library refuses it. |
 | IDN-41 | Ask for a key package of `a2` and answer with a key package of the contact `a3`. Make sure that the library adds no member. |
