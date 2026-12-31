@@ -23,9 +23,10 @@
  *
  * ## The routes
  *
- * `inviteRoutes` answers `POST` and `GET` on the path `/v1/invites` and
- * `DELETE` on the path `/v1/invites/{invite}`. A request needs the connection
- * token of the account of the invite. The routes hold no state of their own
+ * `inviteRoutes` answers `POST` and `GET` on the path `/v1/invites`, `DELETE`
+ * on the path `/v1/invites/{invite}` and `GET` on the path
+ * `/v1/invites/{invite}/redemption`. A request needs the connection token of
+ * the account of the invite. The routes hold no state of their own
  * besides the lock that makes the creations of one account run one after the
  * other, so that an account cannot pass the limit of open invites with
  * requests that arrive at the same moment.
@@ -182,6 +183,11 @@ export function openInviteStore(records: RecordStore, clock: Clock): InviteStore
  * with status 204. An invite of another account and an invite that does not
  * exist are the same to the caller: status 404.
  *
+ * `GET /v1/invites/{invite}/redemption` gives the account that redeemed the
+ * invite the members `id`, `account`, which is the creator of the invite,
+ * `state` and `expires_at`. It answers status 404 to every other account, the
+ * creator included, and for an invite that nobody redeemed.
+ *
  * A request without a valid connection token gets status 401 and changes no
  * invite. The token is checked before the store is asked, so a request without
  * a token reads no invite.
@@ -263,6 +269,28 @@ export function inviteRoutes(router: Router, store: InviteStore, check: TokenChe
     const removed = await store.remove(id);
     if (!removed.ok) return problem(500, "Internal Server Error", "The gateway could not remove the invite.");
     return new Response(null, { status: 204 });
+  });
+
+  router.add("GET", "/v1/invites/{invite}/redemption", async (request: Request, params: Record<string, string>): Promise<Response> => {
+    const caller = await check(request);
+    if (!caller.ok) return unauthorized();
+
+    const id = params.invite ?? "";
+    const found = await store.read(id);
+    if (!found.ok) {
+      if (found.kind === "failure" && found.reason === "not_found") return notFound();
+      return problem(500, "Internal Server Error", "The gateway could not read the invite.");
+    }
+    // Only the account that redeemed the invite reads its redemption. An open invite has no redeemer, and the creator
+    // and every other account get the same 404 as for an invite that does not exist.
+    const redeemer = found.value.redeemer;
+    if (redeemer === null || redeemer !== caller.value.subject) return notFound();
+    return Response.json({
+      id: found.value.id,
+      account: found.value.account,
+      state: found.value.state,
+      expires_at: found.value.expiresAt,
+    });
   });
 }
 

@@ -381,6 +381,55 @@ test("IDN-18: a removed invite is absent", async () => {
   expect(opened(await records.list("invite"))).toEqual([]);
 });
 
+test("IDN-42: the redeemer reads the decision", async () => {
+  const inviteId = id();
+  const url = `${INVITES_URL}/${inviteId}/redemption`;
+  const read = (account: string): Promise<Response> => tokenRequest("GET", url, account).then((request) => router.handle(request));
+  const absent = { title: "Not Found", status: 404, detail: "There is no such invite." };
+
+  // An open invite has no redemption: its creator and another account get the same 404 as for an invite that does not exist.
+  expect((await create("a1", { id: inviteId, key_hash: await hashOf(KEY) })).status).toBe(201);
+  expect(await problemOf(await read("a1"))).toEqual(absent);
+  expect(await problemOf(await read("a2"))).toEqual(absent);
+  expect(await problemOf(await read("a3"))).toEqual(absent);
+
+  // The account that redeemed the invite reads the creator, the state and the expiry, and nothing else.
+  const redeemed = await router.handle(await tokenRequest("POST", url, "a2", { key: KEY, acceptance: ACCEPTANCE }));
+  expect(redeemed.status).toBe(200);
+  const waiting = await read("a2");
+  expect(waiting.status).toBe(200);
+  expect(await waiting.json()).toEqual({ id: inviteId, account: "a1", state: "waiting", expires_at: NOW + DEFAULT_EXPIRY_SECONDS });
+
+  // The creator and every other account get 404. A request without a connection token and one without a proof of possession get 401.
+  expect(await problemOf(await read("a1"))).toEqual(absent);
+  expect(await problemOf(await read("a3"))).toEqual(absent);
+  expect((await router.handle(anonymous("GET", url))).status).toBe(401);
+  const token = await issuer.token({ sub: "a2", aud: "tukyr", scope: "tukyr", cnf: { jkt: member.thumbprint } });
+  expect((await router.handle(new Request(url, { method: "GET", headers: { authorization: `Bearer ${token}` } }))).status).toBe(401);
+
+  // After the decision the redeemer reads the new state.
+  const accepted = await router.handle(
+    await tokenRequest("PUT", `${INVITES_URL}/${inviteId}/decision`, "a1", { decision: "accepted" }),
+  );
+  expect(accepted.status).toBe(200);
+  const decided = await read("a2");
+  expect(decided.status).toBe(200);
+  expect(await decided.json()).toEqual({ id: inviteId, account: "a1", state: "accepted", expires_at: NOW + DEFAULT_EXPIRY_SECONDS });
+  expect(await problemOf(await read("a1"))).toEqual(absent);
+  expect(await problemOf(await read("a3"))).toEqual(absent);
+
+  // An unknown invite and an expired invite give the same answer to every account.
+  const unknown = await router.handle(await tokenRequest("GET", `${INVITES_URL}/${id()}/redemption`, "a2"));
+  const short = await create("a1", { expires_in: 60 });
+  expect(short.status).toBe(201);
+  const shortId = ((await short.json()) as InviteEntry).id;
+  now = NOW + 60;
+  const expired = await router.handle(await tokenRequest("GET", `${INVITES_URL}/${shortId}/redemption`, "a2"));
+  expect(unknown.status).toBe(404);
+  expect(expired.status).toBe(404);
+  expect(await expired.text()).toBe(await unknown.text());
+});
+
 test("IDN-39: a late redemption leaves time for the decision", async () => {
   // An invite that expires in one minute, redeemed 60 seconds before its expiry.
   const inviteId = id();
