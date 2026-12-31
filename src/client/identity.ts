@@ -33,6 +33,7 @@
  */
 
 import { failure, success, type Failure, type Outcome } from "../result.ts";
+import { fromBase64Url, isBytes, isPublicKey, toBase64Url } from "./keys.ts";
 import type { SealedStore } from "./store.ts";
 
 /** The identity of one client device of one account. */
@@ -78,8 +79,6 @@ const VERSION = 1;
 
 /** The text that stands before the payload in the bytes that the identity key signs. */
 const CERTIFICATE_TEXT = "tukyr device certificate v1";
-
-const BASE64URL = /^[A-Za-z0-9_-]+$/;
 
 const MESSAGES = {
   certificate: "The device certificate is not valid.",
@@ -267,7 +266,7 @@ function parsePayload(text: string): DeviceCertificate | null {
   const { v, account, device_id: deviceId, identity_key: identityKey, signature_key: signatureKey } = value;
   if (v !== VERSION) return null;
   if (typeof account !== "string" || account === "" || typeof deviceId !== "string" || deviceId === "") return null;
-  if (!isKey(identityKey) || !isKey(signatureKey)) return null;
+  if (!isPublicKey(identityKey) || !isPublicKey(signatureKey)) return null;
   // The members are in their order and no other member is present, so that
   // the payload is the payload whose bytes the signature covers.
   const canonical = JSON.stringify({ v, account, device_id: deviceId, identity_key: identityKey, signature_key: signatureKey });
@@ -289,7 +288,7 @@ function parseStored(text: string): StoredIdentity | null {
 function parseStoredKey(value: unknown): StoredKey | null {
   if (!isRecord(value)) return null;
   const { x, d } = value;
-  if (!isKey(x) || !isKey(d)) return null;
+  if (!isPublicKey(x) || !isBytes(d, KEY_BYTES)) return null;
   return { x, d };
 }
 
@@ -306,35 +305,6 @@ function parseJson(text: string): Record<string, unknown> | null {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/** Tells whether a text is the base64url of 32 bytes. */
-function isKey(value: unknown): value is string {
-  if (typeof value !== "string") return false;
-  const bytes = fromBase64Url(value);
-  return bytes !== null && bytes.length === KEY_BYTES;
-}
-
-/** The base64url of bytes, without padding. */
-function toBase64Url(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-/** The bytes of a base64url text in its canonical form, or `null` if the text is not such a form. */
-function fromBase64Url(text: string): Uint8Array<ArrayBuffer> | null {
-  if (!BASE64URL.test(text)) return null;
-  const padded = text.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(text.length / 4) * 4, "=");
-  let binary: string;
-  try {
-    binary = atob(padded);
-  } catch {
-    return null;
-  }
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
-  return toBase64Url(bytes) === text ? bytes : null;
 }
 
 /** The failure of a reason of `MESSAGES`, which every fault of that reason gives. */

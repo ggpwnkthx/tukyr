@@ -54,6 +54,7 @@
 
 import { failure, success, type Failure, type Outcome } from "../result.ts";
 import { readCertificate } from "./identity.ts";
+import { fromBase64Url, isPublicKey } from "./keys.ts";
 import type { SealedStore } from "./store.ts";
 
 /** A contact of the client library. */
@@ -79,6 +80,10 @@ export interface ContactBook {
    * `verified` of a contact whose pinned key is that key. The state
    * `introduced` keeps an earlier contact as it is. Every other state is
    * refused.
+   *
+   * An identity key that is not the canonical base64url of the 32 bytes of a
+   * public key is no key: the failure `certificate` is given and nothing is
+   * stored.
    */
   pin(account: string, identityKey: string, state: string): Promise<Outcome<Contact>>;
   /**
@@ -95,7 +100,8 @@ export interface ContactBook {
    *
    * The contact keeps its pinned key, the key becomes its presented key and
    * its state becomes `changed`. An account that is no contact is refused and
-   * stays without a contact.
+   * stays without a contact. A key that is no public key is refused with the
+   * failure `certificate`, and nothing is stored.
    */
   present(account: string, key: string): Promise<Outcome<Contact>>;
 }
@@ -119,8 +125,6 @@ const SAFETY_NUMBER_GROUP_DIGITS = 5;
 
 /** The length of the public identity key. */
 const KEY_BYTES = 32;
-
-const BASE64URL = /^[A-Za-z0-9_-]+$/;
 
 /** The message of the error that `safetyNumber` throws for an identity key that is no key. */
 const KEY_ERROR = "The identity key is not valid.";
@@ -184,6 +188,7 @@ export function openContactBook(store: SealedStore): ContactBook {
     pin(account: string, identityKey: string, state: string): Promise<Outcome<Contact>> {
       return enqueue(async () => {
         if (state !== INVITED && state !== INTRODUCED) return refused("state");
+        if (!isPublicKey(identityKey)) return refused("certificate");
         const existing = await load(account);
         if (!existing.ok) return existing;
         const contact = existing.value;
@@ -213,6 +218,7 @@ export function openContactBook(store: SealedStore): ContactBook {
 
     present(account: string, key: string): Promise<Outcome<Contact>> {
       return enqueue(async () => {
+        if (!isPublicKey(key)) return refused("certificate");
         const existing = await load(account);
         if (!existing.ok) return existing;
         const contact = existing.value;
@@ -319,20 +325,8 @@ function join(...parts: Uint8Array<ArrayBuffer>[]): Uint8Array<ArrayBuffer> {
 
 /** The 32 bytes of an identity key in its canonical base64url form. */
 function keyBytesOf(text: string): Uint8Array<ArrayBuffer> {
-  if (!BASE64URL.test(text)) throw new Error(KEY_ERROR);
-  const padded = text.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(text.length / 4) * 4, "=");
-  let binary: string;
-  try {
-    binary = atob(padded);
-  } catch {
-    throw new Error(KEY_ERROR);
-  }
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
-  if (bytes.length !== KEY_BYTES) throw new Error(KEY_ERROR);
-  let canonical = "";
-  for (const byte of bytes) canonical += String.fromCharCode(byte);
-  if (btoa(canonical).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") !== text) throw new Error(KEY_ERROR);
+  const bytes = fromBase64Url(text);
+  if (bytes === null || bytes.length !== KEY_BYTES) throw new Error(KEY_ERROR);
   return bytes;
 }
 

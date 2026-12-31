@@ -37,6 +37,7 @@
 
 import { failure, success, type Failure, type Outcome } from "../result.ts";
 import { readCertificate, type DeviceCertificate, type Identity } from "./identity.ts";
+import { fromBase64Url, isBytes, toBase64Url } from "./keys.ts";
 
 /** The parts of an invite link. */
 export interface InviteLink {
@@ -73,8 +74,6 @@ const TAG_BYTES = 16;
 /** The info texts of the two keys that HKDF derives from the invite secret. */
 const REDEMPTION_INFO = "tukyr invite redemption v1";
 const ACCEPTANCE_INFO = "tukyr invite acceptance v1";
-
-const BASE64URL = /^[A-Za-z0-9_-]+$/;
 
 const MESSAGES = {
   link: "The invite link is not valid.",
@@ -266,35 +265,6 @@ function parseJson(bytes: Uint8Array): Record<string, unknown> | null {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/** Tells whether a value is the base64url of a number of bytes. */
-function isBytes(value: unknown, length: number): value is string {
-  if (typeof value !== "string") return false;
-  const bytes = fromBase64Url(value);
-  return bytes !== null && bytes.length === length;
-}
-
-/** The base64url of bytes, without padding. */
-function toBase64Url(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-/** The bytes of a base64url text in its canonical form, or `null` if the text is not such a form. */
-function fromBase64Url(text: string): Uint8Array<ArrayBuffer> | null {
-  if (!BASE64URL.test(text)) return null;
-  const padded = text.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(text.length / 4) * 4, "=");
-  let binary: string;
-  try {
-    binary = atob(padded);
-  } catch {
-    return null;
-  }
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
-  return toBase64Url(bytes) === text ? bytes : null;
 }
 
 /** The failure of a reason of `MESSAGES`, which every fault of that reason gives. */

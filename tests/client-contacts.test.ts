@@ -512,3 +512,46 @@ test("IDN-38: only a confirmation gives the state verified", async () => {
   if (read.kind !== "unknown") throw new Error("The result is not an unknown outcome.");
   expect(read.cause).toBe("The storage did not complete the operation.");
 });
+
+test("IDN-33: a text that is no identity key is not pinned", async () => {
+  const a1 = await client("a1", "d1");
+  const key = a1.identity.identityKey;
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  // The last character of a key holds two bits, so a character with another value names the same bytes.
+  const last = alphabet.indexOf(key.slice(-1)) | 1;
+
+  const notKeys = [
+    "",
+    "not-a-key",
+    `${key}=`,
+    key.slice(0, -1),
+    `${key}AA`,
+    `${key.slice(0, -1)}${alphabet[last] ?? ""}`,
+    Buffer.from(Buffer.from(key, "base64url")).toString("base64"),
+    Buffer.alloc(31).toString("base64url"),
+    Buffer.alloc(33).toString("base64url"),
+  ];
+  for (const text of notKeys) {
+    const refused = expectFailure(await a1.book.pin("a2", text, "invited"), "certificate");
+    expect(refused.message).toBe("The device certificate is not valid.");
+    expectFailure(await a1.book.pin("a2", text, "introduced"), "certificate");
+    expect(expectValue(await a1.book.read("a2"))).toBeNull();
+  }
+
+  // The key itself is pinned, and no text that is no key becomes the presented key of the contact.
+  expect(expectValue(await a1.book.pin("a2", key, "invited"))).toEqual(invited("a2", key));
+  for (const text of notKeys) {
+    expectFailure(await a1.book.present("a2", text), "certificate");
+    expectFailure(await a1.book.verify("a2", text), "changed_key");
+    expect(await contactOf(a1.book, "a2")).toEqual(invited("a2", key));
+  }
+
+  // A key of 32 bytes in its canonical form is a key, whatever its bytes are.
+  const other = Buffer.alloc(32, 7).toString("base64url");
+  expect(expectValue(await a1.book.pin("a3", other, "introduced"))).toEqual({
+    account: "a3",
+    identityKey: other,
+    state: "introduced",
+    presentedKey: null,
+  });
+});

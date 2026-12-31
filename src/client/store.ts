@@ -51,6 +51,7 @@ const NONCE_BYTES = 12;
 
 const MESSAGES = {
   key: "The stored value does not decrypt with the storage key.",
+  encrypt: "The storage key does not encrypt the value.",
   storage: "The storage did not complete the operation.",
 } as const;
 
@@ -63,8 +64,9 @@ const encoder = new TextEncoder();
  * `storageKey` is the key for AES-256-GCM that the application gives. Each
  * `write` takes a new random nonce, so two writes of one text give different
  * bytes. A `read` of a value that does not decrypt with the storage key under
- * the name of its key gives the failure `storage_key`, and an operation that
- * the storage does not complete gives the kind `unknown`.
+ * the name of its key gives the failure `storage_key`, and so does a `write`
+ * with a storage key that does not encrypt. An operation that the storage
+ * does not complete gives the kind `unknown`.
  */
 export function openSealedStore(store: ClientStore, storageKey: CryptoKey): SealedStore {
   return {
@@ -97,11 +99,17 @@ export function openSealedStore(store: ClientStore, storageKey: CryptoKey): Seal
 
     async write(key: string, value: string): Promise<Outcome<void>> {
       const nonce = crypto.getRandomValues(new Uint8Array(NONCE_BYTES));
-      const sealed = await crypto.subtle.encrypt(
-        { name: ALGORITHM, iv: nonce, additionalData: encoder.encode(key) },
-        storageKey,
-        encoder.encode(value),
-      );
+      let sealed: ArrayBuffer;
+      try {
+        sealed = await crypto.subtle.encrypt(
+          { name: ALGORITHM, iv: nonce, additionalData: encoder.encode(key) },
+          storageKey,
+          encoder.encode(value),
+        );
+      } catch {
+        // The storage key is no key for this algorithm, or it may not encrypt.
+        return failure("storage_key", MESSAGES.encrypt);
+      }
       const bytes = new Uint8Array(NONCE_BYTES + sealed.byteLength);
       bytes.set(nonce);
       bytes.set(new Uint8Array(sealed), NONCE_BYTES);
