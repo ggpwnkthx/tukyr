@@ -1,0 +1,587 @@
+/**
+ * The publish request of a sender over HTTP.
+ *
+ * A service sends a publish request with an HTTP `POST` request to the path
+ * `/v1/messages`. The request carries the recipient, the channel, the topic,
+ * the application message, the time to live, the display text and the
+ * idempotency key. This module checks the request, gives the message its
+ * identifier and its sequence number, and queues one pending event for each
+ * member of the group of the message. The gateway holds no key of a group: it
+ * stores the text of the application message as the sender sent it.
+ *
+ * ## The route
+ *
+ * `publishRequestRoutes` adds the route `POST /v1/messages` to a router. A
+ * request with another method gets status 405 from the router, and a request
+ * of another path gets status 404. The route answers in this order, and the
+ * first check that fails gives its status:
+ *
+ * | Check | Status |
+ * | --- | --- |
+ * | the connection token is absent or not valid | 401 |
+ * | the body, the recipient, the topic or the channel is not valid | 400 |
+ * | the token names no device of its account and no rule permits the service | 403 |
+ * | there is no unbroken group for the channel, the sender and the recipient | 409 |
+ * | the message is accepted | 202 |
+ *
+ * A request without a valid connection token gets
+ * `problem(401, "Unauthorized", "The connection token is absent or not valid.")`,
+ * and a request of a service that no rule of the publish policy permits gets
+ * `problem(403, "Forbidden", "No rule permits this service, account and topic.")`.
+ *
+ * ## The member of a connection token
+ *
+ * For an account, the member of a publish request is a client device of the
+ * account of the connection token: the device whose key package has the
+ * signature key of the `cnf.jkt` claim of the token. `publishSender` finds
+ * that device: it reads the key packages of the account from the record store
+ * and tells whether one of them has the signature key of the claim. A token
+ * whose `cnf.jkt` names no device of its account is the token of a service,
+ * whose member is `service:<account>`, and the route then asks the publish
+ * policy: a token that names no device and that no rule permits gets status
+ * 403.
+ *
+ * ## The group of a message
+ *
+ * The group of a message is the unbroken group of the key that its channel,
+ * the account of its sender and its recipient give: `device/<account>/`,
+ * `conversation/<account>/<recipient>/` with the two accounts in the order of
+ * their texts, or `service/<account>/<service>`, where the service is the
+ * account of the token of a service that sends and the recipient of a device
+ * that sends to a service.
+ *
+ * ## The record of a message
+ *
+ * One accepted message is one record of the `RecordStore` with the kind
+ * `message` and the identifier `<groupId>/<messageId>`. The value of the
+ * record is the JSON text of a `MessageRecord`: it holds the text of the
+ * application message and no key of the group. The message is an event of its
+ * group, so the event log numbers it, and one pending event is written for
+ * each member of the group. The identifier of a message is a UUID of version
+ * 7, and its sequence number is the next number of its group and topic.
+ *
+ * The module writes no line to a log, and no device token leaves the device
+ * store.
+ */
+
+import type { TokenCheck, TokenClaims } from "../auth/tokens.ts";
+import type { Clock } from "../clock.ts";
+import type { PublishPolicy } from "../config.ts";
+import { openEventLog } from "../groups/events.ts";
+import { withGroupLock, type GroupStore } from "../groups/groups.ts";
+import { problem } from "../http/answers.ts";
+import type { Router } from "../http/router.ts";
+import { failure, success, type Failure, type Outcome } from "../result.ts";
+import type { DeviceStore } from "../store/devices.ts";
+import type { RecordStore } from "../store/records.ts";
+import { addPendingEvent, nextSequence, type PendingEvent } from "./queue.ts";
+import { messageExpiry, type TopicSettings, type TopicStore } from "./topics.ts";
+
+export interface PublishRequest {
+  recipient: string;
+  channel: string;
+  topic: string;
+  message: string;
+  ttlSeconds: number | null;
+  displayText: string | null;
+  idempotencyKey: string;
+}
+
+export interface MessageRecord {
+  id: string;
+  sender: string;
+  recipient: string;
+  channel: string;
+  groupId: string;
+  topic: string;
+  sequence: number;
+  expiresAt: number;
+  message: string;
+}
+
+/** The stores and the clock that the acceptance of a publish request reads. */
+export interface PublishStores {
+  policy: PublishPolicy;
+  devices: DeviceStore;
+  groups: GroupStore;
+  records: RecordStore;
+  topics: TopicStore;
+  clock: Clock;
+}
+
+/** The path of the publish request. */
+const PATH = "/v1/messages";
+
+/** The kind of the record of a message in the record store. */
+const MESSAGE_RECORD_KIND = "message";
+
+/** The kind of the record of a key package in the record store. */
+const KEY_PACKAGE_RECORD_KIND = "key-package";
+
+/** The member of the session of a service: the word `service:`, a colon and the account of its token. */
+const SERVICE_MEMBER = "service:";
+
+/** The channels of a message: the kinds of groups. */
+const CHANNELS: ReadonlySet<string> = new Set(["device", "service", "conversation"]);
+
+/** The largest number of characters of a topic, a recipient, a display text and an idempotency key. */
+const MAX_TEXT_LENGTH = 128;
+
+/** The characters of a base64url text: letters, digits, `_` and `-`, without padding. */
+const BASE64URL = /^[A-Za-z0-9_-]+$/;
+
+/**
+ * Reads the publish request of the body of an HTTP request and checks it.
+ *
+ * The body is a JSON object with the keys `recipient`, `channel`, `topic` and
+ * `message`, and the optional keys `ttl_seconds`, `display_text` and
+ * `idempotency_key`. A key that the body does not hold, or holds as `null`,
+ * gives `null` for the time to live and for the display text, and the empty
+ * text for the idempotency key. A key that this module does not know is not
+ * read.
+ *
+ * The checks run in this order, and the first one that fails gives a failure
+ * of the reason `bad_request`:
+ *
+ * | Check | Message of the failure |
+ * | --- | --- |
+ * | the body is not a JSON object with the four texts | `The body of the request is not a publish request.` |
+ * | the recipient is empty, holds the character `/`, is longer than 128 characters or holds a control character | `The recipient, the topic or the channel is not valid.` |
+ * | the topic is empty, is longer than 128 characters or holds a control character | `The recipient, the topic or the channel is not valid.` |
+ * | the channel is not `device`, `service` or `conversation` | `The recipient, the topic or the channel is not valid.` |
+ * | the application message is not a base64url text | `The application message is not valid.` |
+ * | the time to live is not a whole number of seconds | `The time to live is not valid.` |
+ * | the display text is longer than 128 characters | `The display text is not valid.` |
+ * | the idempotency key is not 1 to 128 printable characters | `The idempotency key is not valid.` |
+ *
+ * The function reads the body of the request and no store, and it writes
+ * nothing. It takes the claims of the connection token, the device store and
+ * the group store of the gateway: the member of the token and the group of
+ * the message are found after this check, by `publishSender` and by
+ * `acceptPublishRequest`. A device record holds the identifiers of the key
+ * packages of a device and not their signature keys, so the member of a token
+ * cannot be found with the device store alone.
+ */
+export async function checkPublishRequest(
+  request: Request,
+  claims: TokenClaims,
+  devices: DeviceStore,
+  groups: GroupStore,
+): Promise<Outcome<PublishRequest>> {
+  return readRequest(request);
+}
+
+/**
+ * Finds the member of a connection token.
+ *
+ * The member is the device of the account of the token whose key package has
+ * the signature key of the `cnf.jkt` claim: the device identifier of that
+ * device, which the device store holds as a device of the account. A key
+ * package whose device is not a registered device of the account names no
+ * device.
+ *
+ * A token whose `cnf.jkt` names no device of its account is the token of a
+ * service: the member is `service:<account>`. The function does not tell
+ * whether a rule permits that service, so a caller asks the publish policy.
+ *
+ * The function reads the records of the key packages of the account from the
+ * record store, because the device record holds the identifiers of the key
+ * packages and not their signature keys. A record of the kind `key-package`
+ * that is not a key package record gives the failure `corrupt`, and a failure
+ * of a store is given as it is. The function writes nothing.
+ */
+export async function publishSender(claims: TokenClaims, devices: DeviceStore, records: RecordStore): Promise<Outcome<string>> {
+  const account = claims.subject;
+  if (!isName(account)) return invalidToken();
+
+  const ids = await records.list(KEY_PACKAGE_RECORD_KIND);
+  if (!ids.ok) return ids;
+  for (const id of ids.value) {
+    if (!id.startsWith(`${account}/`)) continue;
+    const read = await records.read(KEY_PACKAGE_RECORD_KIND, id);
+    if (!read.ok) {
+      // A key package that went between the list and the read names no device.
+      if (read.kind === "failure" && read.reason === "not_found") continue;
+      return read;
+    }
+    const item = parseKeyPackage(read.value);
+    if (item === null || item.account !== account || `${item.account}/${item.id}` !== id) {
+      return failure("corrupt", "A key-package record of the data directory is not a key-package record.");
+    }
+    if ((await thumbprint(item.signatureKey)) !== claims.jkt) continue;
+
+    const device = await devices.read(`${account}/${item.deviceId}`);
+    if (!device.ok) {
+      // The key package names a device that is not registered to the account.
+      if (device.kind === "failure" && device.reason === "not_found") continue;
+      return device;
+    }
+    if (device.value.account !== account || device.value.deviceId !== item.deviceId) continue;
+    return success(device.value.deviceId);
+  }
+  return success(`${SERVICE_MEMBER}${account}`);
+}
+
+/**
+ * Accepts a publish request that passed every check and gives the record of
+ * its message.
+ *
+ * The `sender` is the member of the message: the device identifier of a
+ * client device, or `service:<account>` for a service. The `account` is the
+ * account of the connection token, which is the name of the service when the
+ * sender is a service.
+ *
+ * The function finds the unbroken group of the channel, the sender and the
+ * recipient. A request without such a group gets
+ * `failure("conflict", "There is no group for this channel, sender and recipient.")`.
+ * The messages of one group take the turn of the group, so that a message of
+ * an epoch gets its event number before the commit that ends that epoch: the
+ * record of the group is read again inside the turn, and a group that is
+ * broken or gone gives the same failure.
+ *
+ * The message gets the next sequence number of its group and topic, an
+ * identifier that is a UUID of version 7, and the expiry time of the settings
+ * of the topic of the recipient and the time to live of the sender. Then the
+ * event log numbers the message as an event of its group, the record of the
+ * message is written, and one pending event is written for each member of the
+ * group. Every write is in the record store before the function answers. A
+ * write that fails gives the failure of the store.
+ */
+export async function acceptPublishRequest(
+  request: PublishRequest,
+  sender: string,
+  account: string,
+  stores: PublishStores,
+): Promise<Outcome<MessageRecord>> {
+  if (!CHANNELS.has(request.channel) || !isTopic(request.topic) || !isRecipient(request.recipient)) return invalidNames();
+  if (!isName(account) || !isName(sender)) return invalidSender();
+
+  const found = await stores.groups.find(groupKeyOf(request, account, sender));
+  if (!found.ok) {
+    if (found.kind === "failure" && found.reason === "not_found") return noGroup();
+    return found;
+  }
+  const groupId = found.value.id;
+  return withGroupLock(groupId, () => acceptInGroup(request, sender, account, groupId, stores));
+}
+
+/**
+ * Answers a publish request that the gateway accepted.
+ *
+ * The answer has the given status and the JSON object with the keys
+ * `message_id` and `sequence`.
+ */
+export function publishAnswer(status: number, messageId: string, sequence: number): Response {
+  return new Response(JSON.stringify({ message_id: messageId, sequence }), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+/**
+ * Adds the route `POST /v1/messages` to a router.
+ *
+ * A request with another method gets status 405, and a request without a
+ * valid connection token gets status 401 and changes nothing. A request whose
+ * body is not a publish request gets status 400. A request whose token names
+ * no device of its account is a request of a service: it gets status 403
+ * unless a rule of the publish policy permits the service, the recipient and
+ * the topic. A request without an unbroken group gets status 409.
+ *
+ * An accepted request answers with status 202 and the keys `message_id` and
+ * `sequence`. The route holds no state of its own, and it writes nothing to
+ * a log.
+ *
+ * `check` checks the connection token of the request, which is a bound check
+ * when the gateway wires one.
+ */
+export function publishRequestRoutes(router: Router, check: TokenCheck, stores: PublishStores): void {
+  router.add("POST", PATH, async (request: Request): Promise<Response> => {
+    const claims = await check(request);
+    if (!claims.ok) return problem(401, "Unauthorized", "The connection token is absent or not valid.");
+
+    const checked = await checkPublishRequest(request, claims.value, stores.devices, stores.groups);
+    if (!checked.ok) {
+      return checked.kind === "failure" && checked.reason === "bad_request"
+        ? problem(400, "Invalid request", checked.message)
+        : problem(500, "Internal Server Error", "The gateway could not read the publish request.");
+    }
+
+    const sender = await publishSender(claims.value, stores.devices, stores.records);
+    if (!sender.ok) {
+      return problem(500, "Internal Server Error", "The gateway could not find the member of the connection token.");
+    }
+    if (isServiceMember(sender.value) && !stores.policy.permits(claims.value.subject, checked.value.recipient, checked.value.topic)) {
+      return problem(403, "Forbidden", "No rule permits this service, account and topic.");
+    }
+
+    const accepted = await acceptPublishRequest(checked.value, sender.value, claims.value.subject, stores);
+    if (!accepted.ok) {
+      return accepted.kind === "failure" && accepted.reason === "conflict"
+        ? problem(409, "Conflict", accepted.message)
+        : problem(500, "Internal Server Error", "The gateway could not accept the message.");
+    }
+    return publishAnswer(202, accepted.value.id, accepted.value.sequence);
+  });
+}
+
+/** Accepts a message in the group of its identifier, while the caller holds the turn of the group. */
+async function acceptInGroup(
+  request: PublishRequest,
+  sender: string,
+  account: string,
+  groupId: string,
+  stores: PublishStores,
+): Promise<Outcome<MessageRecord>> {
+  const current = await stores.groups.read(groupId);
+  if (!current.ok) {
+    if (current.kind === "failure" && current.reason === "not_found") return noGroup();
+    return current;
+  }
+  const group = current.value;
+  if (group.broken) return noGroup();
+
+  const sequence = await nextSequence(stores.records, group.id, request.topic);
+  if (!sequence.ok) return sequence;
+
+  const settings = await readSettings(stores.topics, request.recipient, request.topic);
+  if (!settings.ok) return settings;
+
+  const now = stores.clock.now();
+  const expiresAt = messageExpiry(settings.value, request.ttlSeconds, now);
+  const message: MessageRecord = {
+    id: messageId(now),
+    sender,
+    recipient: request.recipient,
+    channel: request.channel,
+    groupId: group.id,
+    topic: request.topic,
+    sequence: sequence.value,
+    expiresAt,
+    message: request.message,
+  };
+
+  // The message is an event of its group: the event log gives it the next number of the group.
+  const event = await openEventLog(stores.records).append(group.id, "message", group.epoch, sender, request.message);
+  if (!event.ok) return event;
+
+  const written = await stores.records.write(MESSAGE_RECORD_KIND, `${group.id}/${message.id}`, JSON.stringify(message));
+  if (!written.ok) return written;
+
+  const pending: PendingEvent = {
+    account,
+    deviceId: sender,
+    groupId: group.id,
+    number: event.value.number,
+    messageId: message.id,
+    topic: request.topic,
+    sequence: sequence.value,
+    expiresAt,
+  };
+  const added = await addPendingEvent(stores.records, group, pending);
+  if (!added.ok) return added;
+  return success(message);
+}
+
+/** Reads the body of a request and checks it. */
+async function readRequest(request: Request): Promise<Outcome<PublishRequest>> {
+  let text: string;
+  try {
+    text = await request.text();
+  } catch {
+    return malformed();
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return malformed();
+  }
+  if (!isRecord(parsed)) return malformed();
+
+  const { recipient, channel, topic, message, ttl_seconds: ttlSeconds, display_text: displayText, idempotency_key: idempotencyKey } = parsed;
+  if (typeof recipient !== "string" || typeof channel !== "string" || typeof topic !== "string" || typeof message !== "string") {
+    return malformed();
+  }
+  if (!isRecipient(recipient) || !isTopic(topic) || !CHANNELS.has(channel)) return invalidNames();
+  if (!BASE64URL.test(message)) return invalidMessage();
+
+  const ttl = readTtl(ttlSeconds);
+  if (!ttl.ok) return ttl;
+  const display = readDisplayText(displayText);
+  if (!display.ok) return display;
+  const key = readIdempotencyKey(idempotencyKey);
+  if (!key.ok) return key;
+
+  return success({
+    recipient,
+    channel,
+    topic,
+    message,
+    ttlSeconds: ttl.value,
+    displayText: display.value,
+    idempotencyKey: key.value,
+  });
+}
+
+/** The time to live of the body: a whole number of seconds, or `null` when the body holds none. */
+function readTtl(value: unknown): Outcome<number | null> {
+  if (value === undefined || value === null) return success(null);
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) {
+    return failure("bad_request", "The time to live is not valid.");
+  }
+  return success(value);
+}
+
+/** The display text of the body: a text of at most 128 characters, or `null` when the body holds none. */
+function readDisplayText(value: unknown): Outcome<string | null> {
+  if (value === undefined || value === null) return success(null);
+  if (typeof value !== "string" || value.length > MAX_TEXT_LENGTH) {
+    return failure("bad_request", "The display text is not valid.");
+  }
+  return success(value);
+}
+
+/** The idempotency key of the body: 1 to 128 printable characters, or the empty text when the body holds none. */
+function readIdempotencyKey(value: unknown): Outcome<string> {
+  if (value === undefined || value === null || value === "") return success("");
+  if (typeof value !== "string" || !isPrintable(value) || value.length > MAX_TEXT_LENGTH) {
+    return failure("bad_request", "The idempotency key is not valid.");
+  }
+  return success(value);
+}
+
+/** The settings of the topic of a recipient, or `null` if the recipient has no settings for the topic. */
+async function readSettings(topics: TopicStore, account: string, topic: string): Promise<Outcome<TopicSettings | null>> {
+  const settings = await topics.get(account, topic);
+  if (settings.ok) return success(settings.value);
+  if (settings.kind === "failure" && settings.reason === "not_found") return success(null);
+  return settings;
+}
+
+/** The key of the group of a message: its channel, its sorted accounts and its service, joined by the character `/`. */
+function groupKeyOf(request: PublishRequest, account: string, sender: string): string {
+  if (request.channel === "service") {
+    // The account of the group is the recipient of a service that sends, and the account of a device that sends to a service.
+    return isServiceMember(sender)
+      ? `service/${request.recipient}/${account}`
+      : `service/${account}/${request.recipient}`;
+  }
+  if (request.channel === "conversation") {
+    return `conversation/${[account, request.recipient].sort().join("/")}/`;
+  }
+  return `device/${account}/`;
+}
+
+/**
+ * The identifier of a message: a UUID of version 7 whose first 48 bits are
+ * the time of the acceptance in milliseconds, whose version is 7 and whose
+ * variant is the variant of RFC 9562.
+ */
+function messageId(now: number): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  let milliseconds = Math.floor(now) * 1000;
+  for (let index = 5; index >= 0; index -= 1) {
+    bytes[index] = milliseconds % 256;
+    milliseconds = Math.floor(milliseconds / 256);
+  }
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x70;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+  const hex = Buffer.from(bytes).toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/** The fields of a key package record that name its device and its signature key. */
+interface StoredKeyPackage {
+  account: string;
+  id: string;
+  deviceId: string;
+  signatureKey: string;
+}
+
+/** The fields of the text of a record of a key package, or `null` if the text is not such a record. */
+function parseKeyPackage(value: string): StoredKeyPackage | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed)) return null;
+  const { account, id, deviceId, signatureKey } = parsed;
+  if (typeof account !== "string" || typeof id !== "string" || typeof deviceId !== "string" || typeof signatureKey !== "string") {
+    return null;
+  }
+  if (!isName(account) || !isName(id) || !isName(deviceId)) return null;
+  return { account, id, deviceId, signatureKey };
+}
+
+/**
+ * The RFC 7638 thumbprint of an Ed25519 public key: the base64url of the
+ * SHA-256 hash of the JSON Web Key `{"crv":"Ed25519","kty":"OKP","x":"…"}`,
+ * whose members are in lexicographic order and hold no white space. The value
+ * `x` is the base64url of the raw public key, which is the `signature_key` of
+ * the leaf of a key package.
+ */
+async function thumbprint(signatureKey: string): Promise<string> {
+  const jwk = JSON.stringify({ crv: "Ed25519", kty: "OKP", x: signatureKey });
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(jwk));
+  return Buffer.from(digest).toString("base64url");
+}
+
+/** Tells whether a member is the member of a service. */
+function isServiceMember(member: string): boolean {
+  return member.startsWith(SERVICE_MEMBER);
+}
+
+/** A recipient: a printable text of 1 to 128 characters that holds no character `/`. */
+function isRecipient(value: string): boolean {
+  return isName(value) && isPrintable(value) && value.length <= MAX_TEXT_LENGTH;
+}
+
+/** A topic: a printable text of 1 to 128 characters. */
+function isTopic(value: string): boolean {
+  return value !== "" && isPrintable(value) && value.length <= MAX_TEXT_LENGTH;
+}
+
+/** Tells whether a text holds no control character. */
+function isPrintable(value: string): boolean {
+  for (const character of value) {
+    const code = character.codePointAt(0) ?? 0;
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return false;
+  }
+  return true;
+}
+
+/** A name that is a whole segment of the identifier of a record. */
+function isName(value: string): boolean {
+  return value !== "" && !value.includes("/");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function malformed(): Failure {
+  return failure("bad_request", "The body of the request is not a publish request.");
+}
+
+function invalidNames(): Failure {
+  return failure("bad_request", "The recipient, the topic or the channel is not valid.");
+}
+
+function invalidMessage(): Failure {
+  return failure("bad_request", "The application message is not valid.");
+}
+
+function invalidSender(): Failure {
+  return failure("invalid", "The account and the member of a message must not be empty and must not hold the character /.");
+}
+
+function invalidToken(): Failure {
+  return failure("invalid", "The subject of the connection token is not a name.");
+}
+
+function noGroup(): Failure {
+  return failure("conflict", "There is no group for this channel, sender and recipient.");
+}
