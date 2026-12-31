@@ -9,6 +9,7 @@
  * so `DATA_DIR` becomes `dataDir`.
  */
 
+import { createECDH } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { failure, success, type Outcome } from "./result.ts";
 
@@ -93,6 +94,12 @@ const WHOLE_NUMBER = /^\d+$/;
 /** The bytes of a raw Ed25519 public key. */
 const OPERATOR_KEY_BYTES = 32;
 
+/** The bytes of an uncompressed public key of the P-256 curve. */
+const VAPID_PUBLIC_KEY_BYTES = 65;
+
+/** The bytes of a private key of the P-256 curve. */
+const VAPID_PRIVATE_KEY_BYTES = 32;
+
 /**
  * Reads the configuration from the environment.
  *
@@ -152,6 +159,29 @@ export function loadConfig(env: Record<string, string | undefined>): Outcome<Con
   const oidcClientSecret = secret("OIDC_CLIENT_SECRET_FILE", oidcClientSecretFile);
   const dataKey = secret("DATA_KEY_FILE", dataKeyFile);
   const vapidPrivateKey = secret("VAPID_PRIVATE_KEY_FILE", vapidPrivateKeyFile);
+
+  // The VAPID settings are valid only together (PSH-48): a setting that is
+  // given without the others names the settings that are missing. A gateway
+  // without any of the three settings is allowed: it configures no adapter of
+  // Web Push, and the composition of the gateway decides about that.
+  const vapidGiven = [vapidSubject !== "", vapidPublicKey !== "", vapidPrivateKeyFile !== ""];
+  if (vapidGiven.some((given) => given)) {
+    const names = ["VAPID_SUBJECT", "VAPID_PUBLIC_KEY", "VAPID_PRIVATE_KEY_FILE"];
+    names.forEach((name, index) => {
+      if (!vapidGiven[index] && !invalid.includes(name)) invalid.push(name);
+    });
+  }
+  // A VAPID setting that is given must be valid, and the two keys must be one
+  // key pair. A key whose shape is not valid is named for its own setting, and
+  // two keys of the right shape that are no pair are named for the private key.
+  const publicKeyValid = vapidPublicKey !== "" && isVapidPublicKey(vapidPublicKey);
+  const privateKeyValid = vapidPrivateKey !== "" && isVapidPrivateKey(vapidPrivateKey);
+  if (vapidSubject !== "" && !isVapidSubject(vapidSubject)) invalid.push("VAPID_SUBJECT");
+  if (vapidPublicKey !== "" && !publicKeyValid) invalid.push("VAPID_PUBLIC_KEY");
+  if (vapidPrivateKey !== "" && !privateKeyValid) invalid.push("VAPID_PRIVATE_KEY_FILE");
+  if (publicKeyValid && privateKeyValid && !isVapidKeyPair(vapidPublicKey, vapidPrivateKey)) {
+    invalid.push("VAPID_PRIVATE_KEY_FILE");
+  }
 
   if (invalid.length > 0) {
     return failure("invalid", `Missing or invalid settings: ${invalid.join(", ")}.`);
@@ -386,6 +416,57 @@ function parsePublishRules(document: string): PublishRule[] | null {
     rules.push({ service, account, topics });
   }
   return rules;
+}
+
+/** A VAPID subject is a `mailto` address or an `https` address. */
+function isVapidSubject(value: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  if (url.protocol === "https:") return parseUrl(value) !== null;
+  return url.protocol === "mailto:" && /^[^@\s]+@[^@\s]+$/.test(url.pathname);
+}
+
+/**
+ * A VAPID public key is the base64url text of 65 bytes that start with the
+ * byte `0x04`: an uncompressed point of the P-256 curve.
+ *
+ * The function checks the shape of the key only. That the point is on the
+ * curve is checked with the private key, by `isVapidKeyPair`: a key pair is
+ * configured as a whole or not at all.
+ */
+function isVapidPublicKey(value: string): boolean {
+  if (!BASE64URL.test(value)) return false;
+  const bytes = Buffer.from(value, "base64url");
+  return bytes.length === VAPID_PUBLIC_KEY_BYTES && bytes[0] === 0x04;
+}
+
+/** A VAPID private key is the base64url text of 32 bytes. */
+function isVapidPrivateKey(value: string): boolean {
+  if (!BASE64URL.test(value)) return false;
+  return Buffer.from(value, "base64url").length === VAPID_PRIVATE_KEY_BYTES;
+}
+
+/**
+ * Tells whether a private key is the private key of a public key of the
+ * P-256 curve.
+ *
+ * The function derives the public key of the private key and compares it with
+ * the given public key, so that a public key of another key pair, and a
+ * public key whose point is not on the curve, are not valid. A private key
+ * that is no scalar of the curve is not valid either.
+ */
+function isVapidKeyPair(publicKey: string, privateKey: string): boolean {
+  try {
+    const pair = createECDH("prime256v1");
+    pair.setPrivateKey(Buffer.from(privateKey, "base64url"));
+    return pair.getPublicKey().equals(Buffer.from(publicKey, "base64url"));
+  } catch {
+    return false;
+  }
 }
 
 /** A JSON object that maps a key identifier to a base64url Ed25519 public key. */
