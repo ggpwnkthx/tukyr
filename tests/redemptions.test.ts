@@ -15,7 +15,7 @@ import { createTokenCheck, type TokenCheck } from "../src/auth/tokens.ts";
 import type { Clock } from "../src/clock.ts";
 import { loadConfig, type Config } from "../src/config.ts";
 import { createRouter, type Router } from "../src/http/router.ts";
-import { inviteRoutes, openInviteStore, type InviteStore } from "../src/invites/invites.ts";
+import { inviteRoutes, openInviteStore, type InviteRecord, type InviteStore } from "../src/invites/invites.ts";
 import { redemptionRoutes } from "../src/invites/redemptions.ts";
 import { openGrantStore, type GrantStore } from "../src/messaging/grants.ts";
 import { failure, type Outcome } from "../src/result.ts";
@@ -138,7 +138,7 @@ async function restarted(): Promise<{ invites: InviteStore; grants: GrantStore; 
   return { invites: inviteStore, grants: grantStore, router: routes(inviteStore, grantStore) };
 }
 
-/** A grant store whose write of a grant fails when the pair of accounts matches. */
+/** A grant store whose writes of a grant, the set and the removal, fail when the pair of accounts matches. */
 function failingGrants(inner: GrantStore, fails: (account: string, sender: string) => boolean): GrantStore {
   return {
     set(account: string, sender: string, state: string): Promise<Outcome<void>> {
@@ -152,7 +152,30 @@ function failingGrants(inner: GrantStore, fails: (account: string, sender: strin
       return inner.list(account);
     },
     remove(account: string, sender: string): Promise<Outcome<void>> {
+      if (fails(account, sender)) return Promise.resolve(failure("unremovable", "The grant cannot be removed."));
       return inner.remove(account, sender);
+    },
+  };
+}
+
+/** An invite store whose save of the given invites fails. */
+function failingSaves(inner: InviteStore, ids: string[]): InviteStore {
+  return {
+    create(record: InviteRecord): Promise<Outcome<void>> {
+      return inner.create(record);
+    },
+    read(id: string): Promise<Outcome<InviteRecord>> {
+      return inner.read(id);
+    },
+    save(record: InviteRecord): Promise<Outcome<void>> {
+      if (ids.includes(record.id)) return Promise.resolve(failure("unwritable", "The record cannot be written."));
+      return inner.save(record);
+    },
+    remove(id: string): Promise<Outcome<void>> {
+      return inner.remove(id);
+    },
+    list(account: string): Promise<Outcome<InviteRecord[]>> {
+      return inner.list(account);
     },
   };
 }
@@ -496,4 +519,121 @@ test("IDN-31: a declined redemption leaves no grant", async () => {
   expect(await stateOf(grants, "a3", "a1")).toBe("replied");
   expect(await stateOf(grants, "a1", "a3")).toBeNull();
   expect(await inviteOf("a1", kept.id)).toMatchObject({ state: "declined", redeemer: "a3" });
+});
+
+test("IDN-31: a decline leaves the grant of another invite", async () => {
+  // The first invite created the grant of `a2` for `a1`, the second one found it.
+  const first = await createInvite("a1");
+  const second = await createInvite("a1");
+  expect((await redeem(first, "a2")).status).toBe(200);
+  expect((await redeem(second, "a2")).status).toBe(200);
+  expect(await stateOf(grants, "a2", "a1")).toBe("granted");
+
+  // Accepting the second invite and declining the first one keeps the grant that the second one needs.
+  expect((await decide(second.id, "a1", "accepted")).status).toBe(200);
+  expect((await decide(first.id, "a1", "declined")).status).toBe(200);
+  expect(await stateOf(grants, "a2", "a1")).toBe("granted");
+  expect(await stateOf(grants, "a1", "a2")).toBe("granted");
+  expect(await inviteOf("a1", first.id)).toMatchObject({ state: "declined" });
+  expect(await inviteOf("a1", second.id)).toMatchObject({ state: "accepted" });
+
+  // Declining the first invite and then the second one leaves no grant, and so does the other order.
+  for (const order of [1, 2]) {
+    const one = await createInvite("a1");
+    const two = await createInvite("a1");
+    expect((await redeem(one, "a3")).status).toBe(200);
+    expect((await redeem(two, "a3")).status).toBe(200);
+    const [earlier, later] = order === 1 ? [one, two] : [two, one];
+    expect((await decide(earlier.id, "a1", "declined")).status).toBe(200);
+    // The other invite waits for its decision, so the grant stays.
+    expect(await stateOf(grants, "a3", "a1")).toBe("granted");
+    expect((await decide(later.id, "a1", "declined")).status).toBe(200);
+    expect(await stateOf(grants, "a3", "a1")).toBeNull();
+    expect(await stateOf(grants, "a1", "a3")).toBeNull();
+  }
+
+  // Two decisions at the same moment on the two invites run one after the other.
+  const one = await createInvite("a1");
+  const two = await createInvite("a1");
+  expect((await redeem(one, "a4")).status).toBe(200);
+  expect((await redeem(two, "a4")).status).toBe(200);
+  const [accepted, declined] = await Promise.all([decide(two.id, "a1", "accepted"), decide(one.id, "a1", "declined")]);
+  expect([accepted.status, declined.status]).toEqual([200, 200]);
+  expect(await stateOf(grants, "a4", "a1")).toBe("granted");
+  expect(await stateOf(grants, "a1", "a4")).toBe("granted");
+  expect(await inviteOf("a1", one.id)).toMatchObject({ state: "declined" });
+  expect(await inviteOf("a1", two.id)).toMatchObject({ state: "accepted" });
+
+  const three = await createInvite("a1");
+  const four = await createInvite("a1");
+  expect((await redeem(three, "a5")).status).toBe(200);
+  expect((await redeem(four, "a5")).status).toBe(200);
+  const [firstDeclined, secondDeclined] = await Promise.all([
+    decide(three.id, "a1", "declined"),
+    decide(four.id, "a1", "declined"),
+  ]);
+  expect([firstDeclined.status, secondDeclined.status]).toEqual([200, 200]);
+  expect(await stateOf(grants, "a5", "a1")).toBeNull();
+  expect(await stateOf(grants, "a1", "a5")).toBeNull();
+
+  // An invite of the other account between the two needs the grant as well.
+  const mine = await createInvite("a1");
+  const theirs = await createInvite("a6");
+  expect((await redeem(mine, "a6")).status).toBe(200);
+  expect((await redeem(theirs, "a1")).status).toBe(200);
+  expect((await decide(mine.id, "a1", "declined")).status).toBe(200);
+  expect(await stateOf(grants, "a6", "a1")).toBe("granted");
+  expect(await stateOf(grants, "a1", "a6")).toBe("granted");
+});
+
+test("IDN-31: a decline after a failed save can be repeated", async () => {
+  const invite = await createInvite("a1");
+  expect((await redeem(invite, "a2")).status).toBe(200);
+
+  // The invite cannot be saved: it stays waiting and its grant stays as the redemption left it.
+  const failing = routes(failingSaves(invites, [invite.id]), grants);
+  const refused = await failing.handle(
+    await tokenRequest("PUT", `${INVITES_URL}/${invite.id}/decision`, "a1", { decision: "declined" }),
+  );
+  expect(refused.status).toBe(500);
+  expect(await inviteOf("a1", invite.id)).toMatchObject({ state: "waiting", redeemer: "a2" });
+  expect(await stateOf(grants, "a2", "a1")).toBe("granted");
+
+  // The second decline gives the right result.
+  expect((await decide(invite.id, "a1", "declined")).status).toBe(200);
+  expect(await stateOf(grants, "a2", "a1")).toBeNull();
+  expect(await inviteOf("a1", invite.id)).toMatchObject({ state: "declined" });
+
+  // The grant cannot be restored: the invite stays waiting and the grant stays.
+  const other = await createInvite("a1");
+  expect((await redeem(other, "a3")).status).toBe(200);
+  const stuck = routes(invites, failingGrants(grants, (account, sender) => account === "a3" && sender === "a1"));
+  const undecided = await stuck.handle(
+    await tokenRequest("PUT", `${INVITES_URL}/${other.id}/decision`, "a1", { decision: "declined" }),
+  );
+  expect(undecided.status).toBe(500);
+  expect(await inviteOf("a1", other.id)).toMatchObject({ state: "waiting", redeemer: "a3" });
+  expect(await stateOf(grants, "a3", "a1")).toBe("granted");
+  expect((await decide(other.id, "a1", "declined")).status).toBe(200);
+  expect(await stateOf(grants, "a3", "a1")).toBeNull();
+
+  // With another invite of the same redeemer waiting, a failed save leaves both invites waiting.
+  const one = await createInvite("a1");
+  const two = await createInvite("a1");
+  expect((await redeem(one, "a4")).status).toBe(200);
+  expect((await redeem(two, "a4")).status).toBe(200);
+  const failingOne = routes(failingSaves(invites, [one.id]), grants);
+  const again = await failingOne.handle(
+    await tokenRequest("PUT", `${INVITES_URL}/${one.id}/decision`, "a1", { decision: "declined" }),
+  );
+  expect(again.status).toBe(500);
+  expect(await inviteOf("a1", one.id)).toMatchObject({ state: "waiting" });
+  expect(await inviteOf("a1", two.id)).toMatchObject({ state: "waiting" });
+  expect(await stateOf(grants, "a4", "a1")).toBe("granted");
+
+  // The second decline of the first invite and the decline of the second one leave no grant.
+  expect((await decide(one.id, "a1", "declined")).status).toBe(200);
+  expect(await stateOf(grants, "a4", "a1")).toBe("granted");
+  expect((await decide(two.id, "a1", "declined")).status).toBe(200);
+  expect(await stateOf(grants, "a4", "a1")).toBeNull();
 });
