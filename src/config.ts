@@ -111,6 +111,19 @@ export interface Config {
 const DEFAULT_PORT = 8080;
 const DEFAULT_TOKEN_MAX_LIFETIME_SECONDS = 3600;
 
+/**
+ * The largest number of seconds a setting may hold when its value becomes the
+ * delay of a timer of the runtime: `setTimeout` takes at most 2147483647
+ * milliseconds, and it fires at once above that.
+ *
+ * The settings whose value becomes a timer are `AUTHENTICATE_TIMEOUT_SECONDS`
+ * (the timer of the first frame of a session), `PUSH_RETRY_DELAYS_SECONDS`
+ * (the waits between two attempts of a push notification) and
+ * `WEBPUSH_INACTIVITY_SECONDS` (the end of a request to a push service that
+ * sends no answer).
+ */
+const MAX_TIMER_SECONDS = 2_147_483;
+
 /*
  * The defaults of the limits. A module that takes a limit through a parameter
  * imports its default from here, so that the number of a limit is in one place.
@@ -290,7 +303,7 @@ export function loadConfig(env: Record<string, string | undefined>): Outcome<Con
   const sessionFramesPerMinute = integer(env, "SESSION_FRAMES_PER_MINUTE", DEFAULT_SESSION_FRAMES_PER_MINUTE, 1, Number.MAX_SAFE_INTEGER, invalid);
   const sessionMaxFrameBytes = integer(env, "SESSION_MAX_FRAME_BYTES", DEFAULT_SESSION_MAX_FRAME_BYTES, 1, Number.MAX_SAFE_INTEGER, invalid);
   const sessionMaxUnsentBytes = integer(env, "SESSION_MAX_UNSENT_BYTES", DEFAULT_SESSION_MAX_UNSENT_BYTES, 1, Number.MAX_SAFE_INTEGER, invalid);
-  const authenticateTimeoutSeconds = integer(env, "AUTHENTICATE_TIMEOUT_SECONDS", DEFAULT_AUTHENTICATE_TIMEOUT_SECONDS, 1, Number.MAX_SAFE_INTEGER, invalid);
+  const authenticateTimeoutSeconds = integer(env, "AUTHENTICATE_TIMEOUT_SECONDS", DEFAULT_AUTHENTICATE_TIMEOUT_SECONDS, 1, MAX_TIMER_SECONDS, invalid);
   const heartbeatIntervalSeconds = integer(env, "HEARTBEAT_INTERVAL_SECONDS", DEFAULT_HEARTBEAT_INTERVAL_SECONDS, 1, Number.MAX_SAFE_INTEGER, invalid);
   const heartbeatTimeoutSeconds = integer(env, "HEARTBEAT_TIMEOUT_SECONDS", DEFAULT_HEARTBEAT_TIMEOUT_SECONDS, 1, Number.MAX_SAFE_INTEGER, invalid);
   const issuerKeysRefreshIntervalSeconds = integer(
@@ -330,11 +343,11 @@ export function loadConfig(env: Record<string, string | undefined>): Outcome<Con
     "PUSH_RETRY_DELAYS_SECONDS",
     DEFAULT_PUSH_RETRY_DELAYS_SECONDS,
     1,
-    Number.MAX_SAFE_INTEGER,
+    MAX_TIMER_SECONDS,
     invalid,
   );
   const webpushMaxPayloadBytes = integer(env, "WEBPUSH_MAX_PAYLOAD_BYTES", DEFAULT_WEBPUSH_MAX_PAYLOAD_BYTES, 1, WEBPUSH_MAX_PAYLOAD_BYTES, invalid);
-  const webpushInactivitySeconds = integer(env, "WEBPUSH_INACTIVITY_SECONDS", DEFAULT_WEBPUSH_INACTIVITY_SECONDS, 1, Number.MAX_SAFE_INTEGER, invalid);
+  const webpushInactivitySeconds = integer(env, "WEBPUSH_INACTIVITY_SECONDS", DEFAULT_WEBPUSH_INACTIVITY_SECONDS, 1, MAX_TIMER_SECONDS, invalid);
   const vapidLifetimeSeconds = integer(env, "VAPID_LIFETIME_SECONDS", DEFAULT_VAPID_LIFETIME_SECONDS, 1, VAPID_LIFETIME_SECONDS, invalid);
 
   // A secret file that cannot be read makes its setting invalid, and a secret
@@ -357,6 +370,27 @@ export function loadConfig(env: Record<string, string | undefined>): Outcome<Con
   const oidcClientSecret = secret("OIDC_CLIENT_SECRET_FILE", oidcClientSecretFile);
   const dataKey = secret("DATA_KEY_FILE", dataKeyFile);
   const vapidPrivateKey = secret("VAPID_PRIVATE_KEY_FILE", vapidPrivateKeyFile);
+
+  // A session must answer a heartbeat before the next one reaches it: a
+  // timeout that is not larger than the interval closes the session between
+  // two heartbeat frames. The setting that must be larger is named.
+  if (
+    !invalid.includes("HEARTBEAT_INTERVAL_SECONDS") &&
+    !invalid.includes("HEARTBEAT_TIMEOUT_SECONDS") &&
+    heartbeatTimeoutSeconds <= heartbeatIntervalSeconds
+  ) {
+    invalid.push("HEARTBEAT_TIMEOUT_SECONDS");
+  }
+  // The lifetime of a message on a topic without settings cannot be longer
+  // than the largest lifetime of a topic. The setting that must not be above
+  // the other is named.
+  if (
+    !invalid.includes("MESSAGE_DEFAULT_TTL_SECONDS") &&
+    !invalid.includes("MESSAGE_MAX_TTL_SECONDS") &&
+    messageDefaultTtlSeconds > messageMaxTtlSeconds
+  ) {
+    invalid.push("MESSAGE_DEFAULT_TTL_SECONDS");
+  }
 
   // The VAPID settings are valid only together (PSH-48): a setting that is
   // given without the others names the settings that are missing. A gateway

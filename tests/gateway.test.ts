@@ -19,6 +19,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import type { Clock } from "../src/clock.ts";
+import { loadConfig, type Config } from "../src/config.ts";
 import { startGateway, type GatewayHandle, type GatewayOptions } from "../src/gateway.ts";
 import { openRecordStore, type RecordStore } from "../src/store/records.ts";
 import { failure, success, type Failure, type Outcome, type Unknown } from "../src/result.ts";
@@ -232,12 +233,35 @@ function groupId(): string {
 }
 
 /** Waits for a condition of a test, and gives up after the seconds that a frame may take. */
-async function waitFor(condition: () => boolean | Promise<boolean>, what: string): Promise<void> {
+async function waitFor(condition: () => boolean | Promise<boolean>, what: string | (() => string)): Promise<void> {
   const deadline = Date.now() + WAIT_MS;
   while (!(await condition())) {
-    if (Date.now() >= deadline) throw new Error(`The test waited ${WAIT_MS} ms for ${what}.`);
+    if (Date.now() >= deadline) {
+      throw new Error(`The test waited ${WAIT_MS} ms for ${typeof what === "string" ? what : what()}.`);
+    }
     await Bun.sleep(10);
   }
+}
+
+/**
+ * Waits until no record of the given kinds is in a record store, and names the records that are left when it gives up.
+ *
+ * The periodic work removes an expired pending event and then the copies of its message, so that a test
+ * which watches the store sees the one without the other for a moment.
+ */
+async function waitForNoRecords(records: RecordStore, kinds: string[]): Promise<void> {
+  let remaining: Record<string, string[]> = {};
+  await waitFor(
+    async () => {
+      remaining = {};
+      for (const kind of kinds) {
+        const ids = value(await records.list(kind));
+        if (ids.length > 0) remaining[kind] = ids;
+      }
+      return Object.keys(remaining).length === 0;
+    },
+    () => `the removal of the records of the kinds ${kinds.join(", ")}, of which are left ${JSON.stringify(remaining)}`,
+  );
 }
 
 /** The web push subscription of a device of the tests: an endpoint of the host `push.test` of the allowlist. */
@@ -290,7 +314,7 @@ async function harness(
     webAppDir: webApp.dir,
     publicOrigin: ORIGIN,
     lookup,
-    tickMilliseconds: 20,
+    secondMilliseconds: 20,
     ...options,
   });
 
@@ -512,7 +536,7 @@ describe("the gateway", () => {
       fetch: unreachable,
       webAppDir: webApp.dir,
       publicOrigin: ORIGIN,
-      tickMilliseconds: 20,
+      secondMilliseconds: 20,
     });
     try {
       const gateway = value(started);
@@ -524,6 +548,55 @@ describe("the gateway", () => {
       webApp.cleanup();
     }
   });
+
+  test("the readiness path turns from 503 to 200 when the keys of the token issuer arrive", async () => {
+    const clock = { now: () => NOW };
+    const issuer = await createTestIssuer(clock);
+    const environment = createTestEnv({ OIDC_ISSUER: issuer.url, PORT: "0" });
+    const webApp = createWebAppFixture();
+    let reachable = false;
+    const fetchFn = ((input: string | URL | Request, init?: RequestInit): Promise<Response> =>
+      reachable ? fetch(input, init) : Promise.reject(new Error("The issuer is unreachable."))) as unknown as typeof fetch;
+    const started = await startGateway(environment.env, {
+      clock,
+      fetch: fetchFn,
+      webAppDir: webApp.dir,
+      publicOrigin: ORIGIN,
+      secondMilliseconds: 20,
+    });
+    try {
+      const gateway = value(started);
+      const status = async (path: string): Promise<number> =>
+        (await fetch(`http://127.0.0.1:${gateway.port}${path}`)).status;
+      // The gateway is alive, and it accepts no session while it cannot read the metadata of the issuer (GTW-11).
+      expect(await status("/healthz")).toBe(200);
+      expect(await status("/readyz")).toBe(503);
+
+      // The issuer answers again: the periodic work reads its keys, and the gateway is ready (GTW-9).
+      reachable = true;
+      await waitFor(async () => (await status("/readyz")) === 200, "the readiness of the gateway");
+      expect(await status("/healthz")).toBe(200);
+
+      // A session opens now that the keys of the issuer are known.
+      const key = await createMemberKey();
+      const token = await issuer.token({ sub: "a1", aud: "tukyr", scope: "tukyr", cnf: { jkt: key.thumbprint } });
+      const registered = await fetch(`http://127.0.0.1:${gateway.port}/v1/devices`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          dpop: await key.proof({ method: "POST", url: `${ORIGIN}/v1/devices`, token }, clock),
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ device_id: "d1", platform: "webpush", token: subscription("d1"), key_packages: ["kp-d1"] }),
+      });
+      expect(registered.status).toBe(201);
+      await gateway.stop();
+    } finally {
+      await issuer.close();
+      environment.cleanup();
+      webApp.cleanup();
+    }
+  }, 20_000);
 
   test("a missing setting stops the start and names it", async () => {
     const environment = createTestEnv({ DATA_DIR: undefined });
@@ -1017,7 +1090,12 @@ describe("the gateway", () => {
     expect(event).toMatchObject({ kind: "message", number: 3, expires_at: NOW + 60 });
     // The first member confirms its own event, so that only the second member is late.
     expect(await first.next("event", 3)).toEqual(event);
+    const records = await h.records();
     first.send({ type: "receipt", group_id: group, number: 3 });
+    await waitFor(
+      async () => !(await records.read("pending-event", `a1/d1/${group}/3`)).ok,
+      "the receipt of the first member",
+    );
     // The second member sends no receipt: 29 seconds later the event was not sent again.
     h.clock.advance(29);
     await Bun.sleep(TICK_MS);
@@ -1029,8 +1107,9 @@ describe("the gateway", () => {
     // The receipt is late: the push fallback requests a message alert for the device of the member (MSG-47).
     await waitFor(() => h.pushes.length > 0, "the message alert of the late receipt");
     expect(h.pushes).toEqual(["https://push.test/d2"]);
-    const records = await h.records();
-    const alert = await records.read("alert-request", `a2/d2/${String(published.message_id)}`);
+    const alertId = `a2/d2/${String(published.message_id)}`;
+    await waitFor(async () => (await records.read("alert-request", alertId)).ok, "the record of the alert request");
+    const alert = await records.read("alert-request", alertId);
     expect(alert.ok).toBe(true);
     if (alert.ok) {
       expect(JSON.parse(alert.value)).toMatchObject({ alert: "message", deviceId: "d2", topic: "alerts", result: "sent", status: 201 });
@@ -1038,13 +1117,80 @@ describe("the gateway", () => {
 
     // The message expires: the periodic work removes its pending events and every copy of the message (GTW-19).
     h.clock.advance(30);
-    await Bun.sleep(TICK_MS);
-    expect(value(await records.list("pending-event"))).toEqual([]);
-    expect(value(await records.list("message"))).toEqual([]);
-    expect(value(await records.list("application-message"))).toEqual([]);
-    expect(value(await records.list("group-event"))).toEqual([]);
-    expect(value(await records.list("alert-request"))).toEqual([]);
+    await waitForNoRecords(records, ["pending-event", "message", "application-message", "group-event"]);
+    await waitFor(async () => (value(await records.list("alert-request"))).length === 0, "the removal of the stale alert records");
   });
+
+  test("a push service that never answers does not hold the delivery and the expiry", async () => {
+    const pushes: string[] = [];
+    // The push service sends no answer: a request ends when the adapter gives it up after the seconds of inactivity.
+    const silent = ((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (!url.startsWith("https://push.test/")) return fetch(input, init);
+      pushes.push(url);
+      return new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("The request was aborted.")));
+      });
+    }) as typeof fetch;
+    const h = await harness({ WEBPUSH_INACTIVITY_SECONDS: "1", PUSH_RETRY_DELAYS_SECONDS: "10" }, { fetch: silent });
+    const alice = await h.member("a1", "d1");
+    const bob = await h.member("a2", "d2");
+    const { groupId: group, first, second } = await h.conversation(alice, bob);
+    const records = await h.records();
+    second.send({ type: "receipt", group_id: group, number: 2 });
+    first.send({ type: "receipt", group_id: group, number: 1 });
+    expect(await h.call("PUT", "/v1/accounts/a2/grants/a1", bob)).toMatchObject({ status: 200 });
+
+    // Two messages that live 120 seconds, which the second member does not confirm.
+    const messages = ["AAAA", "BBBB"];
+    for (const [index, message] of messages.entries()) {
+      first.send({
+        type: "publish",
+        request_id: `request-${index + 1}`,
+        epoch: 1,
+        group_id: group,
+        recipient: "a2",
+        channel: "conversation",
+        topic: "alerts",
+        message,
+        ttl_seconds: 120,
+      });
+      expect(await first.next("published")).toMatchObject({ request_id: `request-${index + 1}`, sequence: index + 1 });
+      expect(await first.next("event", index + 3)).toMatchObject({ kind: "message", message });
+      expect(await second.next("event", index + 3)).toMatchObject({ kind: "message", message });
+      // The first member confirms its own event, so that only the second member is late.
+      first.send({ type: "receipt", group_id: group, number: index + 3 });
+      await waitFor(
+        async () => !(await records.read("pending-event", `a1/d1/${group}/${index + 3}`)).ok,
+        "the receipt of the first member",
+      );
+    }
+
+    // After 30 seconds the events are sent again (MSG-36).
+    h.clock.advance(31);
+    expect(await second.next("event", 3)).toMatchObject({ kind: "message", message: "AAAA" });
+    expect(await second.next("event", 4)).toMatchObject({ kind: "message", message: "BBBB" });
+
+    // The alerts of the late receipts wait for the push service, which never answers: the first attempt
+    // ends after one second and the retry waits ten seconds.
+    await waitFor(() => pushes.length > 0, "the message alert of the late receipt");
+    expect(pushes).toEqual(["https://push.test/d2"]);
+    await Bun.sleep(1500);
+
+    // The delivery is not held: 30 seconds later the events are sent a third time.
+    h.clock.advance(30);
+    expect(await second.next("event", 3)).toMatchObject({ kind: "message", message: "AAAA" });
+    expect(await second.next("event", 4)).toMatchObject({ kind: "message", message: "BBBB" });
+
+    // The expiry is not held: the messages expire, and their pending events and their copies are removed.
+    h.clock.advance(60);
+    await waitForNoRecords(records, ["pending-event", "message", "application-message"]);
+
+    // The stop ends the wait of the retry at once: it does not wait for the push service.
+    const before = Date.now();
+    await h.gateway.stop();
+    expect(Date.now() - before).toBeLessThan(4000);
+  }, 20_000);
 
   test("a removed device loses its session", async () => {
     const h = await harness();
@@ -1108,6 +1254,123 @@ describe("the gateway", () => {
     expect(await first.next("error")).toMatchObject({ type: "error", code: "not_found" });
     first.send(commit);
     expect(await first.closed()).toBe(4429);
+  });
+
+  test("one gateway with several changed limits sees each of them act", async () => {
+    const h = await harness({
+      HTTP_BODY_LIMIT_BYTES: "1024",
+      SESSION_FRAMES_PER_MINUTE: "6",
+      MAX_EVENTS_IN_FLIGHT: "1",
+      MAX_APPLICATION_MESSAGE_CHARS: "8",
+      PUBLISH_REQUESTS_PER_MINUTE: "3",
+    });
+    const alice = await h.member("a1", "d1");
+    const bob = await h.member("a2", "d2");
+
+    // The body of a request is at most 1024 bytes (GTW-35).
+    const large = await h.call("POST", "/v1/devices", alice, {
+      device_id: "d1",
+      platform: "webpush",
+      token: subscription("d1"),
+      key_packages: ["x".repeat(1100)],
+    });
+    expect(large.status).toBe(413);
+
+    const { groupId: group, first, second } = await h.conversation(alice, bob);
+    expect(await second.next("event", 2)).toMatchObject({ kind: "welcome" });
+    second.send({ type: "receipt", group_id: group, number: 2 });
+    expect(await first.next("event", 1)).toMatchObject({ kind: "commit" });
+    first.send({ type: "receipt", group_id: group, number: 1 });
+    expect(await h.call("PUT", "/v1/accounts/a2/grants/a1", bob)).toMatchObject({ status: 200 });
+    const publish = (requestId: string, message: string): void => {
+      first.send({
+        type: "publish",
+        request_id: requestId,
+        epoch: 1,
+        group_id: group,
+        recipient: "a2",
+        channel: "conversation",
+        topic: "alerts",
+        message,
+      });
+    };
+
+    // An application message of more than 8 characters is refused (Groups 4.5).
+    publish("request-1", "AAAAAAAAAAAA");
+    expect(await first.next("error")).toEqual({ type: "error", request_id: "request-1", code: "too_large", status: 413 });
+
+    // A message of 4 characters is accepted, and both members receive its event.
+    publish("request-2", "AAAA");
+    expect(await first.next("published")).toMatchObject({ request_id: "request-2", sequence: 1 });
+    expect(await first.next("event", 3)).toMatchObject({ kind: "message", message: "AAAA" });
+    expect(await second.next("event", 3)).toMatchObject({ kind: "message", message: "AAAA" });
+
+    // One event without a receipt is in flight on a session: the next event stays in the queue (MSG-33).
+    publish("request-3", "BBBB");
+    expect(await first.next("published")).toMatchObject({ request_id: "request-3", sequence: 2 });
+    await Bun.sleep(TICK_MS);
+    expect(first.count("event", 4)).toBe(0);
+    expect(second.count("event", 4)).toBe(0);
+    // The receipt of the first member frees a place for the second event on its session only.
+    first.send({ type: "receipt", group_id: group, number: 3 });
+    expect(await first.next("event", 4)).toMatchObject({ kind: "message", message: "BBBB" });
+    await Bun.sleep(TICK_MS);
+    expect(second.count("event", 4)).toBe(0);
+
+    // The sender sent 3 publish requests in the minute: the fourth is refused (MSG-39, MSG-43).
+    publish("request-4", "CCCC");
+    expect(await first.next("error")).toEqual({ type: "error", request_id: "request-4", code: "rate_limited", status: 429 });
+
+    // The session sent 6 counted frames in the minute: the seventh closes it (SES-37).
+    first.send({ type: "commit", group_id: group, epoch: 1, sender: "d1", proposals: [], payload: COMMIT });
+    expect(await first.closed()).toBe(4429);
+  });
+
+  test("Web Push without its keys fails the start when the operator named it, and warns when it is only the default", async () => {
+    const withoutKeys = { VAPID_SUBJECT: undefined, VAPID_PUBLIC_KEY: undefined, VAPID_PRIVATE_KEY_FILE: undefined };
+    const environment = createTestEnv({ ...withoutKeys, PUSH_ADAPTERS: "webpush" });
+    try {
+      const outcome = await startGateway(environment.env, { clock: { now: () => NOW }, publicOrigin: ORIGIN });
+      expect(outcome.ok).toBe(false);
+      if (outcome.kind !== "failure") throw new Error("The start is not a failure.");
+      expect(outcome.reason).toBe("invalid");
+      expect(outcome.message).toBe("Missing or invalid settings: VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY_FILE.");
+    } finally {
+      environment.cleanup();
+    }
+
+    // The default list of the adapters names Web Push as well: the gateway starts, and one line says that push is off.
+    const h = await harness(withoutKeys);
+    expect((await fetch(`${h.base}/healthz`)).status).toBe(200);
+    await h.stop();
+    const warnings = h.logs.map((line): Record<string, unknown> => JSON.parse(line)).filter((line) => line.event === "push_disabled");
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatchObject({ level: "warn", platform: "webpush" });
+  });
+
+  test("a token that lives longer than 24 days still closes its session when it expires", async () => {
+    const month = 30 * 86_400;
+    // The gateway accepts a token whose lifetime is at most TOKEN_MAX_LIFETIME_SECONDS.
+    const h = await harness({ TOKEN_MAX_LIFETIME_SECONDS: String(month) });
+    const alice = await h.member("a1", "d1");
+    expect((await h.register(alice)).status).toBe(201);
+    const token = await h.issuer.token({
+      sub: "a1",
+      aud: "tukyr",
+      scope: "tukyr",
+      cnf: { jkt: alice.key.thumbprint },
+      exp: NOW + month,
+    });
+
+    const live = await h.connect();
+    const proof = await alice.key.proof({ method: "GET", url: `${ORIGIN}/v1/connect`, token }, h.clock);
+    live.send({ type: "authenticate", token, proof, device_id: "d1" });
+    expect(await live.next("authenticated")).toMatchObject({ type: "authenticated", account: "a1" });
+
+    h.clock.advance(month - 1);
+    expect(await live.stillOpen()).toBe(true);
+    h.clock.advance(1);
+    expect(await live.closed()).toBe(4401);
   });
 
   test("stop closes the live sessions with 1012", async () => {
@@ -1286,5 +1549,48 @@ describe("the gateway", () => {
       const parsed: unknown = JSON.parse(line);
       expect(parsed).toMatchObject({ time: expect.any(Number), level: expect.any(String), event: expect.any(String) });
     }
+  });
+});
+
+describe("the settings of the gateway", () => {
+  /** The failure of `loadConfig` for an environment, which the test cleans up after its use. */
+  function load(overrides: Record<string, string | undefined>): Outcome<Config> {
+    const environment = createTestEnv(overrides);
+    try {
+      return loadConfig(environment.env);
+    } finally {
+      environment.cleanup();
+    }
+  }
+
+  /** The name of each setting that the configuration of an environment names as missing or not valid. */
+  function invalid(overrides: Record<string, string | undefined>): string {
+    const outcome = load(overrides);
+    if (outcome.kind !== "failure") throw new Error("The configuration is not a failure.");
+    return outcome.message;
+  }
+
+  test("a value that becomes a timer is at most 2147483 seconds", () => {
+    for (const setting of ["AUTHENTICATE_TIMEOUT_SECONDS", "WEBPUSH_INACTIVITY_SECONDS", "PUSH_RETRY_DELAYS_SECONDS"]) {
+      expect(load({ [setting]: "2147483" }).ok).toBe(true);
+      expect(invalid({ [setting]: "2147484" })).toBe(`Missing or invalid settings: ${setting}.`);
+    }
+    // A setting whose value is no timer may be larger.
+    expect(load({ MESSAGE_MAX_TTL_SECONDS: "2147484" }).ok).toBe(true);
+  });
+
+  test("the timeout of the heartbeat is larger than its interval", () => {
+    expect(load({ HEARTBEAT_INTERVAL_SECONDS: "10", HEARTBEAT_TIMEOUT_SECONDS: "11" }).ok).toBe(true);
+    expect(invalid({ HEARTBEAT_TIMEOUT_SECONDS: "30" })).toBe("Missing or invalid settings: HEARTBEAT_TIMEOUT_SECONDS.");
+    expect(invalid({ HEARTBEAT_INTERVAL_SECONDS: "45" })).toBe("Missing or invalid settings: HEARTBEAT_TIMEOUT_SECONDS.");
+    expect(invalid({ HEARTBEAT_INTERVAL_SECONDS: "10", HEARTBEAT_TIMEOUT_SECONDS: "10" })).toBe(
+      "Missing or invalid settings: HEARTBEAT_TIMEOUT_SECONDS.",
+    );
+  });
+
+  test("the lifetime of a message is not above the largest lifetime of a topic", () => {
+    expect(load({ MESSAGE_MAX_TTL_SECONDS: "3600", MESSAGE_DEFAULT_TTL_SECONDS: "3600" }).ok).toBe(true);
+    expect(invalid({ MESSAGE_DEFAULT_TTL_SECONDS: "604801" })).toBe("Missing or invalid settings: MESSAGE_DEFAULT_TTL_SECONDS.");
+    expect(invalid({ MESSAGE_MAX_TTL_SECONDS: "86399" })).toBe("Missing or invalid settings: MESSAGE_DEFAULT_TTL_SECONDS.");
   });
 });

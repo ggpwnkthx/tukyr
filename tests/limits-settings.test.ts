@@ -159,7 +159,14 @@ describe("the limits are settings", () => {
     });
 
     test(`${limit.setting} reads the value of its setting`, () => {
-      const { env, cleanup } = createTestEnv({ [limit.setting]: Array.isArray(limit.value) ? "7, 9" : "7" });
+      // Two settings must stay valid together: the timeout of the heartbeat is larger than its interval, and the
+      // lifetime of a message is not above the largest lifetime of a topic. The test sets the other setting of
+      // the pair, so that the value 7 of the setting it reads is a valid one.
+      const { env, cleanup } = createTestEnv({
+        [limit.setting]: Array.isArray(limit.value) ? "7, 9" : "7",
+        ...(limit.setting === "HEARTBEAT_TIMEOUT_SECONDS" ? { HEARTBEAT_INTERVAL_SECONDS: "6" } : {}),
+        ...(limit.setting === "MESSAGE_MAX_TTL_SECONDS" ? { MESSAGE_DEFAULT_TTL_SECONDS: "6" } : {}),
+      });
       try {
         const loaded = loadConfig(env);
         expect(loaded.ok).toBe(true);
@@ -697,7 +704,8 @@ describe("a changed limit changes the behavior", () => {
   });
 
   test("SES-41: the heartbeat timeout changes the time at which a session closes", async () => {
-    await withConfig({ HEARTBEAT_TIMEOUT_SECONDS: "10" }, (config) => {
+    // The timeout is larger than the interval of the heartbeat, which the start requires.
+    await withConfig({ HEARTBEAT_TIMEOUT_SECONDS: "10", HEARTBEAT_INTERVAL_SECONDS: "5" }, (config) => {
       const session = recordingSession();
       fakeTimers();
       startHeartbeat(session, clock, config);
@@ -947,7 +955,8 @@ describe("a changed limit changes the behavior", () => {
   });
 
   test("MSG-22: the largest lifetime of a topic changes the lifetime that a topic may have", async () => {
-    const each = await openGateway({ MESSAGE_MAX_TTL_SECONDS: "3600" });
+    // The largest lifetime is not below the lifetime of a message on a topic without settings, which the start requires.
+    const each = await openGateway({ MESSAGE_MAX_TTL_SECONDS: "3600", MESSAGE_DEFAULT_TTL_SECONDS: "3600" });
     const store = openTopicStore(each.records, each.config.messageMaxTtlSeconds);
     const operator = async (): Promise<Outcome<string>> => success("test-operator-1");
     const router = createRouter(each.config.httpBodyLimitBytes);
