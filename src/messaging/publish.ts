@@ -22,14 +22,36 @@
  * | the body, the recipient, the topic or the channel is not valid | 400 |
  * | the application message is larger than the largest message of the gateway | 413 |
  * | the token names no device of its account and no rule permits the service | 403 |
+ * | a service sends on a channel other than `service` | 400 |
+ * | a device message goes to another account, or has no grant, or no rule and no grant permit the service | 403 |
  * | the account of the recipient is revoked | 403 |
  * | there is no unbroken group for the channel, the sender and the recipient | 409 |
+ * | the sender is not a member of the group | 403 |
+ * | the recipient account has no registered device | 404 |
  * | the message is accepted | 202 |
  *
  * A request without a valid connection token gets
  * `problem(401, "Unauthorized", "The connection token is absent or not valid.")`,
  * and a request of a service that no rule of the publish policy permits gets
  * `problem(403, "Forbidden", "No rule permits this service, account and topic.")`.
+ *
+ * ## The channel, the grant and the group
+ *
+ * `checkChannel` checks the channel of a message, the permission of its sender
+ * and the group of its recipient, and it gives the identifier of the group of
+ * the message. It reads the grants, the groups and the devices, and it writes
+ * nothing: no grant and no record of the queue is created by the check.
+ *
+ * The `sender` of `checkChannel` names both the account and the member of the
+ * sender, because the stores cannot tell which account a bare device
+ * identifier belongs to: a client device is `<account>/<deviceId>` and a
+ * service is `service:<account>`, the member of its session. The member of a
+ * connection token over HTTP is `publishSender`, so the route passes
+ * `<account>/<deviceId>` for a client device.
+ *
+ * A message between two accounts needs the grant of the recipient for the
+ * account of the sender. When the gateway accepts such a message, `markReplied`
+ * sets that grant to `replied`.
  *
  * ## The topic of a message
  *
@@ -108,6 +130,7 @@ import { failure, success, type Failure, type Outcome } from "../result.ts";
 import type { DeviceStore } from "../store/devices.ts";
 import type { RecordStore } from "../store/records.ts";
 import type { RevocationStore } from "../store/revocations.ts";
+import type { GrantStore } from "./grants.ts";
 import { addPendingEvent, nextSequence, type PendingEvent } from "./queue.ts";
 import { messageExpiry, type TopicSettings, type TopicStore } from "./topics.ts";
 
@@ -137,8 +160,8 @@ export interface MessageRecord {
  * The stores, the largest message and the clock that the acceptance of a
  * publish request reads.
  *
- * Every member is required: a wiring that forgets the store of the
- * revocations or the largest message does not compile.
+ * Every member but `grants` is required: a wiring that forgets the store of
+ * the revocations or the largest message does not compile.
  */
 export interface PublishStores {
   policy: PublishPolicy;
@@ -147,6 +170,12 @@ export interface PublishStores {
   records: RecordStore;
   topics: TopicStore;
   revocations: RevocationStore;
+  /**
+   * The grants of the accounts. A wiring that passes no grant store accepts
+   * only the messages that need no grant: a message that needs one gets
+   * status 500, because the gateway accepts nothing when it cannot tell.
+   */
+  grants?: GrantStore;
   clock: Clock;
   /**
    * The largest number of characters of the base64url text of an application
@@ -273,6 +302,124 @@ export async function publishSender(claims: TokenClaims, devices: DeviceStore, r
 }
 
 /**
+ * Checks the channel of a message, the permission of its sender and the group
+ * of its recipient, and gives the identifier of the group of the message.
+ *
+ * The `sender` names the account and the member of the sender: a client
+ * device is `<account>/<deviceId>`, whose member is the device identifier,
+ * and a service is `service:<account>`, whose member is `service:<account>`.
+ * A sender of another form gets `failure("invalid", "The sender of a message
+ * is service:<account> or <account>/<deviceId>.")`, and a channel that is not
+ * `device`, `service` or `conversation` gets the failure `bad_request` of an
+ * invalid channel.
+ *
+ * The checks run in this order, and the first one that fails gives its
+ * failure:
+ *
+ * | Check | Failure |
+ * | --- | --- |
+ * | a service sends on a channel other than `service` | `bad_request`: `A service sends only on the channel service.` |
+ * | a message on the channel `device` goes to another account than the account of the sender | `forbidden`: `A device message goes only to its own account.` |
+ * | a message on the channel `conversation` has no grant of the recipient for the account of the sender in the state `granted` or `replied` | `forbidden`: `The recipient has no grant for this sender.` |
+ * | a message on the channel `service` has no rule of the policy and no grant of the account for the service | `forbidden`: `No rule and no grant permit this service.` |
+ * | there is no unbroken group of the channel, the sender and the recipient | `conflict`: `There is no group for this channel, sender and recipient.` |
+ * | the sender is not a member of the group | `forbidden`: `The sender is not a member of the group.` |
+ * | the recipient account has no registered device | `not_found`: `The recipient has no registered device.` |
+ *
+ * A service that sends on the channel `service` needs a rule of the policy
+ * for the service, the recipient and the topic: a grant permits a client
+ * device to send to a service, and it gives a service no access (section 4.3
+ * and section 4.4 of the messaging specification). A client device that sends
+ * on the channel `service` needs a rule for the service, its account and the
+ * topic, or a grant of its account for the service in the state `granted` or
+ * `replied`.
+ *
+ * The recipient of a client device on the channel `service` is a service, so
+ * the device store is asked for the recipient of every other message.
+ *
+ * The function reads the grants, the groups and the devices, and it writes
+ * nothing: it creates no grant and no record of the queue. A failure of a
+ * store is given as it is, and a grant that the store does not hold is no
+ * grant.
+ */
+export async function checkChannel(
+  request: PublishRequest,
+  sender: string,
+  grants: GrantStore,
+  policy: PublishPolicy,
+  groups: GroupStore,
+  devices: DeviceStore,
+): Promise<Outcome<string>> {
+  const who = senderMember(sender);
+  if (!who.ok) return who;
+  const member = who.value;
+  if (!CHANNELS.has(request.channel)) return invalidNames();
+
+  if (member.service && request.channel !== "service") return wrongChannel();
+  if (request.channel === "device" && request.recipient !== member.account) return foreignAccount();
+
+  if (request.channel === "conversation") {
+    const granted = await hasGrant(grants, request.recipient, member.account);
+    if (!granted.ok) return granted;
+    if (!granted.value) return noGrant();
+  }
+  if (request.channel === "service") {
+    if (member.service) {
+      if (!policy.permits(member.account, request.recipient, request.topic)) return noRuleOrGrant();
+    } else if (!policy.permits(request.recipient, member.account, request.topic)) {
+      const granted = await hasGrant(grants, member.account, request.recipient);
+      if (!granted.ok) return granted;
+      if (!granted.value) return noRuleOrGrant();
+    }
+  }
+
+  const found = await groups.find(groupKeyOf(request, member.account, member.member));
+  if (!found.ok) {
+    if (found.kind === "failure" && found.reason === "not_found") return noGroup();
+    return found;
+  }
+  const group = found.value;
+  if (group.broken) return noGroup();
+  const fits = member.service ? group.service === member.account : group.accounts.includes(member.account);
+  if (!group.members.includes(member.member) || !fits) return notMember();
+
+  // The recipient of a client device on the channel `service` is a service, which owns no device.
+  if (request.channel === "service" && !member.service) return success(group.id);
+  const registered = await devices.list(request.recipient);
+  if (!registered.ok) return registered;
+  if (registered.value.length === 0) return noDevice();
+  return success(group.id);
+}
+
+/**
+ * Sets to `replied` the grant that the recipient has for the sender of an
+ * accepted message between two accounts.
+ *
+ * The `sender` is the account of the sender, which is what a grant names. The
+ * form `<account>/<deviceId>` gives the same account, and `service:<account>`
+ * is a service: the function then does nothing, because the gateway creates
+ * no permission for a service by itself.
+ *
+ * The function creates no grant: it does nothing when the recipient has no
+ * grant for the sender, and it leaves a grant in the state `revoked` as it
+ * is, so that it never gives a permission that the recipient took away.
+ */
+export async function markReplied(grants: GrantStore, recipient: string, sender: string): Promise<Outcome<void>> {
+  const account = senderAccount(sender);
+  if (account === null || account === recipient) return success(undefined);
+
+  const state = await grants.get(recipient, account);
+  if (!state.ok) {
+    // A grant that the recipient removed is not created again.
+    if (state.kind === "failure" && state.reason === "not_found") return success(undefined);
+    return state;
+  }
+  // A grant in the state `replied` needs no write, and a revoked grant is left as it is.
+  if (state.value !== "granted") return success(undefined);
+  return grants.set(recipient, account, "replied");
+}
+
+/**
  * Accepts a publish request that passed every check and gives the record of
  * its message.
  *
@@ -360,6 +507,17 @@ export function publishAnswer(status: number, messageId: string, sequence: numbe
  * revoked account gets status 403, and a request without an unbroken group
  * gets status 409.
  *
+ * A service that sends on a channel other than `service` gets status 400, a
+ * device message for another account, a conversation message without a grant
+ * and a reply to a service without a rule and without a grant get status 403.
+ * A request whose sender is not a member of the group of the message gets
+ * status 403, and a request for a recipient account without a registered
+ * device gets status 404. A wiring that passes no grant store answers status
+ * 500 to a request that needs a grant.
+ *
+ * An accepted message from an account to another account sets the grant of
+ * the account of the sender in the grant store of the recipient to `replied`.
+ *
  * An accepted request answers with status 202 and the keys `message_id` and
  * `sequence`. The route holds no state of its own, and it writes nothing to
  * a log.
@@ -386,11 +544,29 @@ export function publishRequestRoutes(router: Router, check: TokenCheck, stores: 
     if (!sender.ok) {
       return problem(500, "Internal Server Error", "The gateway could not find the member of the connection token.");
     }
-    if (isServiceMember(sender.value) && !stores.policy.permits(claims.value.subject, checked.value.recipient, checked.value.topic)) {
+    const account = claims.value.subject;
+    const member = sender.value;
+    if (isServiceMember(member) && !stores.policy.permits(account, checked.value.recipient, checked.value.topic)) {
       return problem(403, "Forbidden", "No rule permits this service, account and topic.");
     }
 
-    const accepted = await acceptPublishRequest(checked.value, sender.value, claims.value.subject, stores);
+    // The revocation is checked before the group is looked for, as it is in `acceptPublishRequest`.
+    const revoked = await stores.revocations.isRevoked(checked.value.recipient);
+    if (!revoked.ok) return problem(500, "Internal Server Error", "The gateway could not accept the message.");
+    if (revoked.value) return problem(403, "Forbidden", "The account of the recipient is revoked.");
+
+    const grants = stores.grants ?? UNREADABLE_GRANTS;
+    const channel = await checkChannel(
+      checked.value,
+      qualifiedSender(member, account),
+      grants,
+      stores.policy,
+      stores.groups,
+      stores.devices,
+    );
+    if (!channel.ok) return channelAnswer(channel);
+
+    const accepted = await acceptPublishRequest(checked.value, member, account, stores);
     if (!accepted.ok) {
       if (accepted.kind === "failure") {
         if (accepted.reason === "revoked") return problem(403, "Forbidden", accepted.message);
@@ -399,8 +575,77 @@ export function publishRequestRoutes(router: Router, check: TokenCheck, stores: 
       }
       return problem(500, "Internal Server Error", "The gateway could not accept the message.");
     }
+    // The message between two accounts is accepted: its grant is set to `replied`. A store that fails here
+    // loses no permission, because the grant was `granted` or `replied` when the message was checked.
+    if (stores.grants !== undefined && checked.value.channel === "conversation" && !isServiceMember(member)) {
+      await markReplied(stores.grants, checked.value.recipient, account);
+    }
     return publishAnswer(202, accepted.value.id, accepted.value.sequence);
   });
+}
+
+/**
+ * The grants of a wiring that passes no grant store: every operation fails.
+ * A message that needs no grant is accepted, and a message that needs one
+ * gets status 500.
+ */
+const UNREADABLE_GRANTS: GrantStore = {
+  set: async () => failure("unwritable", "The gateway holds no grant store."),
+  get: async () => failure("unreadable", "The gateway holds no grant store."),
+  list: async () => failure("unreadable", "The gateway holds no grant store."),
+  remove: async () => failure("unremovable", "The gateway holds no grant store."),
+};
+
+/** The sender of `checkChannel` for the member of a connection token: `service:<account>` or `<account>/<deviceId>`. */
+function qualifiedSender(member: string, account: string): string {
+  return isServiceMember(member) ? member : `${account}/${member}`;
+}
+
+/** The answer to a publish request whose channel, grant or group failed its check. */
+function channelAnswer(outcome: Outcome<unknown>): Response {
+  if (outcome.kind === "failure") {
+    if (outcome.reason === "bad_request") return problem(400, "Invalid request", outcome.message);
+    if (outcome.reason === "forbidden") return problem(403, "Forbidden", outcome.message);
+    if (outcome.reason === "not_found") return problem(404, "Not Found", outcome.message);
+    if (outcome.reason === "conflict") return problem(409, "Conflict", outcome.message);
+  }
+  return problem(500, "Internal Server Error", "The gateway could not check the channel of the message.");
+}
+
+/** The account and the member of a sender of `checkChannel`. */
+interface Sender {
+  account: string;
+  member: string;
+  service: boolean;
+}
+
+/** Reads the sender of `checkChannel`: `service:<account>` or `<account>/<deviceId>`. */
+function senderMember(sender: string): Outcome<Sender> {
+  if (sender.startsWith(SERVICE_MEMBER)) {
+    const account = sender.slice(SERVICE_MEMBER.length);
+    if (!isName(account)) return invalidSender();
+    return success({ account, member: sender, service: true });
+  }
+  const parts = sender.split("/");
+  const account = parts[0] ?? "";
+  const deviceId = parts[1] ?? "";
+  if (parts.length !== 2 || !isName(account) || !isName(deviceId)) return invalidSender();
+  return success({ account, member: deviceId, service: false });
+}
+
+/** The account of a sender of `markReplied`, or `null` if the sender is a service. */
+function senderAccount(sender: string): string | null {
+  if (sender.startsWith(SERVICE_MEMBER)) return null;
+  const separator = sender.indexOf("/");
+  return separator < 0 ? sender : sender.slice(0, separator);
+}
+
+/** Tells whether the account has a grant for the sender in the state `granted` or `replied`. */
+async function hasGrant(grants: GrantStore, account: string, sender: string): Promise<Outcome<boolean>> {
+  const state = await grants.get(account, sender);
+  if (state.ok) return success(state.value === "granted" || state.value === "replied");
+  if (state.kind === "failure" && state.reason === "not_found") return success(false);
+  return state;
 }
 
 /** Accepts a message in the group of its identifier, while the caller holds the turn of the group. */
@@ -670,4 +915,28 @@ function invalidToken(): Failure {
 
 function noGroup(): Failure {
   return failure("conflict", "There is no group for this channel, sender and recipient.");
+}
+
+function wrongChannel(): Failure {
+  return failure("bad_request", "A service sends only on the channel service.");
+}
+
+function foreignAccount(): Failure {
+  return failure("forbidden", "A device message goes only to its own account.");
+}
+
+function noGrant(): Failure {
+  return failure("forbidden", "The recipient has no grant for this sender.");
+}
+
+function noRuleOrGrant(): Failure {
+  return failure("forbidden", "No rule and no grant permit this service.");
+}
+
+function notMember(): Failure {
+  return failure("forbidden", "The sender is not a member of the group.");
+}
+
+function noDevice(): Failure {
+  return failure("not_found", "The recipient has no registered device.");
 }
