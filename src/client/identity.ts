@@ -8,9 +8,12 @@
  * which is the member `x` of its JSON Web Key.
  *
  * `loadIdentity` reads the two key pairs from the encrypted storage of the
- * library and makes two new key pairs if the storage holds none. The private
- * identity key stays inside this module: it signs the device certificate of
- * its own device and nothing else, and no exported function gives it.
+ * library and makes two new key pairs if the storage holds none. Reading,
+ * making and storing take one turn on the storage (see `inTurn` in
+ * `store.ts`), so two starts at the same moment give the same keys. The
+ * private identity key stays inside this module: it signs the device
+ * certificate of its own device and nothing else, and no exported function
+ * gives it.
  *
  * ## The device certificate
  *
@@ -22,10 +25,11 @@
  * of the identity key over the bytes of the text `tukyr device certificate
  * v1`, one zero byte and the bytes of the payload.
  *
- * `readCertificate` checks the form of a certificate and its signature. A
- * certificate proves only that the holder of the identity key named in it
- * signed it: a caller pins that identity key first (see `contacts.ts`) and
- * compares the keys.
+ * `readCertificate` checks the form of a certificate and its signature, and
+ * it refuses an identity key or a signature key of small order (see
+ * `keys.ts`). A certificate proves only that the holder of the identity key
+ * named in it signed it: a caller pins that identity key first (see
+ * `contacts.ts`) and compares the keys.
  *
  * The module uses only the Web Crypto API and the text codecs of a browser.
  * It writes nothing to a log, and no failure names a key, a certificate or an
@@ -33,7 +37,8 @@
  */
 
 import { failure, success, type Failure, type Outcome } from "../result.ts";
-import type { SealedStore } from "./store.ts";
+import { fromBase64Url, isBytes, isPublicKey, toBase64Url } from "./keys.ts";
+import { inTurn, type SealedStore } from "./store.ts";
 
 /** The identity of one client device of one account. */
 export interface Identity {
@@ -79,8 +84,6 @@ const VERSION = 1;
 /** The text that stands before the payload in the bytes that the identity key signs. */
 const CERTIFICATE_TEXT = "tukyr device certificate v1";
 
-const BASE64URL = /^[A-Za-z0-9_-]+$/;
-
 const MESSAGES = {
   certificate: "The device certificate is not valid.",
   account: "The storage belongs to another account.",
@@ -112,41 +115,52 @@ const encoder = new TextEncoder();
  * certificate. A storage that holds the identity of another account gives the
  * failure `account`, and a stored value that is no identity gives the failure
  * `identity`.
+ *
+ * The read, the making and the write take one turn on the storage, also for
+ * two sealed storages over one storage of bytes. Two calls that start at the
+ * same moment on an empty storage therefore give the same keys: the second
+ * call reads the keys that the first call stored, and no caller holds a key
+ * that the storage does not hold.
  */
 export async function loadIdentity(store: SealedStore, account: string, deviceId: string): Promise<Outcome<Identity>> {
+  const record = await inTurn(store, () => loadRecord(store, account));
+  if (!record.ok) return record;
+  return success(await openIdentity(record.value, deviceId));
+}
+
+/** Reads the stored keys of the identity, or makes two key pairs and stores them if the storage holds none. */
+async function loadRecord(store: SealedStore, account: string): Promise<Outcome<StoredIdentity>> {
   const stored = await store.read(STORAGE_KEY);
   if (!stored.ok) return stored;
 
-  let record: StoredIdentity;
-  if (stored.value === null) {
-    record = {
-      account,
-      identityKey: await generateKey(),
-      signatureKey: await generateKey(),
-    };
-    const written = await store.write(
-      STORAGE_KEY,
-      JSON.stringify({ account, identity_key: record.identityKey, signature_key: record.signatureKey }),
-    );
-    if (!written.ok) return written;
-  } else {
+  if (stored.value !== null) {
     const parsed = parseStored(stored.value);
     if (parsed === null) return refused("identity");
     if (parsed.account !== account) return refused("account");
-    record = parsed;
+    return success(parsed);
   }
 
-  return success(await openIdentity(record, deviceId));
+  const record: StoredIdentity = {
+    account,
+    identityKey: await generateKey(),
+    signatureKey: await generateKey(),
+  };
+  const written = await store.write(
+    STORAGE_KEY,
+    JSON.stringify({ account, identity_key: record.identityKey, signature_key: record.signatureKey }),
+  );
+  if (!written.ok) return written;
+  return success(record);
 }
 
 /**
  * Reads a device certificate and checks its form and its signature.
  *
  * The form is the form that `loadIdentity` writes: two base64url parts, a
- * payload with the version 1 and the four members in their order, two keys of
- * 32 bytes, and a signature of 64 bytes. The signature must be valid for the
- * identity key that the payload names. Every fault gives the failure
- * `certificate`.
+ * payload with the version 1 and the four members in their order, two keys
+ * that are no keys of small order, and a signature of 64 bytes. The signature
+ * must be valid for the identity key that the payload names. Every fault
+ * gives the failure `certificate`.
  */
 export async function readCertificate(text: string): Promise<Outcome<DeviceCertificate>> {
   const parts = text.split(".");
@@ -267,7 +281,7 @@ function parsePayload(text: string): DeviceCertificate | null {
   const { v, account, device_id: deviceId, identity_key: identityKey, signature_key: signatureKey } = value;
   if (v !== VERSION) return null;
   if (typeof account !== "string" || account === "" || typeof deviceId !== "string" || deviceId === "") return null;
-  if (!isKey(identityKey) || !isKey(signatureKey)) return null;
+  if (!isPublicKey(identityKey) || !isPublicKey(signatureKey)) return null;
   // The members are in their order and no other member is present, so that
   // the payload is the payload whose bytes the signature covers.
   const canonical = JSON.stringify({ v, account, device_id: deviceId, identity_key: identityKey, signature_key: signatureKey });
@@ -289,7 +303,7 @@ function parseStored(text: string): StoredIdentity | null {
 function parseStoredKey(value: unknown): StoredKey | null {
   if (!isRecord(value)) return null;
   const { x, d } = value;
-  if (!isKey(x) || !isKey(d)) return null;
+  if (!isPublicKey(x) || !isBytes(d, KEY_BYTES)) return null;
   return { x, d };
 }
 
@@ -306,35 +320,6 @@ function parseJson(text: string): Record<string, unknown> | null {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/** Tells whether a text is the base64url of 32 bytes. */
-function isKey(value: unknown): value is string {
-  if (typeof value !== "string") return false;
-  const bytes = fromBase64Url(value);
-  return bytes !== null && bytes.length === KEY_BYTES;
-}
-
-/** The base64url of bytes, without padding. */
-function toBase64Url(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-/** The bytes of a base64url text in its canonical form, or `null` if the text is not such a form. */
-function fromBase64Url(text: string): Uint8Array<ArrayBuffer> | null {
-  if (!BASE64URL.test(text)) return null;
-  const padded = text.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(text.length / 4) * 4, "=");
-  let binary: string;
-  try {
-    binary = atob(padded);
-  } catch {
-    return null;
-  }
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
-  return toBase64Url(bytes) === text ? bytes : null;
 }
 
 /** The failure of a reason of `MESSAGES`, which every fault of that reason gives. */

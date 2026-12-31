@@ -17,12 +17,15 @@
  * The name under which a contact is stored is `contact/` and the account.
  * The name of a key is not encrypted (see `store.ts`).
  *
- * Only `pin` creates a contact, and only `pin` with the state `invited`
- * replaces a pinned key, because a new invite link is the decision of the
- * person. `verify` names the identity key whose safety number the person
- * compared: the contact becomes `verified` with that key as its pinned key.
- * `present` never replaces a pinned key, and `pin` with the state `introduced`
- * replaces nothing and lowers no state.
+ * Only `pin` creates a contact. A pinned key is replaced only by `verify` and
+ * by `pin` with the state `replaced`, which is the confirmation of the person
+ * that the key of a new invite link is the new key of the contact. `pin` with
+ * the state `invited` keeps the pinned key and gives the failure
+ * `changed_key` for another key, so a link alone replaces nothing. `verify`
+ * names the identity key whose safety number the person compared: the contact
+ * becomes `verified` with that key as its pinned key. `present` never replaces
+ * a pinned key, and `pin` with the state `introduced` replaces nothing and
+ * lowers no state.
  *
  * ## The check of a member
  *
@@ -34,8 +37,16 @@
  * contact: it pins no key by itself and sends no request. `present` refuses an
  * account that is no contact, so that no key is pinned on first use.
  *
- * Every key is named by the base64url of its 32 public key bytes (see
- * `identity.ts`).
+ * Every key is named by the base64url of its 32 public key bytes, and a key
+ * of small order is no key (see `keys.ts`).
+ *
+ * ## The order of the operations
+ *
+ * The operations of every book over one storage run one after the other (see
+ * `inTurn` in `store.ts`): a `present` of one book cannot overwrite the pinned
+ * key that a `pin` of another book wrote at the same moment. Two tabs of a
+ * browser that write one storage are out of scope: each tab has its own
+ * objects, and no turn of this module reaches another tab.
  *
  * ## The safety number
  *
@@ -54,7 +65,8 @@
 
 import { failure, success, type Failure, type Outcome } from "../result.ts";
 import { readCertificate } from "./identity.ts";
-import type { SealedStore } from "./store.ts";
+import { isPublicKey, publicKeyBytes } from "./keys.ts";
+import { inTurn, type SealedStore } from "./store.ts";
 
 /** A contact of the client library. */
 export interface Contact {
@@ -75,10 +87,17 @@ export interface ContactBook {
   /**
    * Pins an identity key for an account. This is the only way to create a contact.
    *
-   * The state `invited` replaces an earlier key, and keeps the state
-   * `verified` of a contact whose pinned key is that key. The state
-   * `introduced` keeps an earlier contact as it is. Every other state is
-   * refused.
+   * The state `invited` keeps the pinned key of an earlier contact: the same
+   * key keeps the state `verified` and makes a contact in the state `changed`
+   * `invited` again, and another key gives the failure `changed_key` without
+   * storing anything. The state `replaced` is the confirmation of the person:
+   * it replaces the pinned key and stores the state `invited` with no
+   * presented key. The state `introduced` keeps an earlier contact as it is.
+   * Every other state is refused.
+   *
+   * An identity key that is not the canonical base64url of the 32 bytes of a
+   * public key is no key: the failure `certificate` is given and nothing is
+   * stored.
    */
   pin(account: string, identityKey: string, state: string): Promise<Outcome<Contact>>;
   /**
@@ -95,7 +114,8 @@ export interface ContactBook {
    *
    * The contact keeps its pinned key, the key becomes its presented key and
    * its state becomes `changed`. An account that is no contact is refused and
-   * stays without a contact.
+   * stays without a contact. A key that is no public key is refused with the
+   * failure `certificate`, and nothing is stored.
    */
   present(account: string, key: string): Promise<Outcome<Contact>>;
 }
@@ -117,11 +137,6 @@ const SAFETY_NUMBER_GROUPS = 6;
 const SAFETY_NUMBER_GROUP_MODULO = 100000;
 const SAFETY_NUMBER_GROUP_DIGITS = 5;
 
-/** The length of the public identity key. */
-const KEY_BYTES = 32;
-
-const BASE64URL = /^[A-Za-z0-9_-]+$/;
-
 /** The message of the error that `safetyNumber` throws for an identity key that is no key. */
 const KEY_ERROR = "The identity key is not valid.";
 
@@ -129,6 +144,7 @@ const encoder = new TextEncoder();
 
 const INVITED = "invited";
 const INTRODUCED = "introduced";
+const REPLACED = "replaced";
 const VERIFIED = "verified";
 const CHANGED = "changed";
 
@@ -147,22 +163,11 @@ const MESSAGES = {
 /**
  * Opens the contact book of a client device on the encrypted storage of the library.
  *
- * The operations of one book run one after the other, so that a `present`
- * cannot overwrite the pinned key that a `pin` wrote at the same moment.
+ * Every operation takes its turn on the storage, so that a `present` of one
+ * book cannot overwrite the pinned key that a `pin` of another book wrote at
+ * the same moment.
  */
 export function openContactBook(store: SealedStore): ContactBook {
-  let pending: Promise<unknown> = Promise.resolve();
-
-  /** Runs an operation after the operations that were started before it. */
-  function enqueue<T>(operation: () => Promise<Outcome<T>>): Promise<Outcome<T>> {
-    const result = pending.then(operation);
-    pending = result.then(
-      () => undefined,
-      () => undefined,
-    );
-    return result;
-  }
-
   async function load(account: string): Promise<Outcome<Contact | null>> {
     const stored = await store.read(nameOf(account));
     if (!stored.ok) return stored;
@@ -178,28 +183,34 @@ export function openContactBook(store: SealedStore): ContactBook {
 
   return {
     read(account: string): Promise<Outcome<Contact | null>> {
-      return enqueue(() => load(account));
+      return inTurn(store, () => load(account));
     },
 
     pin(account: string, identityKey: string, state: string): Promise<Outcome<Contact>> {
-      return enqueue(async () => {
-        if (state !== INVITED && state !== INTRODUCED) return refused("state");
+      return inTurn(store, async () => {
+        if (state !== INVITED && state !== INTRODUCED && state !== REPLACED) return refused("state");
+        if (!isPublicKey(identityKey)) return refused("certificate");
         const existing = await load(account);
         if (!existing.ok) return existing;
         const contact = existing.value;
         // An introduction gives a key to an account that has none. An account
         // that has a pinned key keeps it and keeps its state.
         if (state === INTRODUCED && contact !== null) return success(contact);
+        // The person confirmed that the key of the link is the new key.
+        if (state === REPLACED) return save({ account, identityKey, state: INVITED, presentedKey: null });
         // A link with the key that the persons already compared changes nothing.
-        if (state === INVITED && contact !== null && contact.state === VERIFIED && contact.identityKey === identityKey) {
+        if (contact !== null && contact.state === VERIFIED && contact.identityKey === identityKey) {
           return success(contact);
         }
+        // A link with another key than the pinned key is refused. Only the
+        // person can replace a pinned key.
+        if (contact !== null && contact.identityKey !== identityKey) return refused("changed_key");
         return save({ account, identityKey, state, presentedKey: null });
       });
     },
 
     verify(account: string, key: string): Promise<Outcome<Contact>> {
-      return enqueue(async () => {
+      return inTurn(store, async () => {
         const existing = await load(account);
         if (!existing.ok) return existing;
         const contact = existing.value;
@@ -212,7 +223,8 @@ export function openContactBook(store: SealedStore): ContactBook {
     },
 
     present(account: string, key: string): Promise<Outcome<Contact>> {
-      return enqueue(async () => {
+      return inTurn(store, async () => {
+        if (!isPublicKey(key)) return refused("certificate");
         const existing = await load(account);
         if (!existing.ok) return existing;
         const contact = existing.value;
@@ -241,6 +253,11 @@ export function openContactBook(store: SealedStore): ContactBook {
  *   key of the contact. The key of the certificate is recorded as the
  *   presented key of the contact, whose state becomes `changed`.
  *
+ * The identity key of the certificate is presented to the book in one
+ * operation, which records it if it is not the pinned key and gives the
+ * contact with its pinned key. No other operation of a book over the same
+ * storage runs between the read of the contact and the record.
+ *
  * A failure of the storage is the failure of the storage.
  */
 export async function checkMember(book: ContactBook, credential: string, signatureKey: string): Promise<Outcome<Contact>> {
@@ -249,15 +266,10 @@ export async function checkMember(book: ContactBook, credential: string, signatu
   const { account, identityKey } = certificate.value;
   if (certificate.value.signatureKey !== signatureKey) return refused("leaf_key");
 
-  const found = await book.read(account);
+  const found = await book.present(account, identityKey);
   if (!found.ok) return found;
   const contact = found.value;
-  if (contact === null) return refused("unknown_member");
-  if (contact.identityKey !== identityKey) {
-    const presented = await book.present(account, identityKey);
-    if (!presented.ok) return presented;
-    return refused("changed_key");
-  }
+  if (contact.identityKey !== identityKey) return refused("changed_key");
   return success(contact);
 }
 
@@ -268,8 +280,8 @@ export async function checkMember(book: ContactBook, credential: string, signatu
  * ascending order. The digits of an account come from 5200 rounds of SHA-512
  * over the text `0001`, the 32 bytes of its identity key and the text of its
  * account, as the header comment of this module describes. An identity key
- * that is not the base64url of 32 bytes is no key, and the function throws
- * an error whose message names no key.
+ * that is not the canonical base64url of 32 bytes, or that is of small order,
+ * is no key, and the function throws an error whose message names no key.
  */
 export async function safetyNumber(
   first: { account: string; identityKey: string },
@@ -319,20 +331,8 @@ function join(...parts: Uint8Array<ArrayBuffer>[]): Uint8Array<ArrayBuffer> {
 
 /** The 32 bytes of an identity key in its canonical base64url form. */
 function keyBytesOf(text: string): Uint8Array<ArrayBuffer> {
-  if (!BASE64URL.test(text)) throw new Error(KEY_ERROR);
-  const padded = text.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(text.length / 4) * 4, "=");
-  let binary: string;
-  try {
-    binary = atob(padded);
-  } catch {
-    throw new Error(KEY_ERROR);
-  }
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
-  if (bytes.length !== KEY_BYTES) throw new Error(KEY_ERROR);
-  let canonical = "";
-  for (const byte of bytes) canonical += String.fromCharCode(byte);
-  if (btoa(canonical).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") !== text) throw new Error(KEY_ERROR);
+  const bytes = publicKeyBytes(text);
+  if (bytes === null) throw new Error(KEY_ERROR);
   return bytes;
 }
 

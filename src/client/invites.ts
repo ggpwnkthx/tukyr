@@ -37,6 +37,7 @@
 
 import { failure, success, type Failure, type Outcome } from "../result.ts";
 import { readCertificate, type DeviceCertificate, type Identity } from "./identity.ts";
+import { fromBase64Url, isBytes, isPublicKey, toBase64Url } from "./keys.ts";
 
 /** The parts of an invite link. */
 export interface InviteLink {
@@ -62,8 +63,7 @@ const PATH = "/i";
 const ID_BYTES = 16;
 const SECRET_BYTES = 32;
 
-/** The length of the public identity key and of each derived key. */
-const KEY_BYTES = 32;
+/** The number of bits of each derived key. */
 const KEY_BITS = 256;
 
 /** The number of bytes of the nonce and of the authentication tag of an acceptance. */
@@ -73,8 +73,6 @@ const TAG_BYTES = 16;
 /** The info texts of the two keys that HKDF derives from the invite secret. */
 const REDEMPTION_INFO = "tukyr invite redemption v1";
 const ACCEPTANCE_INFO = "tukyr invite acceptance v1";
-
-const BASE64URL = /^[A-Za-z0-9_-]+$/;
 
 const MESSAGES = {
   link: "The invite link is not valid.",
@@ -112,8 +110,9 @@ export async function createInviteLink(
  *
  * The scheme must be `https`, the path must be `/i`, and the part after the
  * character `#` must hold the version 1, the identifier of 16 bytes, the
- * account, the identity key of 32 bytes and the secret of 32 bytes. Every
- * other text gives the failure `link`.
+ * account, the identity key and the secret of 32 bytes. An identity key is
+ * the canonical base64url of the 32 bytes of a public key that is not of
+ * small order (see `keys.ts`). Every other text gives the failure `link`.
  */
 export function parseInviteLink(text: string): Outcome<InviteLink> {
   const hash = text.indexOf("#");
@@ -133,7 +132,7 @@ export function parseInviteLink(text: string): Outcome<InviteLink> {
   if (value === null) return refused("link");
   const { v, id, account, identity_key: identityKey, secret } = value;
   if (v !== VERSION) return refused("link");
-  if (!isBytes(id, ID_BYTES) || !isBytes(secret, SECRET_BYTES) || !isBytes(identityKey, KEY_BYTES)) {
+  if (!isBytes(id, ID_BYTES) || !isBytes(secret, SECRET_BYTES) || !isPublicKey(identityKey)) {
     return refused("link");
   }
   if (typeof account !== "string" || account === "") return refused("link");
@@ -266,35 +265,6 @@ function parseJson(bytes: Uint8Array): Record<string, unknown> | null {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/** Tells whether a value is the base64url of a number of bytes. */
-function isBytes(value: unknown, length: number): value is string {
-  if (typeof value !== "string") return false;
-  const bytes = fromBase64Url(value);
-  return bytes !== null && bytes.length === length;
-}
-
-/** The base64url of bytes, without padding. */
-function toBase64Url(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-/** The bytes of a base64url text in its canonical form, or `null` if the text is not such a form. */
-function fromBase64Url(text: string): Uint8Array<ArrayBuffer> | null {
-  if (!BASE64URL.test(text)) return null;
-  const padded = text.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(text.length / 4) * 4, "=");
-  let binary: string;
-  try {
-    binary = atob(padded);
-  } catch {
-    return null;
-  }
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
-  return toBase64Url(bytes) === text ? bytes : null;
 }
 
 /** The failure of a reason of `MESSAGES`, which every fault of that reason gives. */

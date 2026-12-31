@@ -178,3 +178,30 @@ test("LIB-2: a storage that fails is not known", async () => {
   if (read.kind !== "unknown") throw new Error("The result is not an unknown outcome.");
   expect(expectValue(await sealed.read("marker"))).toBe("marker-1");
 });
+
+test("LIB-2: a storage key that does not encrypt gives a failure", async () => {
+  const store = memoryStore();
+
+  // Keys of other algorithms, and a key for AES-GCM that may only decrypt.
+  const hmac = await crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+  const pair = await crypto.subtle.generateKey("Ed25519", false, ["sign", "verify"]);
+  if (!("privateKey" in pair)) throw new Error("The key of the test is not a key pair.");
+  const cbc = await crypto.subtle.generateKey({ name: "AES-CBC", length: 256 }, false, ["encrypt", "decrypt"]);
+  const decryptOnly = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+
+  for (const key of [hmac, pair.publicKey, pair.privateKey, cbc, decryptOnly]) {
+    const sealed = openSealedStore(store, key);
+    const refused = expectFailure(await sealed.write("marker", "marker-1"), "storage_key");
+    expect(refused.message).toBe("The storage key does not encrypt the value.");
+
+    // The refusal names neither the value nor a key, and the storage holds no value for the key.
+    expect(refused.message).not.toContain("marker-1");
+    expect(store.raw("marker")).toBeNull();
+    expect(expectValue(await sealed.read("marker"))).toBeNull();
+  }
+
+  // A key for AES-GCM that may encrypt writes as before.
+  const sealed = openSealedStore(store, await storageKey());
+  expect(expectValue(await sealed.write("marker", "marker-1"))).toBeUndefined();
+  expect(expectValue(await sealed.read("marker"))).toBe("marker-1");
+});
