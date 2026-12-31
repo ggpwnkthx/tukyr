@@ -266,9 +266,17 @@ async function stateOf(source: GrantStore, account: string, sender: string): Pro
   return outcome.value;
 }
 
-/** The title, the status and the detail of the problem document of an answer. */
+/**
+ * The title, the status and the detail of the problem document of an answer.
+ *
+ * No refusal tells the account of the creator of an invite: the document has
+ * no member `account` and its text does not name the creator of the tests.
+ */
 async function problemOf(response: Response): Promise<{ title: string; status: number; detail: string }> {
-  const document = (await response.json()) as { title: string; status: number; detail: string };
+  const text = await response.text();
+  const document = JSON.parse(text) as { title: string; status: number; detail: string };
+  expect(document).not.toHaveProperty("account");
+  expect(text).not.toContain("a1");
   return { title: document.title, status: document.status, detail: document.detail };
 }
 
@@ -295,9 +303,17 @@ test("IDN-22: a wrong redemption key gets 403", async () => {
   expect(await stateOf(grants, "a2", "a1")).toBeNull();
   expect(await stateOf(grants, "a1", "a2")).toBeNull();
 
-  // The right key redeems the invite.
+  // The right key redeems the invite, and the answer names the creator of the invite.
   const right = await redeem(invite, "a2");
   expect(right.status).toBe(200);
+  expect(await right.json()).toEqual({
+    id: invite.id,
+    account: "a1",
+    state: "waiting",
+    expires_at: NOW + DEFAULT_EXPIRY_SECONDS,
+    redeemer: "a2",
+    acceptance: ACCEPTANCE,
+  });
   expect(await inviteOf("a1", invite.id)).toMatchObject({ state: "waiting", redeemer: "a2", acceptance: ACCEPTANCE });
 });
 
@@ -311,6 +327,14 @@ test("IDN-23: two redemptions at the same moment give one success", async () => 
   expect(await problemOf(loser)).toEqual({ title: "Conflict", status: 409, detail: "The invite is used." });
   const winner = first.status === 200 ? "a2" : "a3";
   const other = first.status === 200 ? "a3" : "a2";
+  expect(await (first.status === 200 ? first : second).json()).toEqual({
+    id: invite.id,
+    account: "a1",
+    state: "waiting",
+    expires_at: NOW + DEFAULT_EXPIRY_SECONDS,
+    redeemer: winner,
+    acceptance: ACCEPTANCE,
+  });
   expect(await inviteOf("a1", invite.id)).toEqual({
     id: invite.id,
     state: "waiting",
@@ -342,6 +366,8 @@ test("IDN-24: an unknown and an expired invite get the same answer", async () =>
   expect(gone.status).toBe(404);
   expect(erased.status).toBe(404);
   const text = await unknown.text();
+  expect(JSON.parse(text)).not.toHaveProperty("account");
+  expect(text).not.toContain("a1");
   expect(await gone.text()).toBe(text);
   expect(await erased.text()).toBe(text);
   expect(JSON.parse(text)).toEqual({ type: "about:blank", title: "Not Found", status: 404, detail: "There is no such invite." });
@@ -438,7 +464,7 @@ test("IDN-29 IDN-30: the grants follow the redemption and the decision", async (
     redeemer: "a2",
     acceptance: "a".repeat(4096),
   };
-  expect(await redeemed.json()).toEqual(waiting);
+  expect(await redeemed.json()).toEqual({ ...waiting, account: "a1" });
   expect(await inviteOf("a1", invite.id)).toEqual(waiting);
 
   // The redemption gives the creator the grant of the redeemer, and the creator has no grant for the redeemer.

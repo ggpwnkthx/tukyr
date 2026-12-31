@@ -7,8 +7,6 @@
  * the creator can answer. The creator decides with `accepted` or `declined`:
  * `accepted` sets the grant of the creator for the redeemer, and `declined`
  * puts the grant of the redeemer for the creator back to its earlier state.
- * A redemption keeps the invite for at least seven days, so that the creator
- * has time to decide.
  *
  * ## The redemption key
  *
@@ -23,7 +21,8 @@
  * A redemption is checked in this order: the rate limit of the account, the
  * existence of the invite, the account of the invite, the hash of the key and
  * the state of the invite. An unknown invite and an expired invite give the
- * same answer.
+ * same answer. Only the answer to an accepted redemption names the creator of
+ * the invite: no refusal tells it.
  *
  * ## The earlier state of the grant
  *
@@ -118,9 +117,11 @@ type Attempt<T> = { again: true } | { again: false; value: T };
  * `PUT /v1/invites/{invite}/decision`.
  *
  * The body of a redemption is `{"key", "acceptance"}`, and the body of a
- * decision is `{"decision"}` with the value `accepted` or `declined`. Each
- * answer with status 200 holds the invite with the members `id`, `state`,
- * `expires_at`, `redeemer` and `acceptance`.
+ * decision is `{"decision"}` with the value `accepted` or `declined`. The
+ * answer to a redemption with status 200 holds the invite with the members
+ * `id`, `account`, `state`, `expires_at`, `redeemer` and `acceptance`, and the
+ * answer to a decision with status 200 holds the same members without
+ * `account`. A refusal is a problem document that names no account.
  *
  * A request without a valid connection token gets status 401 and changes no
  * invite and no grant. The token is checked before the store is asked, so a
@@ -210,7 +211,7 @@ export function redemptionRoutes(
       if (saved.kind === "failure" && saved.reason === "not_found") return notFound();
       return problem(500, "Internal Server Error", "The gateway could not store the redemption.");
     }
-    return Response.json(entry(waiting));
+    return Response.json({ ...entry(waiting), account: creator });
   }
 
   /**
