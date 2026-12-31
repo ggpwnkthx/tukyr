@@ -15,15 +15,19 @@
  * | --- | --- |
  * | `version` | `1` |
  * | `kind` | `text`, `timer` or `chat_state` |
- * | `id` | a text: the identifier of the content, which the inbox adds to the identifier of the message |
+ * | `id` | a text of 1 to 64 characters of `A-Z`, `a-z`, `0-9`, `_` and `-`: the identifier of the content, which the inbox adds to the identifier of the message |
  * | `timer` | `null`, or a whole number of 5 to 2419200 seconds |
  * | `sentAt` | a whole number: the seconds since the Unix epoch |
  * | `body` | an object |
  *
  * The body of the kind `text` is the object with the one member `text`, a
  * text of at most 16384 bytes of UTF-8. The body of the kind `timer` and of
- * the kind `chat_state` is an object, and this module checks nothing more of
- * it: the module of the timer and the module of the chats read it.
+ * the kind `chat_state` is an object that is nested at most 16 levels deep,
+ * the body itself being the first level. This module reads no member of such
+ * a body: the module of the timer and the module of the chats read it.
+ *
+ * The identifier is short and holds no slash, because the inbox builds the
+ * name of a stored message from it.
  *
  * `decodeContent` reads a text that another person wrote, so it checks every
  * member and gives a failure for each wrong value instead of throwing or
@@ -37,10 +41,21 @@
  * | a text of more than 16384 bytes | `too_large` |
  * | a timer that is not `null` and not a whole number of 5 to 2419200 | `timer` |
  * | an `id`, a `sentAt` or a `body` of another type | `content` |
+ * | an `id` that is empty, is longer than 64 characters or holds another character | `content` |
+ * | a body of the kind `timer` or `chat_state` that is nested deeper than 16 levels | `content` |
  *
  * The size of the padding is not checked at the decoding: a peer that pads
  * differently sends a content that is as valid as any other, and the gateway
  * does not see the padding of a message that it forwards.
+ *
+ * ## What a decoded content guarantees
+ *
+ * Every content that `decodeContent` accepts survives `JSON.stringify`. Its
+ * members are texts, whole numbers, `null` and objects that come from JSON,
+ * so an encoder fails on none of them, and no object is nested deeper than
+ * 17 levels, which is far below the depth at which an encoder runs out of
+ * its stack. A later module can store a decoded content or encode it again
+ * without a guard of its own.
  *
  * The module uses only the text codec of a browser. It has no state, it
  * writes nothing to a log, and no failure names a text of a message or an
@@ -55,7 +70,7 @@ export interface Content {
   version: 1;
   /** The kind of the content: `text`, `timer` or `chat_state`. */
   kind: string;
-  /** The identifier of the content, which the sender chooses. */
+  /** The identifier of the content, which the sender chooses: 1 to 64 characters of `A-Z`, `a-z`, `0-9`, `_` and `-`. */
   id: string;
   /** The timer of the conversation in seconds, or `null` for no timer. */
   timer: number | null;
@@ -76,6 +91,12 @@ const MEMBERS: readonly string[] = ["version", "kind", "id", "timer", "sentAt", 
 
 /** The largest text of a content of the kind `text`, in bytes of UTF-8. */
 const MAX_TEXT_BYTES = 16384;
+
+/** The form of the identifier of a content. */
+const ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** The deepest nesting of the body of a content of the kind `timer` or `chat_state`, the body being the first level. */
+const MAX_BODY_DEPTH = 16;
 
 /** The smallest timer of a content, in seconds. */
 const MIN_TIMER = 5;
@@ -148,7 +169,7 @@ function read(value: unknown): Outcome<Content> {
 
   const { kind, id, sentAt, body } = value;
   if (typeof kind !== "string" || !KINDS.includes(kind)) return refused("content_kind");
-  if (typeof id !== "string") return refused("content");
+  if (typeof id !== "string" || !ID.test(id)) return refused("content");
   if (typeof sentAt !== "number" || !Number.isSafeInteger(sentAt)) return refused("content");
   if (!isRecord(body)) return refused("content");
 
@@ -157,6 +178,8 @@ function read(value: unknown): Outcome<Content> {
     if (Object.keys(body).length !== 1 || typeof body.text !== "string") return refused("content");
     text = body.text;
     if (utf8Bytes(text) > MAX_TEXT_BYTES) return refused("too_large");
+  } else if (isTooDeep(body)) {
+    return refused("content");
   }
 
   const timer = readTimer(value.timer);
@@ -171,6 +194,31 @@ function readTimer(value: unknown): number | null | undefined {
   if (typeof value !== "number" || !Number.isInteger(value)) return undefined;
   if (value < MIN_TIMER || value > MAX_TIMER) return undefined;
   return value;
+}
+
+/**
+ * Whether a body is nested deeper than `MAX_BODY_DEPTH` levels.
+ *
+ * The check walks the body level by level with a loop and never calls
+ * itself, so that a body of any depth cannot overflow the stack of the
+ * check. An object that stands at several levels is walked once at each
+ * level, so that a body which holds a cycle ends at the first level over the
+ * limit.
+ */
+function isTooDeep(body: object): boolean {
+  let level: Set<object> = new Set([body]);
+  for (let depth = 1; depth <= MAX_BODY_DEPTH; depth++) {
+    const next: Set<object> = new Set();
+    for (const value of level) {
+      const members: unknown[] = Object.values(value);
+      for (const member of members) {
+        if (typeof member === "object" && member !== null) next.add(member);
+      }
+    }
+    if (next.size === 0) return false;
+    level = next;
+  }
+  return true;
 }
 
 /** The number of bytes of UTF-8 of a text. */
