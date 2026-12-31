@@ -600,6 +600,60 @@ describe("the token exchange", () => {
       }
     });
 
+    test("the keys of the listed issuers are read at the same time: two issuers are asked before either has answered", async () => {
+      const first = await createAuthentikIssuer({ now: () => NOW });
+      const second = await createAuthentikIssuer({ now: () => NOW });
+      // The order of the requests to the two listed issuers: the first request to an issuer and the first answer of an issuer.
+      const asked = new Map<string, number>();
+      const answered = new Map<string, number>();
+      let events = 0;
+      const fetchFn = ((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (url.startsWith("https://unreachable.test")) return Promise.reject(new Error("The issuer is unreachable."));
+        const issuer = [first, second].find((candidate) => new URL(url).origin === new URL(candidate.url).origin)?.url;
+        if (issuer === undefined) return fetch(input, init);
+        events += 1;
+        if (!asked.has(issuer)) asked.set(issuer, events);
+        return fetch(input, init).then((response) => {
+          events += 1;
+          if (!answered.has(issuer)) answered.set(issuer, events);
+          return response;
+        });
+      }) as typeof fetch;
+      const h = await harness(
+        {
+          TOKEN_EXCHANGE_ISSUERS: JSON.stringify([
+            { issuer: first.url, audience: "tukyr", token_types: ["JWT"] },
+            { issuer: second.url, audience: "tukyr", token_types: ["JWT"] },
+            { issuer: "https://unreachable.test", audience: "tukyr", token_types: ["JWT"] },
+          ]),
+        },
+        { authentik: first, fetch: fetchFn },
+      );
+      try {
+        // The start asked both issuers, and it asked the second one before the first one had answered.
+        expect([...asked.keys()].sort()).toEqual([first.url, second.url].sort());
+        expect(Math.max(...asked.values())).toBeLessThan(Math.min(...answered.values()));
+
+        // The issuer whose keys cannot be read is logged, and it does not stop the start.
+        const unreadable = h.logs().filter((line) => line.includes('"event":"issuer_keys_unreadable"'));
+        expect(unreadable).toHaveLength(1);
+        expect((await fetch(`${h.base}/readyz`)).status).toBe(200);
+
+        // The keys that the start read are the keys of the pairs of both issuers.
+        await devices(h);
+        const bound = await createBoundKey();
+        const member = await createMemberKey();
+        for (const issuer of [first, second]) {
+          const pair = await issuer.pair("a1", bound.jwk, "refresh");
+          const { token } = await minted(await h.exchange({ pair, bound, member, deviceId: "d1" }));
+          expect(partOf(token, 1).sub).toBe("a1");
+        }
+      } finally {
+        await second.close();
+      }
+    });
+
     test("a pair of the token issuer of the gateway is exchanged with the keys of that issuer", async () => {
       const authentik = await createAuthentikIssuer({ now: () => NOW });
       const h = await harness({
