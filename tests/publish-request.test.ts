@@ -169,6 +169,7 @@ async function register(account: string, deviceId: string, key: MemberKey, packa
         signatureKey: key.jwk.x,
         state: "available",
         taker: null,
+        mls: null,
       })
     ).ok,
   ).toBe(true);

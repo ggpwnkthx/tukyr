@@ -174,7 +174,7 @@ function value<T>(outcome: Outcome<T>): T {
 /** A key package of a device in the state `available`, without a taker. */
 function keyPackage(id: string, account: string, deviceId: string): KeyPackage {
   const signatureKey = Buffer.alloc(32, id.length).toString("base64url");
-  return { id, account, deviceId, leaf: JSON.stringify({ signature_key: signatureKey }), signatureKey, state: "available", taker: null };
+  return { id, account, deviceId, leaf: JSON.stringify({ signature_key: signatureKey }), signatureKey, state: "available", taker: null, mls: null };
 }
 
 /** The record of a device group of the account `a1` at the epoch 0. */
