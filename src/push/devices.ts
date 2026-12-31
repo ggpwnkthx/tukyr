@@ -59,6 +59,12 @@
  * platform `none` needs no adapter, and the registration reads no allowlist of
  * endpoints for it, because a tokenless device has no endpoint.
  *
+ * A tokenless device that registers key packages is a client, as a device of
+ * another platform with key packages is (PSH-10, PSH-54): it opens a session
+ * and it can be a member of a group. It receives no push notification, because
+ * its record holds no device token, and a tokenless device without key
+ * packages stays a notifier.
+ *
  * A removal is a `DELETE` request to `/v1/devices/{device_id}` and it takes
  * the record, the sessions and the pending events of the device. `removeDevice`
  * adds that route, the only route of the gateway whose purpose is the removal
@@ -291,10 +297,11 @@ async function registerKnownDevice(
   }
 
   // A device of the platform `none` gets the record that holds no token,
-  // whatever the body of the request carried.
+  // whatever the body of the request carried. Its kind follows its key
+  // packages, as the kind of a device of another platform.
   const record: DeviceRecord =
     registration.platform === TOKENLESS_PLATFORM
-      ? tokenlessRecord(account, registration.deviceId)
+      ? tokenlessRecord(account, registration.deviceId, registration.keyPackages)
       : {
           account,
           deviceId: registration.deviceId,
@@ -534,19 +541,21 @@ async function removeKnownDevice(
 /**
  * The record of a tokenless device of an account.
  *
- * The record has the platform `none`, the kind `notifier`, no device token
- * and no key package. The record is frozen: its `token` is `null` and no
- * caller can fill a device token into it afterwards, so a tokenless device
- * stays a device that no token matches and that no push notification reaches.
+ * The record has the platform `none` and no device token. Its kind follows
+ * its key packages: a device without key packages is a notifier, and a device
+ * with key packages is a client (PSH-54). The record is frozen: its `token` is
+ * `null` and no caller can fill a device token into it afterwards, so a
+ * tokenless device stays a device that no token matches and that no push
+ * notification reaches.
  */
-export function tokenlessRecord(account: string, deviceId: string): DeviceRecord {
+export function tokenlessRecord(account: string, deviceId: string, keyPackages: readonly string[] = []): DeviceRecord {
   return Object.freeze<DeviceRecord>({
     account,
     deviceId,
     platform: TOKENLESS_PLATFORM,
-    kind: NOTIFIER,
+    kind: keyPackages.length > 0 ? CLIENT : NOTIFIER,
     token: null,
-    keyPackages: [],
+    keyPackages: [...keyPackages],
   });
 }
 
@@ -566,10 +575,11 @@ export function deviceAnswer(status: number, kind: string, deviceId: string): Re
  *
  * The device identifier is a string that is not empty and holds no `/`, the
  * platform is one of `apns`, `fcm`, `webpush` and `none`, and the token is a
- * string that is not empty. A device of the platform `none` sends no token and
- * no key package, and a device of another platform sends a token. The key
- * packages are a list of strings that are not empty, or the body has no key
- * `key_packages`. An empty list is a registration without key packages.
+ * string that is not empty. A device of the platform `none` sends no token,
+ * and a device of another platform sends a token. The key packages are a list
+ * of strings that are not empty, or the body has no key `key_packages`. An
+ * empty list is a registration without key packages. A device of the platform
+ * `none` may send key packages: it is then a client (PSH-54).
  */
 function parseRegistration(text: string): Outcome<DeviceRegistration> {
   let parsed: unknown;
@@ -601,10 +611,6 @@ function parseRegistration(text: string): Outcome<DeviceRegistration> {
   if (keyPackages !== undefined && keyPackages !== null) {
     if (!isStringArray(keyPackages) || keyPackages.some((entry) => entry === "")) {
       return invalid("The key packages of the registration are not valid.");
-    }
-    // A tokenless device holds no key: it is a notifier of the platform `none`.
-    if (platform === TOKENLESS_PLATFORM && keyPackages.length > 0) {
-      return invalid("A device of the platform none sends no key package.");
     }
     packages = [...keyPackages];
   }
