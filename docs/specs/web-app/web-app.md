@@ -108,6 +108,7 @@ The gateway makes one attempt at the token endpoint and does not retry it.
 If the token request fails, the gateway creates no sign-in session and redirects the person to `/?signin=failed`.
 The gateway tells the page at `/` whether the request has a sign-in session.
 The gateway tells the page at `/` that the token request failed when the query holds `signin=failed` and the request has no sign-in session.
+A sign-in belongs to the browser that started it, with and without `bound_key`; section 4.10 tells how the gateway binds it.
 
 ### 4.4 The Home Screen on iOS
 
@@ -210,6 +211,27 @@ In a bound sign-in the issuer asserts the binding in the ID token of the token r
 
 A bound sign-in has no connection token, so WEB-12 holds for it through WEB-48: the gateway creates no sign-in session unless the issuer bound the pair to the key that signed the token request.
 
+### 4.10 The browser of a sign-in
+
+A sign-in belongs to the browser that started it, with and without `bound_key`.
+Without that rule an attacker starts a sign-in, signs in at the issuer with their own account and makes a victim open the callback URL, and the browser of the victim is then signed in to the account of the attacker.
+
+The gateway binds a sign-in to its browser with the cookie `__Host-signin`:
+
+- The answer of `/auth/login` sets the cookie with 32 random bytes in base64url and with the attributes `Path=/`, `Secure`, `HttpOnly`, `SameSite=Lax` and `Max-Age=600`.
+- If the request of `/auth/login` brings a well-formed `__Host-signin`, which is exactly 43 characters of canonical base64url, the gateway sets that value again with a new `Max-Age`.
+  Thus two tabs of one browser both finish their sign-in.
+  Any other request gets a new value.
+- The sign-in request keeps only the SHA-256 hash of the value.
+  The value is derived from neither the `state`, nor the `nonce`, nor the code verifier.
+- The gateway compares the hash of the cookie of `/auth/callback` with the hash of the sign-in request in constant time, before it reads the code and before it sends a request to the issuer.
+- A cookie that is absent, malformed, repeated with different values or the cookie of another browser gives the same answer as a callback whose `state` is unknown: status 400 and the title `Invalid state`.
+  Such a callback leaves the sign-in request waiting, so that the browser that started the sign-in can still finish it.
+- The callback does not delete the cookie.
+  It expires by itself, and it is worthless without a `state` of the same browser.
+- A start that is refused sets no cookie.
+- The value and its hash are in no log, in no answer body and in no redirect URL.
+
 ## 5. Requirements
 
 ### The files of the web app
@@ -250,6 +272,13 @@ A bound sign-in has no connection token, so WEB-12 holds for it through WEB-48: 
 - **WEB-49** If the scopes of the sign-in contain `bound_key`, the gateway must create no sign-in session if the ID token has no `nonce` claim or if its `nonce` differs from the `nonce` of the sign-in request.
 - **WEB-50** If the scopes of the sign-in contain `bound_key`, the sign-in session must keep the account of the pair and the smaller expiry of the two tokens in the memory of the gateway, and the gateway must send only the cookie to the browser.
 - **WEB-51** The gateway must not send an access token, an ID token or a proof of possession to the browser.
+- **WEB-52** The gateway must answer `/auth/login` with the cookie `__Host-signin`, whose value is 32 random bytes in base64url and which has the attributes `Path=/`, `Secure`, `HttpOnly`, `SameSite=Lax` and `Max-Age=600`. A refused start must set no cookie.
+- **WEB-53** If the request of `/auth/login` brings a well-formed `__Host-signin`, the gateway must set that value again with a new `Max-Age`; with any other cookie it must set a new value.
+- **WEB-54** The gateway must keep only the SHA-256 hash of the value of `__Host-signin` in the sign-in request, and the value must be derived from neither the `state`, nor the `nonce`, nor the code verifier.
+- **WEB-55** The gateway must reject a callback whose `__Host-signin` is absent, malformed, repeated with different values or not the cookie of the browser that started the sign-in, with the same answer as a callback whose `state` is unknown, and it must send no request to the issuer.
+- **WEB-56** A callback that is rejected for its cookie must leave the sign-in request waiting, so that the browser that started the sign-in can finish it, and a sign-in request must be finished once.
+- **WEB-57** The gateway must not delete the cookie `__Host-signin` at the callback.
+- **WEB-58** The value of `__Host-signin` and its hash must be in no log, in no answer body and in no redirect URL.
 
 ### The states of the page
 
@@ -331,3 +360,10 @@ A bound sign-in has no connection token, so WEB-12 holds for it through WEB-48: 
 | WEB-49 | Complete a bound sign-in whose ID token has the `nonce` of the sign-in request. Make sure that the gateway creates a sign-in session. Repeat with an ID token without `nonce` and with an ID token with another `nonce`. Make sure that the gateway creates no sign-in session. |
 | WEB-50 | Complete a bound sign-in with an access token that expires in 10 minutes and an ID token that expires in 5 minutes. Read the sign-in session in the memory of the gateway and read the data directory. Make sure that the session keeps the account and the expiry of the ID token, that no file holds the session and that the answer of the callback holds only the cookie. Advance the clock by 6 minutes. Make sure that the session has ended. |
 | WEB-51 | Complete a bound sign-in and read every answer of the gateway and the page. Make sure that no answer holds an access token, an ID token or a proof of possession. |
+| WEB-52 | Request `/auth/login` and read the `Set-Cookie` header. Make sure that the cookie `__Host-signin` has a value of 43 characters of base64url and the attributes `Path=/`, `Secure`, `HttpOnly`, `SameSite=Lax` and `Max-Age=600`. Start a gateway whose redirect URI is not an `https` address and request `/auth/login`. Make sure that the answer has status 503 and sets no cookie. |
+| WEB-53 | Request `/auth/login` with a well-formed `__Host-signin` cookie. Make sure that the answer sets the same value again. Request `/auth/login` with a malformed cookie. Make sure that the answer sets another value, and that this value finishes the sign-in. |
+| WEB-54 | Complete a sign-in and read the sign-in request in the memory of the gateway. Make sure that it holds a hash and not the value of the cookie, and that the value is neither the `state` nor the `nonce` nor the code verifier. |
+| WEB-55 | Start a sign-in in one browser and open its callback URL in a browser without a cookie and in a browser with the cookie of another sign-in. Make sure that each answer has status 400 and the title `Invalid state` with the detail of an unknown state, that no answer sets `__Host-session` and that the token endpoint received no request. Repeat for a sign-in with `bound_key` and a sign-in without it. |
+| WEB-56 | After the callback of WEB-55, open the callback URL in the browser that started the sign-in. Make sure that the gateway creates a sign-in session. Open the callback URL again in that browser. Make sure that the answer has status 400. |
+| WEB-57 | Start a sign-in in two tabs of one browser and finish the first. Make sure that the callback sets no cookie `__Host-signin` and that the second tab finishes its sign-in with the same cookie. |
+| WEB-58 | Complete a sign-in and read the log, every answer body, every redirect URL and the data directory. Make sure that none of them holds the value of `__Host-signin` or its hash. |

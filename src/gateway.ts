@@ -934,8 +934,8 @@ function registerRoutes(router: Router, parts: RouteParts): void {
   // the token pair of a bound sign-in as well: the redirect of such a sign-in
   // names the thumbprint of the key, which `signinThumbprint` computes.
   const pending = new Map<string, SigninRequest>();
-  router.add("GET", SIGNIN_PATH, async (): Promise<Response> => {
-    const started = startSignin(config, clock, signinKeys, pending, await signinThumbprint(config, signinKeys));
+  router.add("GET", SIGNIN_PATH, async (request: Request): Promise<Response> => {
+    const started = startSignin(request, config, clock, signinKeys, pending, await signinThumbprint(config, signinKeys));
     if (started.ok) return started.value;
     return problem(503, "Sign-in unavailable", detail(started));
   });

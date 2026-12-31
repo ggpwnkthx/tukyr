@@ -159,6 +159,8 @@ interface TestGateway {
 /** A sign-in from the login to its callback. */
 interface Signin {
   login: Response;
+  /** The value of the header `Cookie` of the browser that started the sign-in. */
+  cookie: string;
   /** The redirect of `/auth/login` to the authorization endpoint. */
   location: URL;
   /** The sign-in request that the redirect started. */
@@ -300,8 +302,8 @@ async function openGateway(
   }) as unknown as typeof fetch;
 
   gateway.fetchFn = fetchFn;
-  gateway.router.add("GET", LOGIN_PATH, async () => {
-    const outcome = startSignin(config, clock, keys, gateway.pending, await signinThumbprint(config, keys));
+  gateway.router.add("GET", LOGIN_PATH, async (request) => {
+    const outcome = startSignin(request, config, clock, keys, gateway.pending, await signinThumbprint(config, keys));
     if (outcome.ok) return outcome.value;
     return problem(503, "Sign-in unavailable", outcome.kind === "failure" ? outcome.message : "unknown");
   });
@@ -451,6 +453,13 @@ function authorize(gateway: TestGateway, location: URL): Response {
   return new Response(null, { status: 302, headers: { location: redirect.href } });
 }
 
+/** The cookie `__Host-signin` that an answer of `/auth/login` sets. */
+function signinCookie(answer: Response): string {
+  const pair = (answer.headers.get("set-cookie") ?? "").split(";")[0]?.trim() ?? "";
+  if (!pair.startsWith("__Host-signin=")) throw new Error("The login set no cookie for the browser.");
+  return pair;
+}
+
 /** Signs a person in: the login, the authorization endpoint and the callback. */
 async function signIn(gateway: TestGateway): Promise<Signin> {
   const login = await gateway.router.handle(new Request(`${ORIGIN}${LOGIN_PATH}`));
@@ -459,8 +468,9 @@ async function signIn(gateway: TestGateway): Promise<Signin> {
   if (request === undefined) throw new Error("The sign-in request is not pending.");
   const authorized = authorize(gateway, location);
   const target = authorized.headers.get("location");
-  const callback = target === null ? null : await gateway.router.handle(new Request(target));
-  return { login, location, request, authorized, callback, session: gateway.sessions[gateway.sessions.length - 1] };
+  const cookie = signinCookie(login);
+  const callback = target === null ? null : await gateway.router.handle(new Request(target, { headers: { cookie } }));
+  return { login, location, request, cookie, authorized, callback, session: gateway.sessions[gateway.sessions.length - 1] };
 }
 
 /** The answer of the callback of a sign-in, which the authorization endpoint issued a code for. */
@@ -626,12 +636,19 @@ test("an answer without an ID token creates no session", async () => {
   expect(gateway.tokenRequests).toHaveLength(1);
 
   // The failure of `finishSignin` has the reason `unbound_token` and the detail of the pair.
-  const started = startSignin(gateway.config, clock, gateway.keys, gateway.pending, await signinThumbprint(gateway.config, gateway.keys));
+  const started = startSignin(
+    new Request(`${ORIGIN}${LOGIN_PATH}`),
+    gateway.config,
+    clock,
+    gateway.keys,
+    gateway.pending,
+    await signinThumbprint(gateway.config, gateway.keys),
+  );
   if (!started.ok) throw new Error("The sign-in did not start.");
   const location = new URL(started.value.headers.get("location") ?? "about:blank");
   const issued = authorize(gateway, location);
   const outcome = await finishSignin(
-    new Request(issued.headers.get("location") ?? "about:blank"),
+    new Request(issued.headers.get("location") ?? "about:blank", { headers: { cookie: signinCookie(started.value) } }),
     gateway.config,
     clock,
     gateway.keys,
@@ -774,7 +791,7 @@ test("a bound sign-in without a thumbprint does not start", async () => {
   const gateway = await openGateway();
 
   // The caller of `startSignin` gives no thumbprint: the sign-in is refused and nothing waits for a callback.
-  const started = startSignin(gateway.config, clock, gateway.keys, gateway.pending);
+  const started = startSignin(new Request(`${ORIGIN}${LOGIN_PATH}`), gateway.config, clock, gateway.keys, gateway.pending);
   expect(started.ok).toBe(false);
   if (started.kind !== "failure") throw new Error("The sign-in was not refused with a failure.");
   expect(started.reason).toBe("not_configured");
@@ -805,7 +822,14 @@ test("the authorization endpoint refuses the scope bound_key without dpop_jkt, a
   // A thumbprint of a sign-in whose scopes hold no `bound_key` is not sent.
   const unbound = await openGateway({ OIDC_SIGNIN_SCOPES: "openid tukyr", OIDC_SIGNIN_CODE_HASH_CLAIM: undefined });
   expect(await signinThumbprint(unbound.config, unbound.keys)).toBeUndefined();
-  const started = startSignin(unbound.config, clock, unbound.keys, unbound.pending, await signinKeyThumbprint(unbound));
+  const started = startSignin(
+    new Request(`${ORIGIN}${LOGIN_PATH}`),
+    unbound.config,
+    clock,
+    unbound.keys,
+    unbound.pending,
+    await signinKeyThumbprint(unbound),
+  );
   if (!started.ok) throw new Error("The sign-in did not start.");
   const unboundLocation = new URL(started.value.headers.get("location") ?? "about:blank");
   expect(unboundLocation.searchParams.get("scope")).toBe("openid tukyr");

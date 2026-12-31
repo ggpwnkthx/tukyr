@@ -29,7 +29,7 @@ This specification does not include:
 - the key packages, the groups and the commits. Groups has them: GRP-1 to GRP-35.
 - the publish request, the queue and the receipts. Messaging has them: MSG-1 to MSG-47.
 - the registration of a device and the push payload. Push notifications has them: PSH-1 to PSH-23 and PSH-51 to PSH-53.
-- the files and the sign-in of the web app. Web app has them: WEB-1 to WEB-51.
+- the files and the sign-in of the web app. Web app has them: WEB-1 to WEB-58.
 - the deployment, the packaging and the backup of the data directory. No specification includes them.
 
 ## 3. Terms
@@ -238,6 +238,7 @@ The gateway checks a request in this order, and it stops at the first failed che
 5. It checks the rate limit of the account, the revocation of the account, and then the device or the service.
    For the purpose `device_registration` the device need not be registered.
 6. It mints the token: a connection token, or a registration token for the purpose `device_registration`.
+   A token pair that was valid at its check and expires while the gateway handles the request is refused like an expired access token, with status 401 and the title `Invalid access token`, and the gateway mints nothing.
 
 The answer of a successful exchange has status 200 and the header `Cache-Control: no-store`.
 Its body is a JSON object with the keys `access_token`, `token_type` and `expires_in`.
@@ -369,7 +370,7 @@ Table 3: The refusals of the exchange
 - **GTW-47** The gateway must accept the exchange only at the path `/v1/token` with the method `POST`.
 - **GTW-48** The gateway must answer an exchange request with status 400 and the title `Invalid exchange request` if its body is not a JSON object with exactly the keys `id_token` and `binding_proof` and optionally `device_id` and `purpose`.
 - **GTW-49** The gateway must read the access token of an exchange request from the `Authorization` header after the scheme `DPoP`.
-- **GTW-50** The gateway must check the access token of an exchange request against the listed issuer of its `iss` claim: signature, algorithm, type, issuer, audience, scope, lifetime and validity times.
+- **GTW-50** The gateway must check the access token of an exchange request against the listed issuer of its `iss` claim: signature, algorithm, type, issuer, audience, scope, lifetime and validity times. It must answer with status 401 and the title `Invalid access token` if the token pair expires while the gateway handles the request.
 - **GTW-51** The gateway must check that the scope of the access token of an exchange request contains the configured scope.
 - **GTW-52** The gateway must accept at the exchange only a type `typ` of the access token that the `token_types` of the listed issuer names, whose default is `["at+jwt"]`.
 - **GTW-53** The gateway must check the ID token of an exchange request against the listed issuer of the access token: the type `dpop+id_token`, signature, algorithm, issuer, audience, lifetime and validity times.
@@ -454,7 +455,7 @@ Table 3: The refusals of the exchange
 | GTW-47 | Start the gateway with one listed issuer. Send a `GET` request to `/v1/token`. Make sure that the answer has status 405. |
 | GTW-48 | Send an exchange request with the body `{"id_token":"a","binding_proof":"b","other":"c"}`. Make sure that the answer has status 400 and the title `Invalid exchange request`. Repeat with a body that is not JSON and with a body without `binding_proof`. Make sure that each answer has status 400. Send a request whose body has the key `purpose` with the value `device_registration`. Make sure that the gateway reads the request. |
 | GTW-49 | Send an exchange request with the header `Authorization: Bearer <access token of the test issuer>`. Make sure that the answer has status 401 and the title `Invalid access token`. Send the same request with the scheme `DPoP`. Make sure that the gateway reads the access token. |
-| GTW-50 | Send an exchange request whose access token has another issuer, another audience, another signature, an expired time or a lifetime of 2 hours. Make sure that each answer has status 401 and the title `Invalid access token`. |
+| GTW-50 | Send an exchange request whose access token has another issuer, another audience, another signature, an expired time or a lifetime of 2 hours. Make sure that each answer has status 401 and the title `Invalid access token`. Send an exchange request whose token pair is valid when the gateway checks it and expires before the gateway mints its token. Make sure that the answer has status 401 and the title `Invalid access token`. |
 | GTW-51 | Send an exchange request whose access token has the scope `other.scope`. Make sure that the answer has status 401 and the title `Invalid access token`. |
 | GTW-52 | Send an exchange request whose access token has the type `JWT` to an issuer without `token_types`. Make sure that the answer has status 401 and the title `Invalid access token`. Repeat with `token_types` `["JWT"]`. Make sure that the gateway accepts the access token. |
 | GTW-53 | Send an exchange request whose ID token has the type `JWT`, another issuer, another audience, another signature, an expired time or a lifetime of 2 hours. Make sure that each answer has status 401 and the title `Invalid ID token`. |

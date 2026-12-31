@@ -11,7 +11,7 @@ The column "Status" has one of these values:
 - "Needs the project owner". Only the project owner can decide the question. The row names the requirement that holds until then.
 
 If a decision changes, change the requirements that the row names, then write the new date in the last column.
-A number in this file does not change. The next free number is D-26.
+A number in this file does not change. The next free number is D-27.
 
 The column "Basis" gives the reason of each decision:
 
@@ -65,6 +65,7 @@ The column "Basis" gives the reason of each decision:
 | --- | --- | --- | --- | --- |
 | D-15 | The web app manifest carries the name Tukyr and two icons that come from the logo of Tukyr. | Decision of the orchestrator, because a review asked for the brand assets of the product. | WEB-4 and WEB-5 of Web app. | Decided 2026-12-30 |
 | D-16 | The notification sound of the brand is not a part of the notification of the web app. | Recommendation of the writer of the specification, because a service worker cannot play a sound. | WEB-37 of Web app. | Needs the project owner |
+| D-26 | The gateway binds each sign-in of the web app to the browser that started it with the cookie `__Host-signin`, whose value is 32 random bytes and of which the sign-in request keeps only the SHA-256 hash. The state itself in the cookie, a signed cookie and one cookie per sign-in are rejected. | Statement of the project owner, because a callback that any browser may finish lets an attacker sign a victim in to the account of the attacker. | WEB-52 to WEB-58 of Web app. | Decided 2026-12-31 |
 
 ## 7. Token exchange
 
@@ -121,6 +122,7 @@ The table below names each threat that the project owner has considered for the 
 | A thief holds the bound key of an account. | The exchange lets the holder of the bound key register a device for its own account, which a connection token of that account could do already. A registration token opens no session and passes no other route. |
 | A thief steals a registration token. | It is valid for at most 60 seconds, only at `POST /v1/devices`, only for the `device_id` of its claim, and only with a proof of possession of the signature key. |
 | Someone alters the body of an exchange request in transit. | The proofs cover the method, the URL, the time, the hash of the access token and the key thumbprint of the signature key, and not the body, so the `device_id` or the `purpose` of the request could be changed. That gives nothing: TLS protects the request, and the minted token stays bound to the signature key of the member. |
+| An attacker starts a sign-in, signs in at the issuer with their own account and makes a victim open the callback URL (login CSRF). | The sign-in request keeps the hash of the cookie `__Host-signin` of the browser that started it. A callback of a browser without that cookie is refused with `Invalid state` before any request goes to the issuer, and it leaves the sign-in to its own browser. The browser of the victim gets no session of the account of the attacker. |
 | An account without a rule of the publish policy registers a client device for itself. | Any account whose token pair and proofs pass can ask for a registration token with the purpose `device_registration`, also an account that the operator uses for a service and that has no rule in `PUBLISH_POLICY`. That is no new right: `POST /v1/devices` never asked the publish policy, before the exchange either. For an operator the publish policy limits publishing as a service, and not which accounts of the issuer may be members. Who may get tokens is decided at the issuer, with the scope and the application bindings. |
 
 ### 7.3 Three facts about authentik 2026.11.1
