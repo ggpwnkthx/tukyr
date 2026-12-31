@@ -158,14 +158,26 @@ export async function runGroupDemo(): Promise<void> {
 
     // The session of device `d1`. The gateway accepts a session only on an encrypted connection, and the
     // demonstration calls the handshake in the process: no request of the session goes over the network.
-    const request = new Request(`https://127.0.0.1:${config.port}/v1/connect`, { headers: { upgrade: "websocket" } });
+    const connectUrl = `https://127.0.0.1:${config.port}/v1/connect`;
+    const request = new Request(connectUrl, { headers: { upgrade: "websocket" } });
     const accepted = await acceptSession(request, config, clock);
     if (!accepted.ok) throw new Error(message(accepted));
     const session = accepted.value;
     attachSocket(session, quietSocket());
     const authenticated = await authenticateSession(
       session,
-      { type: "authenticate", token: creator.token, device_id: CREATOR },
+      {
+        type: "authenticate",
+        token: creator.token,
+        device_id: CREATOR,
+        proof: await signProof(creator.privateKey, creator.signatureKey, {
+          htm: "GET",
+          htu: connectUrl,
+          iat: clock.now(),
+          jti: crypto.randomUUID(),
+          ath: base64url(await crypto.subtle.digest("SHA-256", encoder.encode(creator.token))),
+        }),
+      },
       config,
       keys,
       clock,
