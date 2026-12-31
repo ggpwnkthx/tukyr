@@ -21,6 +21,30 @@
  * gives the failure `not_found`, so an expired invite and an invite that never
  * existed are the same to every caller.
  *
+ * ## The index of the invites of an account
+ *
+ * The list of the invites of an account reads the records of that account
+ * only. The store keeps an index in memory from each account to the
+ * identifiers of its invites, and the reverse index from each identifier to
+ * its account.
+ *
+ * The index is built once, at the first list, from the records: each record
+ * is read under the lock of its invite, and an expired record is removed as
+ * it is by any other read. A record that is corrupt belongs to no account, so
+ * it enters no list and no list fails because of it. A build that fails is
+ * not kept, and the next list builds the index again. The index is therefore
+ * right after a restart, because it is made from the records, and after a
+ * failed write, because an identifier enters the index only after its record
+ * was written.
+ *
+ * After the build, each create, save and removal, and each removal of an
+ * expired record, changes the index under the lock of the invite and right
+ * after the record changed. The build reads a record under the same lock, so
+ * the index and the records change in the same order, and no identifier is
+ * lost, whatever requests run while the index is built. A list still checks
+ * the account of each record that it reads, so an identifier that the index
+ * holds too long costs one read of a record and nothing else.
+ *
  * ## The routes
  *
  * `inviteRoutes` answers `POST` and `GET` on the path `/v1/invites`, `DELETE`
@@ -102,17 +126,20 @@ const BASE64URL = /^[A-Za-z0-9_-]+$/;
 const BODY_MEMBERS = ["id", "key_hash", "expires_in"];
 
 /**
- * The writes of each invite that run at this moment, by the identifier of the
- * invite. An entry exists while a write of that invite runs.
+ * The operations of each invite that run at this moment, by the identifier of
+ * the invite: its writes, the removal of its expired record and its part of
+ * the build of the index. An entry exists while an operation of that invite
+ * runs.
  */
 const locks = new Map<string, Promise<void>>();
 
 /**
  * Opens the store of the invites over a record store.
  *
- * The store keeps no invite in memory: every method reads the records of the
- * store, so a restart of the gateway keeps the invites. An expired record is
- * removed when it is read, by `read` and by `list`.
+ * The store keeps no invite in memory besides the index of the header: every
+ * method reads the records of the store, so a restart of the gateway keeps
+ * the invites. An expired record is removed when it is read, by `read`, by
+ * `list` and by the build of the index.
  *
  * `create` gives the failure `conflict` if the invite exists, and `save` the
  * failure `not_found` if it does not exist any more: the writes of one invite
@@ -122,40 +149,55 @@ const locks = new Map<string, Promise<void>>();
  * without the lock, and takes the lock only to remove an expired record.
  */
 export function openInviteStore(records: RecordStore, clock: Clock): InviteStore {
+  /** The identifiers of the invites of each account. */
+  const index = new Map<string, Set<string>>();
+  /** The account of each invite. */
+  const owners = new Map<string, string>();
+  /** The build of the index, while one runs. */
+  let building: Promise<Outcome<void>> | null = null;
+
   return {
     create(record: InviteRecord): Promise<Outcome<void>> {
       if (!isInvite(record)) return Promise.resolve(invalid());
       return serialized(locks, record.id, async () => {
-        const existing = await readLocked(records, clock.now(), record.id);
+        const existing = await readLocked(record.id);
         if (existing.ok) return failure("conflict", "The invite exists.");
         if (!(existing.kind === "failure" && existing.reason === "not_found")) return existing;
-        return records.write(RECORD_KIND, record.id, JSON.stringify(record));
+        const written = await records.write(RECORD_KIND, record.id, JSON.stringify(record));
+        if (written.ok) remember(record);
+        return written;
       });
     },
 
     read(id: string): Promise<Outcome<InviteRecord>> {
-      return readInvite(records, clock.now(), id);
+      return readInvite(id);
     },
 
     save(record: InviteRecord): Promise<Outcome<void>> {
       if (!isInvite(record)) return Promise.resolve(invalid());
       return serialized(locks, record.id, async () => {
-        const existing = await readLocked(records, clock.now(), record.id);
+        const existing = await readLocked(record.id);
         if (!existing.ok) return existing;
-        return records.write(RECORD_KIND, record.id, JSON.stringify(record));
+        const written = await records.write(RECORD_KIND, record.id, JSON.stringify(record));
+        if (written.ok) remember(record);
+        return written;
       });
     },
 
     remove(id: string): Promise<Outcome<void>> {
-      return serialized(locks, id, () => records.remove(RECORD_KIND, id));
+      return serialized(locks, id, async () => {
+        const removed = await records.remove(RECORD_KIND, id);
+        if (removed.ok) forget(id);
+        return removed;
+      });
     },
 
     async list(account: string): Promise<Outcome<InviteRecord[]>> {
-      const ids = await records.list(RECORD_KIND);
-      if (!ids.ok) return ids;
+      const ready = await indexReady();
+      if (!ready.ok) return ready;
       const invites: InviteRecord[] = [];
-      for (const id of ids.value) {
-        const read = await readInvite(records, clock.now(), id);
+      for (const id of [...(index.get(account) ?? [])].sort()) {
+        const read = await readInvite(id);
         // An invite that another request removed after the list is no invite of the account.
         if (!read.ok) {
           if (read.kind === "failure" && read.reason === "not_found") continue;
@@ -166,6 +208,112 @@ export function openInviteStore(records: RecordStore, clock: Clock): InviteStore
       return success(invites);
     },
   };
+
+  /** Puts an invite into the index. */
+  function remember(record: InviteRecord): void {
+    forget(record.id);
+    owners.set(record.id, record.account);
+    const ids = index.get(record.account);
+    if (ids === undefined) {
+      index.set(record.account, new Set([record.id]));
+    } else {
+      ids.add(record.id);
+    }
+  }
+
+  /** Takes an invite out of the index. */
+  function forget(id: string): void {
+    const account = owners.get(id);
+    if (account === undefined) return;
+    owners.delete(id);
+    const ids = index.get(account);
+    if (ids === undefined) return;
+    ids.delete(id);
+    if (ids.size === 0) index.delete(account);
+  }
+
+  /** The index, built from the records at the first list. */
+  function indexReady(): Promise<Outcome<void>> {
+    building ??= build().then((outcome) => {
+      // A build that failed is not kept: the next list builds the index again.
+      if (!outcome.ok) building = null;
+      return outcome;
+    });
+    return building;
+  }
+
+  /**
+   * Builds the index from the records.
+   *
+   * Each record is read under the lock of its invite, so that the index and
+   * the records change in the same order while the index is built.
+   */
+  async function build(): Promise<Outcome<void>> {
+    const ids = await records.list(RECORD_KIND);
+    if (!ids.ok) return ids;
+    for (const id of ids.value) {
+      const found = await serialized(locks, id, async () => {
+        const read = await readLocked(id);
+        // The record enters the index under the lock of its invite, before a later write of that invite can change it.
+        if (read.ok) remember(read.value);
+        return read;
+      });
+      // A record that is gone or corrupt belongs to no account. A record that cannot be read stops the build.
+      if (!found.ok && !(found.kind === "failure" && (found.reason === "not_found" || found.reason === "corrupt"))) {
+        return found;
+      }
+    }
+    return success(undefined);
+  }
+
+  /**
+   * Reads the invite of an identifier from the store.
+   *
+   * A record whose expiry has come counts as absent and is removed. The removal
+   * runs under the lock of the invite and reads the record again under that
+   * lock: a create, a save or a removal of the same identifier waits for the
+   * lock, so the removal finds either the expired record or no record, and it
+   * never deletes an invite that was created after the read. A record that is
+   * no longer expired under the lock is such a new invite, and the read gives
+   * it.
+   */
+  async function readInvite(id: string): Promise<Outcome<InviteRecord>> {
+    const found = await readRecord(id);
+    if (!found.ok || found.value.expiresAt > clock.now()) return found;
+    return serialized(locks, id, () => readLocked(id));
+  }
+
+  /**
+   * Reads the invite of an identifier while the caller holds the lock of the
+   * invite.
+   *
+   * A record whose expiry has come is removed and counts as absent. A removal
+   * that fails leaves the record to the next read, which tries again.
+   */
+  async function readLocked(id: string): Promise<Outcome<InviteRecord>> {
+    const found = await readRecord(id);
+    if (!found.ok) return found;
+    if (found.value.expiresAt <= clock.now()) {
+      const removed = await records.remove(RECORD_KIND, id);
+      if (removed.ok) forget(id);
+      return absent();
+    }
+    return found;
+  }
+
+  /** Reads the record of an invite, which is a failure if the record is absent or is not an invite record. */
+  async function readRecord(id: string): Promise<Outcome<InviteRecord>> {
+    const read = await records.read(RECORD_KIND, id);
+    if (!read.ok) {
+      if (read.kind === "failure" && read.reason === "not_found") return absent();
+      return read;
+    }
+    const record = parseInvite(read.value);
+    if (record === null || record.id !== id) {
+      return failure("corrupt", "An invite record of the data directory is not an invite record.");
+    }
+    return success(record);
+  }
 }
 
 /**
@@ -352,54 +500,6 @@ function isBase64Url(value: string, bytes: number): boolean {
   if (!BASE64URL.test(value)) return false;
   const decoded = Buffer.from(value, "base64url");
   return decoded.length === bytes && decoded.toString("base64url") === value;
-}
-
-/**
- * Reads the invite of an identifier from the store.
- *
- * A record whose expiry has come counts as absent and is removed. The removal
- * runs under the lock of the invite and reads the record again under that
- * lock: a create, a save or a removal of the same identifier waits for the
- * lock, so the removal finds either the expired record or no record, and it
- * never deletes an invite that was created after the read. A record that is
- * no longer expired under the lock is such a new invite, and the read gives
- * it.
- */
-async function readInvite(records: RecordStore, now: number, id: string): Promise<Outcome<InviteRecord>> {
-  const found = await readRecord(records, id);
-  if (!found.ok || found.value.expiresAt > now) return found;
-  return serialized(locks, id, () => readLocked(records, now, id));
-}
-
-/**
- * Reads the invite of an identifier while the caller holds the lock of the
- * invite.
- *
- * A record whose expiry has come is removed and counts as absent. A removal
- * that fails leaves the record to the next read, which tries again.
- */
-async function readLocked(records: RecordStore, now: number, id: string): Promise<Outcome<InviteRecord>> {
-  const found = await readRecord(records, id);
-  if (!found.ok) return found;
-  if (found.value.expiresAt <= now) {
-    await records.remove(RECORD_KIND, id);
-    return absent();
-  }
-  return found;
-}
-
-/** Reads the record of an invite, which is a failure if the record is absent or is not an invite record. */
-async function readRecord(records: RecordStore, id: string): Promise<Outcome<InviteRecord>> {
-  const read = await records.read(RECORD_KIND, id);
-  if (!read.ok) {
-    if (read.kind === "failure" && read.reason === "not_found") return absent();
-    return read;
-  }
-  const record = parseInvite(read.value);
-  if (record === null || record.id !== id) {
-    return failure("corrupt", "An invite record of the data directory is not an invite record.");
-  }
-  return success(record);
 }
 
 /** The failure of an invite that does not exist. */
