@@ -142,7 +142,7 @@ const KEY_ID = "authentik-key-1";
 /** The path of the issuer, with its trailing slash. */
 const ISSUER_PATH = "/application/o/tukyr/";
 
-/** The lifetime of a token: the default validity of an access token of authentik, five minutes. */
+/** The lifetime of a token: five minutes, a choice of this fixture. The default validity of an access token of authentik 2026.11.1 is one hour. */
 const LIFETIME_SECONDS = 300;
 
 /** The authentication context of the ID token of authentik. */
