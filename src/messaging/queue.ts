@@ -33,9 +33,17 @@
  * whose events are gone keeps its number and a later message gets the next
  * one. A gap in the numbers shows a message that the queue no longer holds.
  *
- * `removePendingEventsOfDevice` removes the pending events of one device, and
- * `removeExpiredEvents` removes the events whose message expired. No other
- * function of this module removes a pending event.
+ * ## The removal of a pending event
+ *
+ * `removePendingEventsOfDevice` removes the pending events of one device,
+ * `removeExpiredEvents` removes the events whose message expired, and
+ * `removePendingEvent` removes the one event of a member, a group and a
+ * number, which is what the receipt of the member removes. No other function
+ * of this module removes a pending event.
+ *
+ * `pendingEventOf` reads the one event of a member, a group and a number, so
+ * that a caller tells whether that event is in the queue without reading the
+ * whole queue of the member.
  */
 
 import type { GroupRecord } from "../groups/groups.ts";
@@ -178,6 +186,84 @@ export async function pendingEventsOf(
     return first.number - second.number;
   });
   return success(events);
+}
+
+/**
+ * Reads the pending event of one member, one group and one number.
+ *
+ * The function reads the one record whose identifier is the account, the name
+ * of the member, the group and the number. An event that is not in the queue
+ * gives `failure("not_found", "There is no pending event of this member.")`.
+ * A record that is not a pending event gives `failure("corrupt", ...)`, and a
+ * failure of the store gives that failure. An account, a member or a group
+ * that is empty or holds the character `/`, and a number that is not a whole
+ * number that is not below 1, name no record and give
+ * `failure("invalid", ...)`.
+ *
+ * The function writes nothing.
+ */
+export async function pendingEventOf(
+  records: RecordStore,
+  account: string,
+  deviceId: string,
+  groupId: string,
+  number: number,
+): Promise<Outcome<PendingEvent>> {
+  if (!isName(account) || !isName(deviceId) || !isName(groupId) || !isNumber(number)) {
+    return failure(
+      "invalid",
+      "A pending event needs an account, a member and a group that are not empty and hold no character /, and a number that is not below 1.",
+    );
+  }
+
+  const id = eventKey(account, deviceId, groupId, number);
+  const read = await records.read(RECORD_KIND, id);
+  if (!read.ok) {
+    if (read.kind === "failure" && read.reason === "not_found") return noPendingEvent();
+    return read;
+  }
+  const event = parsePendingEvent(read.value);
+  if (event === null || eventKey(event.account, event.deviceId, event.groupId, event.number) !== id) return corruptEvent();
+  return success(event);
+}
+
+/**
+ * Removes the pending event of one member, one group and one number.
+ *
+ * The function removes the record whose identifier is the account, the name
+ * of the member, the group and the number, and it gives `true`. The record of
+ * another member has another identifier, so no call removes the event of
+ * another member.
+ *
+ * An event that is gone gives
+ * `failure("not_found", "There is no pending event of this member.")`: the
+ * record is not there, or another call removed it after the read. A record
+ * that is not a pending event gives `failure("corrupt", ...)`, and a failure
+ * of the store gives that failure. An account, a member or a group that is
+ * empty or holds the character `/`, and a number that is not a whole number
+ * that is not below 1, name no record and give `failure("invalid", ...)`.
+ *
+ * The function gives no `success(false)`: a call that removes nothing is a
+ * failure. It writes nothing else: no record of the kind `alert-request` and
+ * no text of a message.
+ */
+export async function removePendingEvent(
+  records: RecordStore,
+  account: string,
+  deviceId: string,
+  groupId: string,
+  number: number,
+): Promise<Outcome<boolean>> {
+  const found = await pendingEventOf(records, account, deviceId, groupId, number);
+  if (!found.ok) return found;
+
+  const removed = await records.remove(RECORD_KIND, eventKey(account, deviceId, groupId, number));
+  if (!removed.ok) {
+    // A receipt or the expiry removed the record after the read.
+    if (removed.kind === "failure" && removed.reason === "not_found") return noPendingEvent();
+    return removed;
+  }
+  return success(true);
 }
 
 /**

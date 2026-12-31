@@ -1,5 +1,6 @@
 /**
- * The delivery of the pending events of a member on its session.
+ * The delivery of the pending events of a member on its session, the receipts
+ * of the member and the second send of an event.
  *
  * A member receives the pending events of its groups on its open session, in
  * the order of the event numbers of each group (MSG-31, GRP-28). The queue
@@ -30,26 +31,77 @@
  * other groups are sent. A message event is no barrier and needs no
  * confirmation.
  *
- * A barrier that is ready and that the delivery sent is not confirmed by the
- * delivery: the confirmation of an event is the receipt of the member, which
- * the card M2-S2-T04 adds. Until then every call of `deliverPendingEvents`
- * sends the pending events of the member again.
+ * The delivery does not confirm an event: the confirmation of an event is the
+ * receipt of the member, which `receiptHandler` records.
  *
  * ## The events in flight
  *
  * At most 32 events without a receipt are in flight on one session (MSG-33).
- * `limit` is the number of events that this call may send: the delivery sends
- * at most `limit` frames, and never more than 32 whatever `limit` is. The
- * next event stays in the queue. The delivery keeps no count of the events
- * that earlier calls sent, because a receipt is what ends the flight of an
- * event and this module holds no receipt.
+ * `limit` is the number of events that a call may send: a call sends at most
+ * `limit` frames, and never more than 32 whatever `limit` is. The next event
+ * stays in the queue.
+ *
+ * ## The receipts
+ *
+ * `openReceiptLog` gives the log of the sends and the receipts of the pending
+ * events over a record store, and `receiptHandler` gives the `FrameTable` its
+ * handler of the type `receipt`. A `receipt` frame carries the keys `group_id`
+ * and `number`, and a frame without both keys gets an `error` frame with the
+ * code `bad_request` (MSG-34). The receipt of a member removes the pending
+ * event of that member and no event of another member (MSG-35), and it
+ * records the confirmation of the event in the `ConfirmationLog`, so that a
+ * barrier of the member can pass.
+ *
+ * The handler first looks whether the member of the session has the pending
+ * event of the group and the number of the frame. A receipt for an event that
+ * is not in the queue of the member is accepted and writes nothing: a receipt
+ * frame is not counted by the limit of frames of a session, so a member that
+ * sends receipts for events that were never sent must not fill the data
+ * directory with records.
+ *
+ * The log holds one entry for each event that waits in the queue, and `due`
+ * removes the entry of every event that is gone, so the log holds no entry of
+ * an event that a receipt, the expiry or the removal of a device took out of
+ * the queue. An expired event is not due, and it asks for no alert (MSG-30).
+ *
+ * ## The time of the delivery and the second send of an event
+ *
+ * `deliverPendingEvents` takes the time of the call `now` as an optional
+ * fifth argument, in seconds.
+ *
+ * Without `now` the delivery has no clock and no memory of what it sent: it
+ * keeps no count of the events that earlier calls sent, and every call sends
+ * the pending events of the member again. That is the delivery of the card
+ * M2-S2-T03.
+ *
+ * With `now` the delivery reads and writes the receipt log of the record
+ * store, so that a member receives an event again only when it must:
+ *
+ * - the first call for a session sends every pending event of the member, as
+ *   far as the limit allows. The events that an earlier session sent are not
+ *   in flight on a new session, and the member receives them on its next
+ *   session;
+ * - a later call for that session sends an event that was not sent before,
+ *   and sends an event again when 30 seconds passed since its last send
+ *   without a receipt (MSG-36). An event whose last send is less than 30
+ *   seconds old is in flight and is not sent again;
+ * - at most 32 events without a receipt are in flight: an event that was not
+ *   sent before stays in the queue, with the events of its group that follow
+ *   it, while 32 sent events wait for their receipt.
+ *
+ * A call reads the pending events of the member with `pendingEventsOf` and
+ * then the entry of each of them in the receipt log, so an event that a
+ * receipt or the expiry removed is not sent again. The frame of a second send
+ * is the frame of the first send: the event keeps its number.
  *
  * ## What the delivery reads and writes
  *
- * The delivery writes no record: the text of a message is in the frame that
- * the session sends and nowhere else. It reads the pending events of the
- * member of the session only, and it asks the confirmation log for that
- * member only, so the barrier of a member holds no event of another member.
+ * The delivery writes no record besides the entries of the receipt log, which
+ * hold the time of a send and the time of a receipt and nothing else: the
+ * text of a message is in the frame that the session sends and nowhere else.
+ * It reads the pending events of the member of the session only, and it asks
+ * the confirmation log for that member only, so the barrier of a member holds
+ * no event of another member.
  *
  * A session that is not `open` receives no frame: a session in the state
  * `waiting` has no member, and a closed session receives nothing (GRP-30). A
@@ -62,14 +114,45 @@
  * The events stay in the queue until a receipt or the expiry removes them.
  */
 
+import type { Clock } from "../clock.ts";
 import { openEventLog, type ConfirmationLog, type GroupEvent } from "../groups/events.ts";
 import { failure, success, type Outcome } from "../result.ts";
+import type { FrameHandler } from "../session/frames.ts";
 import type { Session } from "../session/handshake.ts";
 import type { RecordStore } from "../store/records.ts";
-import { pendingEventsOf, type PendingEvent } from "./queue.ts";
+import { pendingEventOf, pendingEventsOf, removePendingEvent, type PendingEvent } from "./queue.ts";
 
 /** The largest number of events without a receipt that are in flight on one session (MSG-33). */
 const MAX_EVENTS_IN_FLIGHT = 32;
+
+/** The seconds after the last send of an event in which its receipt must arrive (MSG-36). */
+const RESEND_SECONDS = 30;
+
+/** The kind of the record of the send and the receipt of a pending event in the record store. */
+const RECEIPT_RECORD_KIND = "event-receipt";
+
+/** The sessions whose first tracked call has succeeded. */
+const served = new WeakSet<Session>();
+
+/**
+ * The entry of the receipt log of one pending event.
+ *
+ * `sentAt` is the time of the last send of the event and `receiptAt` the time
+ * of its first receipt. A time that the log does not hold is `null`: the log
+ * holds no send for an event that was delivered without it, and no receipt
+ * for an event whose receipt did not arrive.
+ */
+interface ReceiptEntry {
+  sentAt: number | null;
+  receiptAt: number | null;
+}
+
+/** The log of the last send and of the receipt of every pending event. */
+export interface ReceiptLog {
+  sent(eventId: string, at: number): Promise<Outcome<void>>;
+  receipt(eventId: string, at: number): Promise<Outcome<void>>;
+  due(now: number): Promise<Outcome<string[]>>;
+}
 
 /** The kinds of the events that are a barrier (section 4.6 of the specification of groups). */
 const BARRIER_KINDS: ReadonlySet<string> = new Set(["commit", "welcome"]);
@@ -123,6 +206,17 @@ export function eventFrame(event: PendingEvent, kind: string, epoch: number, sen
  * session is no longer `open`. A `limit` that is not a whole number that is
  * not negative gives `failure("invalid", ...)`.
  *
+ * Without `now` every call sends the pending events of the member again.
+ * With `now`, the time of the call in seconds, the delivery records every
+ * send in the receipt log of `records`: the first call for the session sends
+ * every pending event, and a later call sends an event that was not sent
+ * before and an event whose receipt is late, which is an event whose last
+ * send is 30 seconds old or more. An event that is sent again keeps its
+ * number. An event that was not sent before stays in the queue, with the
+ * events of its group that follow it, while 32 sent events of the member wait
+ * for their receipt. A `now` that is not a number of seconds gives
+ * `failure("invalid", ...)`.
+ *
  * A member without a pending event gives the number 0. A failure of the
  * store ends the function with that failure, and the frames that were sent
  * before it stay sent.
@@ -132,10 +226,14 @@ export async function deliverPendingEvents(
   log: ConfirmationLog,
   session: Session,
   limit: number,
+  now?: number,
 ): Promise<Outcome<number>> {
   if (session.state !== "open") return success(0);
   const allowed = inFlightLimit(limit);
   if (!allowed.ok) return allowed;
+  if (now !== undefined && !Number.isFinite(now)) {
+    return failure("invalid", "The time of the delivery must be a number of seconds.");
+  }
 
   const pending = await pendingEventsOf(records, session.account, session.member);
   if (!pending.ok) {
@@ -146,6 +244,19 @@ export async function deliverPendingEvents(
 
   const events = [...pending.value].sort(byGroupAndNumber);
   const eventLog = openEventLog(records);
+  // Without a time the delivery remembers nothing. The first call for a session sends every event as well.
+  const tracked = now !== undefined && served.has(session);
+  const entries = tracked ? await readEntries(records, events) : null;
+  if (entries !== null && !entries.ok) return entries;
+  const logged = entries === null ? null : entries.value;
+  let inFlight = 0;
+  if (logged !== null) {
+    for (const event of events) {
+      const entry = logged.get(eventKey(event));
+      if (entry !== undefined && isInFlight(entry)) inFlight += 1;
+    }
+  }
+
   let sent = 0;
   for (const group of groupsOf(events)) {
     if (sent >= allowed.value || session.state !== "open") break;
@@ -157,20 +268,173 @@ export async function deliverPendingEvents(
     for (const event of events) {
       if (event.groupId !== group) continue;
       if (sent >= allowed.value || session.state !== "open") break;
-      const logged = byNumber.get(event.number);
+      const record = byNumber.get(event.number);
       // The log holds no event for this pending event: it and the later events of the group stay in the queue.
-      if (logged === undefined) break;
-      if (BARRIER_KINDS.has(logged.kind)) {
+      if (record === undefined) break;
+      if (BARRIER_KINDS.has(record.kind)) {
         const ready = await log.ready(group, session.member, event.number);
         if (!ready.ok) return ready;
         // The member has not confirmed every earlier event of the group: the barrier and the later events of the group stay in the queue.
         if (!ready.value) break;
       }
-      session.send(eventFrame(event, logged.kind, logged.epoch, logged.sender, logged.payload));
+      if (logged !== null && now !== undefined) {
+        const entry = logged.get(eventKey(event));
+        if (entry !== undefined) {
+          // The receipt of the member is in the log: the event stays in the queue until the expiry removes it.
+          if (entry.receiptAt !== null) continue;
+          // The receipt is not late: the event is in flight and is not sent again.
+          if (!isDue(entry, now)) continue;
+        } else {
+          // 32 events without a receipt are in flight: this event and the later events of the group stay in the queue.
+          if (inFlight >= MAX_EVENTS_IN_FLIGHT) break;
+          inFlight += 1;
+        }
+      }
+      session.send(eventFrame(event, record.kind, record.epoch, record.sender, record.payload));
       sent += 1;
+      if (now !== undefined) {
+        const recorded = await openReceiptLog(records).sent(eventKey(event), now);
+        if (!recorded.ok) return recorded;
+      }
     }
   }
+  if (now !== undefined) served.add(session);
   return success(sent);
+}
+
+/**
+ * Opens the log of the sends and the receipts of the pending events over a
+ * record store.
+ *
+ * One entry is one record of the kind `event-receipt` whose identifier is the
+ * identifier of the event, and whose value is the JSON text of a
+ * `ReceiptEntry`. The identifier of an event is the account, the name of the
+ * member, the group and the number of its pending event, as the identifier of
+ * the record of the pending event. The log keeps no entry in memory: a
+ * restart of the gateway keeps the times of the sends and of the receipts.
+ *
+ * `sent` records the time of the last send of an event. `receipt` records the
+ * time of its first receipt and keeps the time of the last send. `due` gives
+ * the identifiers of the events whose receipt is late: the event is still in
+ * the queue, the log holds a send and no receipt for it, and 30 seconds
+ * passed since the last send. An event whose receipt arrived is never due
+ * again.
+ *
+ * `due` lists an entry only when the pending event of the entry is still in
+ * the queue, and it removes the entry of every event that is gone: an event
+ * whose receipt removed it, an expired event and the events of a device that
+ * was removed. The log then holds no entry of an event that no longer waits,
+ * and an expired event is not due (MSG-30).
+ *
+ * An identifier that is empty and a time that is not a number of seconds give
+ * `failure("invalid", ...)`, and a record that is not an entry gives
+ * `failure("corrupt", ...)`. A pending event record that is not a pending
+ * event gives `failure("corrupt", ...)` as well.
+ */
+export function openReceiptLog(records: RecordStore): ReceiptLog {
+  return {
+    async sent(eventId: string, at: number): Promise<Outcome<void>> {
+      const valid = checkTime(eventId, at);
+      if (!valid.ok) return valid;
+      const entry = await readEntry(records, eventId);
+      if (!entry.ok) return entry;
+      return writeEntry(records, eventId, { sentAt: at, receiptAt: entry.value?.receiptAt ?? null });
+    },
+
+    async receipt(eventId: string, at: number): Promise<Outcome<void>> {
+      const valid = checkTime(eventId, at);
+      if (!valid.ok) return valid;
+      const entry = await readEntry(records, eventId);
+      if (!entry.ok) return entry;
+      return writeEntry(records, eventId, { sentAt: entry.value?.sentAt ?? null, receiptAt: entry.value?.receiptAt ?? at });
+    },
+
+    async due(now: number): Promise<Outcome<string[]>> {
+      if (!Number.isFinite(now)) return failure("invalid", "The time of the receipt check must be a number of seconds.");
+      const ids = await records.list(RECEIPT_RECORD_KIND);
+      if (!ids.ok) return ids;
+
+      const late: string[] = [];
+      for (const id of ids.value) {
+        const entry = await readEntry(records, id);
+        if (!entry.ok) return entry;
+        // Another call removed the entry after the list.
+        if (entry.value === null) continue;
+        const waiting = await pendingEventOfId(records, id);
+        if (!waiting.ok) {
+          if (!isAbsent(waiting)) return waiting;
+          // The event is gone: its entry goes with it.
+          const removed = await records.remove(RECEIPT_RECORD_KIND, id);
+          if (!removed.ok && !(removed.kind === "failure" && removed.reason === "not_found")) return removed;
+          continue;
+        }
+        if (isDue(entry.value, now)) late.push(id);
+      }
+      return success(late);
+    },
+  };
+}
+
+/**
+ * Gives the `FrameTable` its handler of the type `receipt`.
+ *
+ * The handler binds the record store, the log of the confirmations and the
+ * clock of the gateway. A `receipt` frame needs the key `group_id` with the
+ * identifier of a group and the key `number` with the number of an event;
+ * a frame without both keys gives `failure("bad_request", ...)`, which the
+ * table turns into an `error` frame with the code `bad_request`, and it
+ * records nothing (MSG-34).
+ *
+ * The handler first reads the pending event of the member of the session, the
+ * group and the number with `pendingEventOf`. A receipt for an event that the
+ * member does not have in its queue is accepted and writes nothing: the event
+ * was never sent to that member, the expiry removed it or an earlier receipt
+ * removed it. A receipt frame is not counted by the limit of frames of a
+ * session, so such a receipt must not write a record.
+ *
+ * The receipt of an event that is in the queue of the member is recorded in
+ * this order:
+ *
+ * 1. the confirmation of the event in `log`, so that a barrier of the member
+ *    can pass;
+ * 2. the time of the receipt in the receipt log;
+ * 3. the removal of the pending event of the member with `removePendingEvent`
+ *    (MSG-35). The record of another member has another identifier, so a
+ *    receipt removes no event of another member.
+ *
+ * An event that the expiry or another call removed after the first read is
+ * accepted as well, and its confirmation and its receipt stay recorded.
+ * The table sends no frame itself, and its caller sends the frame of a
+ * success. The answer of an accepted receipt is the frame
+ * `{ type: "receipt", group_id, number }`: the specification names no answer
+ * to a receipt, and a caller that answers a receipt with silence can leave
+ * that frame out. A failure of the store gives the failure.
+ */
+export function receiptHandler(records: RecordStore, log: ConfirmationLog, clock: Clock): FrameHandler {
+  const receipts = openReceiptLog(records);
+  return async (session: Session, frame: object): Promise<Outcome<object>> => {
+    const groupId = own(frame, "group_id");
+    const number = own(frame, "number");
+    if (typeof groupId !== "string" || !isName(groupId) || typeof number !== "number" || !Number.isSafeInteger(number) || number < 1) {
+      return failure("bad_request", "A receipt frame needs the key group_id with the identifier of a group and the key number with the number of an event.");
+    }
+
+    const pending = await pendingEventOf(records, session.account, session.member, groupId, number);
+    if (!pending.ok) {
+      // The member has no such event in its queue: the receipt is accepted and nothing is written.
+      if (isAbsent(pending)) return success({ type: "receipt", group_id: groupId, number });
+      return pending;
+    }
+
+    const confirmed = await log.confirm(groupId, session.member, number);
+    if (!confirmed.ok) return confirmed;
+    const recorded = await receipts.receipt(eventId(session.account, session.member, groupId, number), clock.now());
+    if (!recorded.ok) return recorded;
+    const removed = await removePendingEvent(records, session.account, session.member, groupId, number);
+    // The event is gone: the expiry or an earlier receipt removed it, and there is nothing to remove.
+    if (!removed.ok && !(removed.kind === "failure" && removed.reason === "not_found")) return removed;
+    return success({ type: "receipt", group_id: groupId, number });
+  };
 }
 
 /** The number of frames that a call may send. */
@@ -197,4 +461,120 @@ function groupsOf(events: PendingEvent[]): string[] {
     groups.push(event.groupId);
   }
   return groups;
+}
+
+/** Reads the entry of the receipt log of every given pending event. */
+async function readEntries(records: RecordStore, events: PendingEvent[]): Promise<Outcome<Map<string, ReceiptEntry>>> {
+  const entries = new Map<string, ReceiptEntry>();
+  for (const event of events) {
+    const id = eventKey(event);
+    const entry = await readEntry(records, id);
+    if (!entry.ok) return entry;
+    if (entry.value !== null) entries.set(id, entry.value);
+  }
+  return success(entries);
+}
+
+/**
+ * Tells whether an event of the receipt log is no longer in the queue.
+ *
+ * The event is absent when its identifier names no pending event: the
+ * identifier is not the identifier of a pending event, or the record of the
+ * pending event is gone.
+ */
+async function pendingEventOfId(records: RecordStore, id: string): Promise<Outcome<PendingEvent>> {
+  const parts = id.split("/");
+  const account = parts[0] ?? "";
+  const member = parts[1] ?? "";
+  const group = parts[2] ?? "";
+  const number = parts[3] ?? "";
+  if (parts.length !== 4 || !/^\d+$/.test(number)) return absentEvent();
+  return pendingEventOf(records, account, member, group, Number(number));
+}
+
+/** Tells whether the outcome of a read of a pending event says that the event is not in the queue. */
+function isAbsent(outcome: Outcome<PendingEvent>): boolean {
+  return outcome.kind === "failure" && (outcome.reason === "not_found" || outcome.reason === "invalid");
+}
+
+/** The failure of a pending event that is not in the queue. */
+function absentEvent(): ReturnType<typeof failure> {
+  return failure("not_found", "There is no pending event of this member.");
+}
+
+/** Reads the entry of the receipt log of an event, or `null` when the log holds none. */
+async function readEntry(records: RecordStore, eventId: string): Promise<Outcome<ReceiptEntry | null>> {
+  const read = await records.read(RECEIPT_RECORD_KIND, eventId);
+  if (!read.ok) {
+    if (read.kind === "failure" && read.reason === "not_found") return success(null);
+    return read;
+  }
+  const entry = parseEntry(read.value);
+  return entry === null ? corruptEntry() : success(entry);
+}
+
+/** Writes the entry of the receipt log of an event. */
+function writeEntry(records: RecordStore, eventId: string, entry: ReceiptEntry): Promise<Outcome<void>> {
+  return records.write(RECEIPT_RECORD_KIND, eventId, JSON.stringify(entry));
+}
+
+/** Checks the identifier of an event and a time of the receipt log. */
+function checkTime(eventId: string, at: number): Outcome<void> {
+  if (eventId === "" || !Number.isFinite(at)) {
+    return failure("invalid", "The receipt log needs the identifier of an event that is not empty and a time that is a number of seconds.");
+  }
+  return success(undefined);
+}
+
+/** Tells whether a member was sent an event for which it sent no receipt. */
+function isInFlight(entry: ReceiptEntry): boolean {
+  return entry.sentAt !== null && entry.receiptAt === null;
+}
+
+/** Tells whether the receipt of an event is late at a time. */
+function isDue(entry: ReceiptEntry, now: number): boolean {
+  return entry.sentAt !== null && entry.receiptAt === null && now - entry.sentAt >= RESEND_SECONDS;
+}
+
+/** The entry of a record of the receipt log, or `null` if the record is not an entry. */
+function parseEntry(value: string): ReceiptEntry | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed)) return null;
+  const { sentAt, receiptAt } = parsed;
+  if (sentAt !== null && (typeof sentAt !== "number" || !Number.isFinite(sentAt))) return null;
+  if (receiptAt !== null && (typeof receiptAt !== "number" || !Number.isFinite(receiptAt))) return null;
+  return { sentAt, receiptAt };
+}
+
+/** The identifier of an event in the receipt log: the identifier of the record of its pending event. */
+function eventId(account: string, member: string, groupId: string, number: number): string {
+  return `${account}/${member}/${groupId}/${number}`;
+}
+
+/** The identifier of a pending event in the receipt log. */
+function eventKey(event: PendingEvent): string {
+  return eventId(event.account, event.deviceId, event.groupId, event.number);
+}
+
+/** The own property of a frame, or `undefined` if the frame has no such property. */
+function own(frame: object, key: string): unknown {
+  return Object.hasOwn(frame, key) ? (frame as Record<string, unknown>)[key] : undefined;
+}
+
+/** A name that is a whole segment of the identifier of a record. */
+function isName(value: string): boolean {
+  return value !== "" && !value.includes("/");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function corruptEntry(): ReturnType<typeof failure> {
+  return failure("corrupt", "A record of the kind event-receipt of the data directory is not the record of a send and a receipt.");
 }
