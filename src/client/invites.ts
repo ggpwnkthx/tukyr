@@ -37,7 +37,7 @@
 
 import { failure, success, type Failure, type Outcome } from "../result.ts";
 import { readCertificate, type DeviceCertificate, type Identity } from "./identity.ts";
-import { fromBase64Url, isBytes, toBase64Url } from "./keys.ts";
+import { fromBase64Url, isBytes, isPublicKey, toBase64Url } from "./keys.ts";
 
 /** The parts of an invite link. */
 export interface InviteLink {
@@ -63,8 +63,7 @@ const PATH = "/i";
 const ID_BYTES = 16;
 const SECRET_BYTES = 32;
 
-/** The length of the public identity key and of each derived key. */
-const KEY_BYTES = 32;
+/** The number of bits of each derived key. */
 const KEY_BITS = 256;
 
 /** The number of bytes of the nonce and of the authentication tag of an acceptance. */
@@ -111,8 +110,9 @@ export async function createInviteLink(
  *
  * The scheme must be `https`, the path must be `/i`, and the part after the
  * character `#` must hold the version 1, the identifier of 16 bytes, the
- * account, the identity key of 32 bytes and the secret of 32 bytes. Every
- * other text gives the failure `link`.
+ * account, the identity key and the secret of 32 bytes. An identity key is
+ * the canonical base64url of the 32 bytes of a public key that is not of
+ * small order (see `keys.ts`). Every other text gives the failure `link`.
  */
 export function parseInviteLink(text: string): Outcome<InviteLink> {
   const hash = text.indexOf("#");
@@ -132,7 +132,7 @@ export function parseInviteLink(text: string): Outcome<InviteLink> {
   if (value === null) return refused("link");
   const { v, id, account, identity_key: identityKey, secret } = value;
   if (v !== VERSION) return refused("link");
-  if (!isBytes(id, ID_BYTES) || !isBytes(secret, SECRET_BYTES) || !isBytes(identityKey, KEY_BYTES)) {
+  if (!isBytes(id, ID_BYTES) || !isBytes(secret, SECRET_BYTES) || !isPublicKey(identityKey)) {
     return refused("link");
   }
   if (typeof account !== "string" || account === "") return refused("link");

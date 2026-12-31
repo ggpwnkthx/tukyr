@@ -34,8 +34,8 @@
  * contact: it pins no key by itself and sends no request. `present` refuses an
  * account that is no contact, so that no key is pinned on first use.
  *
- * Every key is named by the base64url of its 32 public key bytes (see
- * `identity.ts`).
+ * Every key is named by the base64url of its 32 public key bytes, and a key
+ * of small order is no key (see `keys.ts`).
  *
  * ## The safety number
  *
@@ -54,7 +54,7 @@
 
 import { failure, success, type Failure, type Outcome } from "../result.ts";
 import { readCertificate } from "./identity.ts";
-import { fromBase64Url, isPublicKey } from "./keys.ts";
+import { isPublicKey, publicKeyBytes } from "./keys.ts";
 import type { SealedStore } from "./store.ts";
 
 /** A contact of the client library. */
@@ -122,9 +122,6 @@ const SAFETY_NUMBER_GROUPS = 6;
 /** The largest number of one group of digits, which is written with 5 digits. */
 const SAFETY_NUMBER_GROUP_MODULO = 100000;
 const SAFETY_NUMBER_GROUP_DIGITS = 5;
-
-/** The length of the public identity key. */
-const KEY_BYTES = 32;
 
 /** The message of the error that `safetyNumber` throws for an identity key that is no key. */
 const KEY_ERROR = "The identity key is not valid.";
@@ -274,8 +271,8 @@ export async function checkMember(book: ContactBook, credential: string, signatu
  * ascending order. The digits of an account come from 5200 rounds of SHA-512
  * over the text `0001`, the 32 bytes of its identity key and the text of its
  * account, as the header comment of this module describes. An identity key
- * that is not the base64url of 32 bytes is no key, and the function throws
- * an error whose message names no key.
+ * that is not the canonical base64url of 32 bytes, or that is of small order,
+ * is no key, and the function throws an error whose message names no key.
  */
 export async function safetyNumber(
   first: { account: string; identityKey: string },
@@ -325,8 +322,8 @@ function join(...parts: Uint8Array<ArrayBuffer>[]): Uint8Array<ArrayBuffer> {
 
 /** The 32 bytes of an identity key in its canonical base64url form. */
 function keyBytesOf(text: string): Uint8Array<ArrayBuffer> {
-  const bytes = fromBase64Url(text);
-  if (bytes === null || bytes.length !== KEY_BYTES) throw new Error(KEY_ERROR);
+  const bytes = publicKeyBytes(text);
+  if (bytes === null) throw new Error(KEY_ERROR);
   return bytes;
 }
 

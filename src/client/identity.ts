@@ -22,10 +22,11 @@
  * of the identity key over the bytes of the text `tukyr device certificate
  * v1`, one zero byte and the bytes of the payload.
  *
- * `readCertificate` checks the form of a certificate and its signature. A
- * certificate proves only that the holder of the identity key named in it
- * signed it: a caller pins that identity key first (see `contacts.ts`) and
- * compares the keys.
+ * `readCertificate` checks the form of a certificate and its signature, and
+ * it refuses an identity key or a signature key of small order (see
+ * `keys.ts`). A certificate proves only that the holder of the identity key
+ * named in it signed it: a caller pins that identity key first (see
+ * `contacts.ts`) and compares the keys.
  *
  * The module uses only the Web Crypto API and the text codecs of a browser.
  * It writes nothing to a log, and no failure names a key, a certificate or an
@@ -142,10 +143,10 @@ export async function loadIdentity(store: SealedStore, account: string, deviceId
  * Reads a device certificate and checks its form and its signature.
  *
  * The form is the form that `loadIdentity` writes: two base64url parts, a
- * payload with the version 1 and the four members in their order, two keys of
- * 32 bytes, and a signature of 64 bytes. The signature must be valid for the
- * identity key that the payload names. Every fault gives the failure
- * `certificate`.
+ * payload with the version 1 and the four members in their order, two keys
+ * that are no keys of small order, and a signature of 64 bytes. The signature
+ * must be valid for the identity key that the payload names. Every fault
+ * gives the failure `certificate`.
  */
 export async function readCertificate(text: string): Promise<Outcome<DeviceCertificate>> {
   const parts = text.split(".");

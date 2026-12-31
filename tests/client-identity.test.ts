@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { loadIdentity, readCertificate, type Identity } from "../src/client/identity.ts";
+import { SMALL_ORDER_KEYS } from "../src/client/keys.ts";
 import { openSealedStore, type ClientStore, type SealedStore } from "../src/client/store.ts";
 import type { Failure, Outcome } from "../src/result.ts";
 
@@ -88,6 +89,97 @@ function withChangedSignature(certificate: string): string {
   const last = bytes.length - 1;
   bytes[last] = (bytes[last] ?? 0) ^ 0xff;
   return `${payload}.${base64url(bytes)}`;
+}
+
+/** The prime p = 2^255 − 19 of the field of the curve of Ed25519. */
+const FIELD = (1n << 255n) - 19n;
+
+/** The order of the base point of the curve. */
+const ORDER = (1n << 252n) + 27742317777372353535851937790883648493n;
+
+/** The parameter d = −121665/121666 of the curve equation −x² + y² = 1 + d·x²·y². */
+const CURVE_D = (modulo(FIELD - 121665n) * power(121666n, FIELD - 2n)) % FIELD;
+
+/** A point of the curve. */
+interface Point {
+  x: bigint;
+  y: bigint;
+}
+
+/** The neutral point of the curve. */
+const NEUTRAL: Point = { x: 0n, y: 1n };
+
+/** The number of a field element between 0 and p − 1. */
+function modulo(value: bigint): bigint {
+  return ((value % FIELD) + FIELD) % FIELD;
+}
+
+/** The power of a field element. */
+function power(base: bigint, exponent: bigint): bigint {
+  let result = 1n;
+  let factor = modulo(base);
+  for (let rest = exponent; rest > 0n; rest >>= 1n) {
+    if ((rest & 1n) === 1n) result = (result * factor) % FIELD;
+    factor = (factor * factor) % FIELD;
+  }
+  return result;
+}
+
+/** The sum of two points of the curve. */
+function add(first: Point, second: Point): Point {
+  const product = (CURVE_D * first.x * second.x * first.y * second.y) % FIELD;
+  return {
+    x: (modulo(first.x * second.y + second.x * first.y) * power(1n + product, FIELD - 2n)) % FIELD,
+    y: (modulo(first.y * second.y + first.x * second.x) * power(1n - product, FIELD - 2n)) % FIELD,
+  };
+}
+
+/** The multiple of a point of the curve. */
+function times(factor: bigint, point: Point): Point {
+  let result = NEUTRAL;
+  for (let rest = factor; rest > 0n; rest >>= 1n) {
+    if ((rest & 1n) === 1n) result = add(result, point);
+    point = add(point, point);
+  }
+  return result;
+}
+
+/** Tells whether two points are the same point. */
+function samePoint(first: Point, second: Point): boolean {
+  return first.x === second.x && first.y === second.y;
+}
+
+/**
+ * The point of the 32 bytes of an encoding, or `null` if no point of the curve
+ * has that y. The sign bit tells the even x from the odd x, and a point whose
+ * x is 0 has an encoding with each value of the bit.
+ */
+function decodePoint(bytes: Uint8Array): Point | null {
+  let y = 0n;
+  for (let index = 31; index >= 0; index -= 1) y = (y << 8n) | BigInt(bytes[index] ?? 0);
+  const sign = (y >> 255n) & 1n;
+  y &= (1n << 255n) - 1n;
+  // The curve equation gives x² = (y² − 1) / (d·y² + 1).
+  const square = (modulo(y * y - 1n) * power(modulo(CURVE_D * y * y + 1n), FIELD - 2n)) % FIELD;
+  let x = power(square, (FIELD + 3n) / 8n);
+  if (modulo(x * x) !== square) {
+    // A square root of −1 turns the other square root into the root.
+    x = (x * power(2n, (FIELD - 1n) / 4n)) % FIELD;
+    if (modulo(x * x) !== square) return null;
+  }
+  if (x !== 0n && (x & 1n) !== sign) x = FIELD - x;
+  return { x, y };
+}
+
+/** The 32 bytes of the encoding of a point with a value of y and a sign bit. */
+function encodePoint(y: bigint, sign: bigint): Uint8Array {
+  const bytes = new Uint8Array(32);
+  let rest = y | (sign << 255n);
+  for (let index = 0; index < 32; index += 1) {
+    bytes[index] = Number(rest & 0xffn);
+    rest >>= 8n;
+  }
+  return bytes;
 }
 
 function expectFailure<T>(outcome: Outcome<T>, reason: string): Failure {
@@ -291,4 +383,85 @@ test("IDN-1: the storage of another account is refused", async () => {
   expect(read.ok).toBe(false);
   if (read.kind !== "unknown") throw new Error("The result is not an unknown outcome.");
   expect(read.cause).toBe("The storage did not complete the operation.");
+});
+
+test("IDN-44: a key of small order is refused", async () => {
+  // The list of the library is the complete set of the encodings of the points of small order.
+  const points: Point[] = [];
+  for (const key of SMALL_ORDER_KEYS) {
+    const bytes = Buffer.from(key, "hex");
+    expect(bytes).toHaveLength(32);
+    const point = decodePoint(bytes);
+    if (point === null) throw new Error("An encoding of the list is no point of the curve.");
+    // The point is on the curve, and eight times the point is the neutral point.
+    expect(modulo(point.y * point.y - point.x * point.x)).toBe(modulo(1n + CURVE_D * point.x * point.x * point.y * point.y));
+    expect(samePoint(times(8n, point), NEUTRAL)).toBe(true);
+    // An encoding whose y is below p is the canonical encoding of its point.
+    if (point.y < FIELD) points.push(point);
+  }
+
+  // The canonical encodings give the eight points of the torsion, and the eight points are closed under
+  // addition. The group of the curve has 8·l elements and l is prime, so they are all its points whose
+  // order divides 8.
+  expect(new Set(points.map((point) => `${point.x},${point.y}`)).size).toBe(8);
+  for (const first of points) {
+    for (const second of points) {
+      const sum = add(first, second);
+      expect(points.some((point) => samePoint(point, sum))).toBe(true);
+    }
+  }
+
+  // Every encoding of these points is in the list: both values of the sign bit, and y + p where y + p is
+  // below 2^255. The encodings whose x is 0 have both values of the sign bit for the same point.
+  const encodings = new Set<string>();
+  for (const point of points) {
+    for (const y of [point.y, point.y + FIELD]) {
+      for (const sign of [0n, 1n]) {
+        if (y < 1n << 255n) encodings.add(Buffer.from(encodePoint(y, sign)).toString("hex"));
+      }
+    }
+  }
+  expect(encodings.size).toBe(14);
+  expect([...encodings].sort()).toEqual([...SMALL_ORDER_KEYS].sort());
+
+  // A key pair of the test signs a payload with any key in it.
+  const pair = await crypto.subtle.generateKey("Ed25519", false, ["sign", "verify"]);
+  if (!("privateKey" in pair)) throw new Error("The key of the test is not a key pair.");
+  const x = await publicKey(pair.publicKey);
+  const statement = { v: 1, account: "a1", device_id: "d1", identity_key: x, signature_key: x };
+
+  // No encoding of the list is an identity key or a signature key of a certificate.
+  for (const key of SMALL_ORDER_KEYS) {
+    const text = base64url(Buffer.from(key, "hex"));
+    const refused = expectFailure(
+      await readCertificate(await signCertificate(pair, { ...statement, identity_key: text })),
+      "certificate",
+    );
+    expect(refused.message).toBe("The device certificate is not valid.");
+    expectFailure(await readCertificate(await signCertificate(pair, { ...statement, signature_key: text })), "certificate");
+  }
+
+  // The forgery without a private key: the neutral point as identity key and the bytes 1, 0, 0, … as
+  // signature, which the verification of the runtime accepts for that key.
+  const neutral = base64url(Buffer.from(SMALL_ORDER_KEYS[0] ?? "", "hex"));
+  const signature = new Uint8Array(64);
+  signature[0] = 1;
+  const forged = `${base64url(Buffer.from(JSON.stringify({ ...statement, identity_key: neutral })))}.${base64url(signature)}`;
+  expectFailure(await readCertificate(forged), "certificate");
+
+  // The base point of the curve is no point of small order: its order is l, so the list holds no
+  // encoding of it.
+  const base = decodePoint(encodePoint((4n * power(5n, FIELD - 2n)) % FIELD, 0n));
+  if (base === null) throw new Error("The base point is no point of the curve.");
+  expect(samePoint(times(8n, base), NEUTRAL)).toBe(false);
+  expect(samePoint(times(ORDER, base), NEUTRAL)).toBe(true);
+  expect(SMALL_ORDER_KEYS).not.toContain(Buffer.from(encodePoint(base.y, 0n)).toString("hex"));
+
+  // A key that the runtime generates is no key of small order: its certificate passes.
+  expect(expectValue(await readCertificate(await signCertificate(pair, statement)))).toEqual({
+    account: "a1",
+    deviceId: "d1",
+    identityKey: x,
+    signatureKey: x,
+  });
 });

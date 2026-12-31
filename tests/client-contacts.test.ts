@@ -2,8 +2,9 @@ import { expect, test } from "bun:test";
 import { createIssuerKeys } from "../src/auth/issuer.ts";
 import { createGatewayKey } from "../src/auth/minted.ts";
 import { verifyToken } from "../src/auth/tokens.ts";
-import { checkMember, openContactBook, type Contact, type ContactBook } from "../src/client/contacts.ts";
+import { checkMember, openContactBook, safetyNumber, type Contact, type ContactBook } from "../src/client/contacts.ts";
 import { loadIdentity, type Identity } from "../src/client/identity.ts";
+import { SMALL_ORDER_KEYS } from "../src/client/keys.ts";
 import { createInviteLink, openAcceptance, parseInviteLink, sealAcceptance } from "../src/client/invites.ts";
 import { openSealedStore, type ClientStore } from "../src/client/store.ts";
 import type { Clock } from "../src/clock.ts";
@@ -100,6 +101,14 @@ function withChangedPayload(certificate: string): string {
   const last = payload.length - 2;
   payload[last] = (payload[last] ?? 0) ^ 0x01;
   return [payload.toString("base64url"), parts[1]].join(".");
+}
+
+/** A certificate whose payload the key pair signs, whatever the payload is. */
+async function signCertificate(pair: CryptoKeyPair, payload: unknown): Promise<string> {
+  const prefix = Buffer.from("tukyr device certificate v1");
+  const signed = Buffer.concat([prefix, Buffer.from([0]), Buffer.from(JSON.stringify(payload), "utf8")]);
+  const signature = await crypto.subtle.sign("Ed25519", pair.privateKey, signed);
+  return `${signed.subarray(prefix.length + 1).toString("base64url")}.${Buffer.from(signature).toString("base64url")}`;
 }
 
 function expectFailure<T>(outcome: Outcome<T>, reason: string): Failure {
@@ -554,4 +563,64 @@ test("IDN-33: a text that is no identity key is not pinned", async () => {
     state: "introduced",
     presentedKey: null,
   });
+});
+
+test("IDN-44: a key of small order is no key of a contact", async () => {
+  const a1 = await client("a1", "d1");
+  const a2 = await client("a2", "d2");
+  const keys = SMALL_ORDER_KEYS.map((key) => Buffer.from(key, "hex").toString("base64url"));
+  expect(keys).toHaveLength(14);
+
+  // Neither a link nor an introduction pins a key of small order, and no account becomes a contact.
+  for (const key of keys) {
+    expectFailure(await a1.book.pin("a2", key, "invited"), "certificate");
+    expectFailure(await a1.book.pin("a2", key, "introduced"), "certificate");
+    expect(expectValue(await a1.book.read("a2"))).toBeNull();
+  }
+
+  // The contact with the key of `a2` stays what it is: no key of small order is presented or confirmed.
+  expect(expectValue(await a1.book.pin("a2", a2.identity.identityKey, "invited"))).toEqual(invited("a2", a2.identity.identityKey));
+  for (const key of keys) {
+    expectFailure(await a1.book.present("a2", key), "certificate");
+    expectFailure(await a1.book.verify("a2", key), "changed_key");
+    expect(await contactOf(a1.book, "a2")).toEqual(invited("a2", a2.identity.identityKey));
+  }
+
+  // The safety number of a key of small order is no number.
+  for (const key of keys) {
+    await expect(safetyNumber(a1.identity, { account: "a2", identityKey: key })).rejects.toThrow("The identity key is not valid.");
+    await expect(safetyNumber({ account: "a1", identityKey: key }, a2.identity)).rejects.toThrow("The identity key is not valid.");
+  }
+  expect(await safetyNumber(a1.identity, a2.identity)).toMatch(/^[0-9]{60}$/);
+
+  // A member whose certificate names a signature key of small order is refused. The certificate is valid
+  // for the identity key that it names, which is another key than the pinned key of `a2`.
+  const pair = await crypto.subtle.generateKey("Ed25519", false, ["sign", "verify"]);
+  if (!("privateKey" in pair)) throw new Error("The key of the test is not a key pair.");
+  const exported = await crypto.subtle.exportKey("jwk", pair.publicKey);
+  if (typeof exported.x !== "string") throw new Error("The key of the test has no member `x`.");
+  for (const key of keys) {
+    const certificate = await signCertificate(pair, {
+      v: 1,
+      account: "a2",
+      device_id: "d2",
+      identity_key: exported.x,
+      signature_key: key,
+    });
+    expectFailure(await checkMember(a1.book, certificate, key), "certificate");
+  }
+
+  // The member without a private key: the neutral point as identity key and the bytes 1, 0, 0, … as
+  // signature. The leaf names the signature key of `a2`.
+  const signature = new Uint8Array(64);
+  signature[0] = 1;
+  const forged = `${Buffer.from(
+    JSON.stringify({ v: 1, account: "a2", device_id: "d2", identity_key: keys[0], signature_key: await signatureKeyOf(a2.identity) }),
+    "utf8",
+  ).toString("base64url")}.${Buffer.from(signature).toString("base64url")}`;
+  expectFailure(await checkMember(a1.book, forged, await signatureKeyOf(a2.identity)), "certificate");
+
+  // No refused member changed the contact, and the leaf of `a2` with its own certificate still passes.
+  expect(await contactOf(a1.book, "a2")).toEqual(invited("a2", a2.identity.identityKey));
+  expect(expectValue(await checkMember(a1.book, a2.identity.certificate, await signatureKeyOf(a2.identity))).account).toBe("a2");
 });
