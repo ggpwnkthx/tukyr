@@ -1,10 +1,16 @@
 /**
  * The safety number and the demonstration of the trust between two persons.
  *
- * The test computes the safety number on two clients that traded one link.
+ * The first test computes the safety number on two clients that traded one
+ * link. The other tests run `runTrustDemo` of `scripts/demo-m5-s1.ts`, which
+ * trades one link through a gateway on the loopback interface, and check the
+ * lines that it writes and what its log holds.
  */
 
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { runTrustDemo } from "../scripts/demo-m5-s1.ts";
 import { openContactBook, safetyNumber, type Contact, type ContactBook } from "../src/client/contacts.ts";
 import { loadIdentity, type Identity } from "../src/client/identity.ts";
 import { createInviteLink, openAcceptance, parseInviteLink, sealAcceptance } from "../src/client/invites.ts";
@@ -75,6 +81,97 @@ async function trade(first: Client, second: Client): Promise<void> {
   expectValue(await first.book.pin(certificate.account, certificate.identityKey, "invited"));
 }
 
+/** One request that the demonstration sent. */
+interface RecordedRequest {
+  method: string;
+  url: string;
+  /** The `Authorization` header of the request, or `null`. */
+  authorization: string | null;
+  /** The `DPoP` header of the request, or `null`. */
+  proof: string | null;
+  body: string;
+}
+
+/** What one run of the demonstration gave the test. */
+interface Run {
+  /** The lines that the demonstration wrote. */
+  lines: string[];
+  /** The lines that the gateway and its modules wrote to the log. */
+  logs: string[];
+  /** The requests that the demonstration, the gateway and the test issuer sent. */
+  requests: RecordedRequest[];
+}
+
+/**
+ * Runs the demonstration once.
+ *
+ * The test sees every request that the run sent, and every line that the
+ * gateway wrote to the log beside the lines of the demonstration.
+ */
+async function runDemo(): Promise<Run> {
+  const run: Run = { lines: [], logs: [], requests: [] };
+  const original = globalThis.fetch;
+  const record = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+    run.requests.push({
+      method: request.method,
+      url: request.url,
+      authorization: request.headers.get("authorization"),
+      proof: request.headers.get("dpop"),
+      body: typeof init?.body === "string" ? init.body : "",
+    });
+    return original(input, init);
+  };
+  // The runtime declares `preconnect` beside `fetch`, so a function alone is no `typeof fetch`.
+  const network = spyOn(globalThis, "fetch").mockImplementation(record as typeof fetch);
+  const log = spyOn(console, "log").mockImplementation((...values: unknown[]) => {
+    run.logs.push(values.map((value) => String(value)).join(" "));
+  });
+  try {
+    await runTrustDemo((line) => run.lines.push(line));
+  } finally {
+    network.mockRestore();
+    log.mockRestore();
+  }
+  return run;
+}
+
+/** The JSON object of the body of the request with the method and the path, which the run must hold. */
+function bodyOf(run: Run, method: string, path: string): Record<string, unknown> {
+  const request = run.requests.find((entry) => entry.method === method && new URL(entry.url).pathname === path);
+  if (request === undefined) throw new Error(`The demonstration sent no ${method} request to ${path}.`);
+  const value: unknown = JSON.parse(request.body);
+  if (!isRecord(value)) throw new Error(`The body of the ${method} request to ${path} is no JSON object.`);
+  return value;
+}
+
+/** The text of a member of a JSON object, which it must hold. */
+function textOf(value: Record<string, unknown>, member: string): string {
+  const text = value[member];
+  if (typeof text !== "string" || text === "") throw new Error(`The body has no text member ${member}.`);
+  return text;
+}
+
+/** The public signature key in the header of a proof of possession. */
+function signatureKeyOf(proof: string): string {
+  const header: unknown = JSON.parse(Buffer.from(proof.split(".")[0] ?? "", "base64url").toString("utf8"));
+  if (!isRecord(header) || !isRecord(header.jwk) || typeof header.jwk.x !== "string") {
+    throw new Error("The proof of possession has no key in its header.");
+  }
+  return header.jwk.x;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The temporary directories of the demonstration that exist. */
+function directories(): string[] {
+  return readdirSync(tmpdir())
+    .filter((name) => name.startsWith("tukyr-demo-m5-s1-"))
+    .sort();
+}
+
 function expectValue<T>(outcome: Outcome<T>): T {
   expect(outcome.ok).toBe(true);
   if (outcome.kind !== "success") throw new Error("The result is not a success.");
@@ -108,4 +205,56 @@ test("IDN-37: both clients compute the same safety number", async () => {
       "The identity key is not valid.",
     );
   }
+});
+
+test("IDN-32: the log holds no value of an invite", async () => {
+  const run = await runDemo();
+
+  // The identifier, the redemption key and the acceptance that the run sent to the gateway.
+  const identifier = textOf(bodyOf(run, "POST", "/v1/invites"), "id");
+  const redemption = bodyOf(run, "POST", `/v1/invites/${identifier}/redemption`);
+  const key = textOf(redemption, "key");
+  const acceptance = textOf(redemption, "acceptance");
+  expect(identifier).toMatch(/^[A-Za-z0-9_-]{22}$/);
+  expect(key).toMatch(/^[A-Za-z0-9_-]{43}$/);
+
+  // The connection tokens, the proofs of possession and the signature keys of the requests are no part of a
+  // line of the log either.
+  const credentials = run.requests.flatMap((request) =>
+    request.authorization === null || request.proof === null
+      ? []
+      : [request.authorization.replace(/^Bearer /, ""), request.proof, signatureKeyOf(request.proof)],
+  );
+  expect(credentials.length).toBeGreaterThan(0);
+
+  // No line that the demonstration or the gateway wrote holds one of the values.
+  const values = [identifier, key, acceptance, ...credentials];
+  const lines = [...run.lines, ...run.logs];
+  const matches = lines.filter((line) => values.some((value) => line.includes(value))).length;
+  expect(matches).toBe(0);
+});
+
+test("IDN-37: the demonstration writes its four lines", async () => {
+  const before = directories();
+  const run = await runDemo();
+
+  expect(run.lines[0]).toBe("invite created by a1");
+  expect(run.lines[run.lines.length - 1]).toBe("false member refused");
+  expect(run.lines).toEqual([
+    "invite created by a1",
+    "a1 and a2 pinned each other",
+    "safety numbers are equal",
+    "false member refused",
+  ]);
+
+  // The script keeps no process and no file after its end: the gateway and the test issuer answer no request,
+  // and the temporary directory of the run is gone.
+  const answered = run.requests.filter(
+    (request) => new URL(request.url).pathname === "/readyz" || new URL(request.url).pathname.startsWith("/.well-known/"),
+  );
+  expect(answered.length).toBeGreaterThanOrEqual(2);
+  for (const request of answered) {
+    await expect(fetch(request.url)).rejects.toThrow();
+  }
+  expect(directories()).toEqual(before);
 });
