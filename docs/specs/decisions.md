@@ -133,4 +133,5 @@ An ID token has no `scope` claim, so the gateway cannot check the scope on the I
 
 The gateway accepts only the type `dpop+id_token` for an ID token.
 An authentik pair that was made without the scope `bound_key` has an ID token of the type `JWT`, and the gateway refuses it as `Invalid ID token`.
-A token of the type `dpop+id_token` without a usable `cnf` claim is refused as `Unbound token`.
+A token of the type `dpop+id_token` without a `cnf` claim, or with a `cnf` claim that holds neither a `jwk` nor a `jkt`, is refused as `Unbound token`.
+A `cnf` claim that holds a key which the gateway does not accept is refused as `Unsupported binding key`.

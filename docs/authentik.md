@@ -33,7 +33,7 @@ The table below gives the shape of the two tokens in authentik 2026.11.1.
 | Token | Header | Claims |
 | --- | --- | --- |
 | Access token | `typ` is `JWT`, `alg` is `RS256` | `iss`, `sub`, `aud` (a string), `azp`, `scope`, `exp`, `iat`, `auth_time`, `acr`, `jti`, `uid`, and `nonce` in the authorization code grant. It has no `cnf` claim. |
-| ID token | `typ` is `dpop+id_token` | `cnf` with a `jwk` member that holds the canonical public key of the bound key. It has the same `jti` and the same `sub` as the access token. It has no `scope` claim. |
+| ID token | `typ` is `dpop+id_token` | `cnf` with a `jwk` member that holds the canonical public key of the bound key. The gateway also accepts a `jkt` member, the key thumbprint of the bound key, alone or beside the `jwk` of the same key. It has the same `jti` and the same `sub` as the access token. It has no `scope` claim. |
 
 The gateway depends on three facts:
 
@@ -43,9 +43,13 @@ The gateway depends on three facts:
   If a later version of authentik drops the pairing, the gateway refuses every pair of that version.
 - **The scope of the access token.** The gateway checks that the `scope` claim of the access token contains the scope `OIDC_SCOPE`.
   An ID token has no `scope` claim, so the gateway cannot check the scope on the ID token.
-- **The type of the ID token.** The gateway accepts only the type `dpop+id_token`.
+- **The type and the `cnf` claim of the ID token.** The gateway accepts only the type `dpop+id_token`.
   A pair that was made without the scope `bound_key` has an ID token of the type `JWT`, and the gateway refuses it as `Invalid ID token`.
-  A token of the type `dpop+id_token` without a usable `cnf` claim is refused as `Unbound token`.
+  The `cnf` claim may hold a `jwk`, a `jkt` or both for the same key.
+  A `jkt` is the key thumbprint that the issuer asserted, and the key of the binding proof must have that key thumbprint.
+  authentik sends the `jwk`.
+  A token of the type `dpop+id_token` without a `cnf` claim, or with a `cnf` claim that holds neither member, is refused as `Unbound token`.
+  A `jwk` that is not a public key of a supported type, a `jkt` that is not a key thumbprint, and a `jwk` and a `jkt` of different keys are refused as `Unsupported binding key`.
 
 The access token of authentik is never a connection token.
 A session and a route of the gateway accept only a connection token of the type `at+jwt` that names the Ed25519 signature key of its member.
@@ -371,8 +375,8 @@ The gateway answers with a problem document whose `title` is the title of the ta
 | 400 | `Invalid exchange request` | The body has other keys than `id_token`, `binding_proof`, `device_id` and `purpose`, or a key is missing, or `purpose` holds another value than `device_registration`, or `purpose` is `device_registration` without a `device_id`. |
 | 401 | `Invalid access token` | The `issuer` or the `audience` of the entry, the type in `token_types`, the scope `tukyr`, the lifetime, the signature or the validity times. |
 | 401 | `Invalid ID token` | The type of the ID token is not `dpop+id_token`, or the issuer, the audience, the signature, the lifetime or the validity times are wrong. A pair that was made without the scope `bound_key` has the type `JWT`. |
-| 401 | `Unbound token` | The ID token has the type `dpop+id_token` and no `cnf` claim. |
-| 401 | `Unsupported binding key` | The `cnf` claim holds a key of a type that the gateway does not support. Use an EC or RSA bound key. |
+| 401 | `Unbound token` | The ID token has the type `dpop+id_token` and no `cnf` claim, or its `cnf` claim holds neither a `jwk` nor a `jkt`. |
+| 401 | `Unsupported binding key` | The `cnf` claim holds a `jwk` that is not a public key of a supported type, a `jkt` that is not a key thumbprint, or a `jwk` and a `jkt` of different keys. Use an EC or RSA bound key. |
 | 401 | `Unpaired tokens` | The two tokens have no `jti` claim or different `jti` claims. The version of authentik does not pair them. |
 | 401 | `Subject mismatch` | The two tokens have different `sub` claims. |
 | 401 | `Invalid binding proof` | The binding proof is not signed by the bound key of the ID token, or its `htm`, `htu`, `iat`, `jti`, `ath` or `signature_jkt` is wrong. Check the clocks. |

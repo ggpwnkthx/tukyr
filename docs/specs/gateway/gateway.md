@@ -211,7 +211,7 @@ The request has this wire format:
   Its only value is `device_registration`, which asks for a registration token and needs a `device_id`.
 
 The binding proof is a JSON Web Token with the type `dpop+jwt` that the bound key signs.
-Its header carries the public key of the bound key.
+Its header carries the public key of the bound key, whose key thumbprint is the key thumbprint of the bound key.
 Its payload carries the claims `htm`, `htu`, `iat`, `jti`, `ath` and `signature_jkt`.
 The `htm` claim is `POST`, the `htu` claim is the URL of the exchange at the public origin of the gateway without its query, and the `ath` claim is the base64url of the SHA-256 hash of the access token.
 The `signature_jkt` claim is the key thumbprint of the Ed25519 signature key of the member.
@@ -228,6 +228,10 @@ The gateway checks a request in this order, and it stops at the first failed che
    The type of an ID token is exactly `dpop+id_token`.
    An ID token has no `scope` claim, so the scope check applies to the access token.
 2. It reads the `cnf` claim of the ID token and takes the key thumbprint of the bound key.
+   The claim may hold a `jwk`, a `jkt` or both for the same key.
+   A `jwk` gives the key thumbprint of its key, and a `jkt` is the key thumbprint that the issuer asserted.
+   A `jkt` alone is accepted, and the key of the binding proof must have that key thumbprint.
+   A `jwk` and a `jkt` of different keys are an unsupported binding key, and a `cnf` claim with neither member is an unbound token.
 3. It compares the `jti` claims of the two tokens and then their `sub` claims.
    A token without a `jti` claim is refused.
 4. It checks the binding proof with the bound key, and then the signature proof against the key thumbprint `signature_jkt`.
@@ -278,8 +282,8 @@ Table 3: The refusals of the exchange
 | 400 | `Invalid exchange request` | The body is not a JSON object with exactly the keys `id_token` and `binding_proof` and optionally `device_id` and `purpose`, or `purpose` holds another value than `device_registration`, or `purpose` is `device_registration` and the body has no `device_id`. |
 | 401 | `Invalid access token` | The access token is absent or fails a check against the listed issuer. |
 | 401 | `Invalid ID token` | The ID token fails a check against the listed issuer, or its type is not `dpop+id_token`. |
-| 401 | `Unbound token` | The ID token has no `cnf` claim. |
-| 401 | `Unsupported binding key` | The `cnf` claim of the ID token holds no public key of a supported type. |
+| 401 | `Unbound token` | The ID token has no `cnf` claim, or its `cnf` claim holds neither a `jwk` nor a `jkt`. |
+| 401 | `Unsupported binding key` | The `cnf` claim of the ID token holds a `jwk` that is not a public key of a supported type, a `jkt` that is not a key thumbprint, or a `jwk` and a `jkt` of different keys. |
 | 401 | `Unpaired tokens` | A token of the pair has no `jti` claim, or the two `jti` claims differ. |
 | 401 | `Subject mismatch` | The `sub` claims of the two tokens differ. |
 | 401 | `Invalid binding proof` | The binding proof is absent or fails a check. |
@@ -369,11 +373,11 @@ Table 3: The refusals of the exchange
 - **GTW-52** The gateway must accept at the exchange only a type `typ` of the access token that the `token_types` of the listed issuer names, whose default is `["at+jwt"]`.
 - **GTW-53** The gateway must check the ID token of an exchange request against the listed issuer of the access token: the type `dpop+id_token`, signature, algorithm, issuer, audience, lifetime and validity times.
 - **GTW-54** If the keys of the listed issuer cannot be read, the gateway must answer an exchange request with status 503 and the title `Issuer unavailable`.
-- **GTW-55** The gateway must answer an exchange request with status 401 and the title `Unbound token` if the ID token has no `cnf` claim.
-- **GTW-56** The gateway must answer an exchange request with status 401 and the title `Unsupported binding key` if the `cnf` claim of the ID token holds no public key of a supported type.
+- **GTW-55** The gateway must answer an exchange request with status 401 and the title `Unbound token` if the ID token has no `cnf` claim or if its `cnf` claim holds neither a `jwk` nor a `jkt`.
+- **GTW-56** The gateway must accept at the exchange a `cnf` claim of the ID token that holds a `jkt` alone or a `jwk` and a `jkt` of the same key, and it must answer an exchange request with status 401 and the title `Unsupported binding key` if the `cnf` claim holds a `jwk` that is not a public key of a supported type, a `jkt` that is not a key thumbprint, or a `jwk` and a `jkt` of different keys.
 - **GTW-57** The gateway must answer an exchange request with status 401 and the title `Unpaired tokens` if a token of the pair has no `jti` claim or if the two `jti` claims differ.
 - **GTW-58** The gateway must answer an exchange request with status 401 and the title `Subject mismatch` if the `sub` claims of the two tokens differ.
-- **GTW-59** The gateway must check the binding proof with the key of the `cnf` claim of the ID token, and it must answer with status 401 and the title `Invalid binding proof` if the proof is absent or fails a check.
+- **GTW-59** The gateway must check the binding proof with the bound key of the ID token, and it must answer with status 401 and the title `Invalid binding proof` if the proof is absent or fails a check.
 - **GTW-60** The gateway must check the signature proof with the check of the proof of possession of a request, against the key thumbprint `signature_jkt` of the binding proof, and it must answer with status 401 and the title `Invalid signature proof` if the proof is absent or fails a check.
 - **GTW-61** The gateway must stop at the first failed check of the order of section 4.11 and answer with the reason of that check.
 - **GTW-62** The gateway must answer an exchange request with status 429 and the title `Too Many Requests` if the account of the pair exceeds `TOKEN_EXCHANGE_REQUESTS_PER_MINUTE` in one minute.
@@ -453,8 +457,8 @@ Table 3: The refusals of the exchange
 | GTW-52 | Send an exchange request whose access token has the type `JWT` to an issuer without `token_types`. Make sure that the answer has status 401 and the title `Invalid access token`. Repeat with `token_types` `["JWT"]`. Make sure that the gateway accepts the access token. |
 | GTW-53 | Send an exchange request whose ID token has the type `JWT`, another issuer, another audience, another signature, an expired time or a lifetime of 2 hours. Make sure that each answer has status 401 and the title `Invalid ID token`. |
 | GTW-54 | Start the gateway with a listed issuer that does not answer. Send an exchange request. Make sure that the answer has status 503 and the title `Issuer unavailable`. |
-| GTW-55 | Send an exchange request whose ID token has no `cnf` claim. Make sure that the answer has status 401 and the title `Unbound token`. |
-| GTW-56 | Send an exchange request whose ID token has a `cnf` claim with a key of a type that the gateway does not support. Make sure that the answer has status 401 and the title `Unsupported binding key`. |
+| GTW-55 | Send an exchange request whose ID token has no `cnf` claim. Make sure that the answer has status 401 and the title `Unbound token`. Repeat with a `cnf` claim that holds neither a `jwk` nor a `jkt`. Make sure that the answer has status 401 and the title `Unbound token`. |
+| GTW-56 | Send an exchange request whose ID token has a `cnf` claim with a key of a type that the gateway does not support. Make sure that the answer has status 401 and the title `Unsupported binding key`. Repeat with a `jkt` that is not a key thumbprint, and with a `jwk` and a `jkt` of different keys. Make sure that each answer has status 401 and the title `Unsupported binding key`. Send an exchange request whose ID token has a `cnf` claim with a `jkt` alone and whose binding proof is signed by the key of that key thumbprint. Make sure that the answer has status 200. Repeat with a binding proof of another key. Make sure that the answer has status 401 and the title `Invalid binding proof`. |
 | GTW-57 | Send an exchange request whose access token has no `jti` claim. Make sure that the answer has status 401 and the title `Unpaired tokens`. Repeat with an ID token without `jti` and with an ID token that has another `jti`. |
 | GTW-58 | Send an exchange request whose ID token has the subject `a2` and whose access token has the subject `a1`. Make sure that the answer has status 401 and the title `Subject mismatch`. |
 | GTW-59 | Send an exchange request whose binding proof is signed by another key. Make sure that the answer has status 401 and the title `Invalid binding proof`. Repeat with a wrong `htm`, a wrong `htu`, a wrong `ath`, an `iat` of 61 seconds, a used `jti` and a proof without `signature_jkt`. |
