@@ -430,15 +430,17 @@ function namesMemberOf(session: Session, subject: string, deviceId: unknown): bo
 }
 
 /**
- * Binds a session to the account of its token and to the device of its frame.
+ * Binds a member to the account of its token and to the device it names.
  *
  * A device identifier that is absent or `null` names the service of the token,
  * and a service is permitted only if a rule of the publish policy names it
  * (SES-26). A device identifier of another type is not valid, and a device
  * that the store does not hold as a device of the account is not permitted
  * (SES-24). A notifier holds no key and cannot open a session (SES-27).
+ *
+ * A session and the token exchange share this rule.
  */
-async function bindMember(
+export async function bindMember(
   account: string,
   deviceId: unknown,
   devices: DeviceStore,

@@ -9,8 +9,9 @@
  *
  * The file holds one function per part: `openStores` for the data directory,
  * `createPush` for the push notifications, `createChecks` for the checks of
- * the requests, `registerRoutes` for the routes, `createSessionFrames` for
- * the table of the frames, `createSessionHost` for the live sessions,
+ * the requests, `createExchange` for the token exchange, `registerRoutes`
+ * for the routes, `createSessionFrames` for the table of the frames,
+ * `createSessionHost` for the live sessions,
  * `startServer` for the server and `startPeriodicWork` for the work that no
  * request starts.
  *
@@ -135,7 +136,10 @@
 import { join } from "node:path";
 import { createBoundTokenCheck } from "./auth/bound.ts";
 import { createProofCheck, type ProofCheck } from "./auth/dpop.ts";
+import { tokenExchangeRoute } from "./auth/exchange.ts";
 import { createIssuerKeys, type IssuerKeys } from "./auth/issuer.ts";
+import { createGatewayKey, type GatewayKey } from "./auth/minted.ts";
+import type { ExchangeIssuerKeys } from "./auth/pair.ts";
 import { verifyOperatorRequest } from "./auth/operator.ts";
 import { createRevokedCheck } from "./auth/revoked.ts";
 import { createTokenCheck, type TokenCheck } from "./auth/tokens.ts";
@@ -147,7 +151,7 @@ import { createGroup, openGroupStore, type GroupStore } from "./groups/groups.ts
 import { keyPackageRoutes, openKeyPackagePool, serviceKeyPackages, type KeyPackagePool } from "./groups/keypackages.ts";
 import { droppingMessageCopies } from "./groups/messages.ts";
 import { commitInvalidHandler, createGroupSync, syncingDevices, syncingRouter, type GroupSync } from "./groups/sync.ts";
-import { problem, readiness } from "./http/answers.ts";
+import { problem, readiness, type Readiness } from "./http/answers.ts";
 import { createRouter, type Handler, type Router } from "./http/router.ts";
 import { logEvent } from "./logger.ts";
 import { stopGateway, trackOpenSessions } from "./main.ts";
@@ -312,6 +316,16 @@ interface Checks {
   operator: (request: Request, body: string) => Promise<Outcome<string>>;
 }
 
+/** The parts of the token exchange. */
+interface Exchange {
+  /** The key that signs the connection tokens of the exchange, or `null` when the configuration lists no issuer. */
+  key: GatewayKey | null;
+  /** The listed issuers with the keys of their metadata. */
+  issuers: ExchangeIssuerKeys[];
+  /** The periodic work of the keys of the listed issuers that are not the token issuer. */
+  jobs: PeriodicJob[];
+}
+
 /** The push notifications of the gateway. */
 interface Push {
   /** The adapter of every platform that has one. */
@@ -339,6 +353,10 @@ interface RouteParts {
   publisher: (message: MessageRecord) => Promise<void>;
   /** Delivers the pending events that the last accepted publish wrote. */
   deliverTouched(): Promise<void>;
+  /** The listed issuers of the token exchange with their keys, or an empty list when the gateway has no exchange. */
+  exchangeIssuers: ExchangeIssuerKeys[];
+  /** The key that signs the connection tokens of the token exchange, or `null` when the gateway has no exchange. */
+  exchangeKey: GatewayKey | null;
 }
 
 /** What the live sessions need. */
@@ -465,7 +483,13 @@ export async function startGateway(
   const refreshed = await keys.refresh();
   if (!refreshed.ok) logEvent("error", "issuer_keys_unreadable", { reason: reasonOf(refreshed) });
 
-  const checks = createChecks(config, keys, clock, revocations);
+  const exchange = await createExchange(config, origin, fetchFn, clock, keys);
+  if (!exchange.ok) return exchange;
+  const { key: own, issuers: exchangeIssuers, jobs: exchangeJobs } = exchange.value;
+  // The checks and the sessions take the tokens of the issuer and the tokens of the exchange.
+  const tokenKeys: IssuerKeys = own === null ? keys : { ...keys, own };
+
+  const checks = createChecks(config, tokenKeys, clock, revocations);
   const signin = openSigninSessions(clock);
   const alertLimits: AlertLimits = {
     resendSeconds: config.eventResendSeconds,
@@ -529,7 +553,7 @@ export async function startGateway(
     webAppDir,
     stores,
     checks,
-    keys,
+    keys: tokenKeys,
     registry,
     revocations,
     signin,
@@ -537,6 +561,8 @@ export async function startGateway(
     publishStores,
     publisher,
     deliverTouched: sessions.deliverTouched,
+    exchangeIssuers,
+    exchangeKey: own,
   });
 
   const started = startServer(config, router, sessions);
@@ -573,6 +599,7 @@ export async function startGateway(
       run: () => stores.idempotency.sweep(clock.now()),
     },
     ...issuerJob(config, keys, refreshed.ok),
+    ...exchangeJobs,
   ]);
 
   let stopping: Promise<void> | null = null;
@@ -791,6 +818,53 @@ function createChecks(config: Config, keys: IssuerKeys, clock: Clock, revocation
 }
 
 /**
+ * Creates the parts of the token exchange, or nothing when the configuration
+ * lists no issuer.
+ *
+ * A gateway without `TOKEN_EXCHANGE_ISSUERS` has no exchange: it creates no
+ * key, it reads no key of another issuer and it has no route `/v1/token`. A
+ * gateway with that setting needs a public origin, which is the issuer of
+ * every minted token and must not be a listed issuer: the start fails and
+ * names `PUBLIC_ORIGIN`, as it does for the VAPID settings.
+ *
+ * The listed issuer that is the token issuer of the gateway uses the keys of
+ * that issuer. Every other listed issuer gets its own client of keys with its
+ * own readiness, so that the path `/readyz` still depends on the token issuer
+ * alone. Its keys are read at the start, which is no failure of the start, and
+ * its periodic job is the job of the token issuer.
+ */
+async function createExchange(
+  config: Config,
+  origin: string,
+  fetchFn: typeof fetch,
+  clock: Clock,
+  keys: IssuerKeys,
+): Promise<Outcome<Exchange>> {
+  if (config.tokenExchangeIssuers.length === 0) return success({ key: null, issuers: [], jobs: [] });
+  if (origin === "") return failure("invalid", "Missing or invalid settings: PUBLIC_ORIGIN.");
+  if (config.tokenExchangeIssuers.some((entry) => entry.issuer === origin)) {
+    return failure("invalid", "Missing or invalid settings: PUBLIC_ORIGIN. The public origin of the gateway must not be an issuer of the token exchange.");
+  }
+
+  const key = await createGatewayKey(origin);
+  const issuers: ExchangeIssuerKeys[] = [];
+  const jobs: PeriodicJob[] = [];
+  for (const entry of config.tokenExchangeIssuers) {
+    if (entry.issuer === config.oidcIssuer) {
+      issuers.push({ entry, keys });
+      continue;
+    }
+    const ownReadiness: Readiness = { alive: true, ready: false, issuerReadable: false };
+    const other = createIssuerKeys(entry.issuer, fetchFn, clock, ownReadiness, config.issuerKeysRefreshIntervalSeconds);
+    const read = await other.refresh();
+    if (!read.ok) logEvent("error", "issuer_keys_unreadable", { reason: reasonOf(read) });
+    issuers.push({ entry, keys: other });
+    jobs.push(...issuerJob(config, other, read.ok));
+  }
+  return success({ key, issuers, jobs });
+}
+
+/**
  * Registers every route of the gateway.
  *
  * Every module that adds routes to a router is registered here with the
@@ -818,6 +892,17 @@ function registerRoutes(router: Router, parts: RouteParts): void {
   webAppRoutes(router, webAppDir, config, signin);
   webappRegistration(router, signin, stores.devices, config, stores.dropping, lookup, registry);
   sessionRoutes(router, config, stores.devices, revocations, keys, clock, registry);
+  // The token exchange exists only when the configuration lists an issuer.
+  if (parts.exchangeKey !== null) {
+    tokenExchangeRoute(router, {
+      config,
+      clock,
+      issuers: parts.exchangeIssuers,
+      own: parts.exchangeKey,
+      devices: stores.devices,
+      revocations,
+    });
+  }
 
   // The sign-in of the web app. Its key pair signs the proof of possession of
   // the token request. The issuer binds the connection token to that key, and
