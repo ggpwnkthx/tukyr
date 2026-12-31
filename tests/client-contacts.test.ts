@@ -1,0 +1,441 @@
+import { expect, test } from "bun:test";
+import { createIssuerKeys } from "../src/auth/issuer.ts";
+import { createGatewayKey } from "../src/auth/minted.ts";
+import { verifyToken } from "../src/auth/tokens.ts";
+import { checkMember, openContactBook, type Contact, type ContactBook } from "../src/client/contacts.ts";
+import { loadIdentity, type Identity } from "../src/client/identity.ts";
+import { createInviteLink, openAcceptance, parseInviteLink, sealAcceptance } from "../src/client/invites.ts";
+import { openSealedStore, type ClientStore } from "../src/client/store.ts";
+import type { Clock } from "../src/clock.ts";
+import { loadConfig } from "../src/config.ts";
+import type { Readiness } from "../src/http/answers.ts";
+import type { Failure, Outcome } from "../src/result.ts";
+import { createTestEnv } from "./fixtures/env.ts";
+import { createTestIssuer } from "./fixtures/issuer.ts";
+import { createMemberKey } from "./fixtures/member.ts";
+
+const NOW = 1_700_000_000;
+const ORIGIN = "https://gateway.test";
+const GATEWAY_ISSUER = "https://gateway.test";
+
+/** A client device of the test: its identity, its contact book and the storage that holds both. */
+interface Client {
+  identity: Identity;
+  book: ContactBook;
+  store: ClientStore;
+  key: CryptoKey;
+}
+
+async function client(account: string, deviceId: string): Promise<Client> {
+  const store = memoryStore();
+  const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  if ("privateKey" in key) throw new Error("The key of the test is not a secret key.");
+  const identity = expectValue(await loadIdentity(openSealedStore(store, key), account, deviceId));
+  return { identity, book: openContactBook(openSealedStore(store, key)), store, key };
+}
+
+/** A storage in the memory of the test. */
+function memoryStore(): ClientStore {
+  const values = new Map<string, Uint8Array>();
+  return {
+    async read(key: string): Promise<Uint8Array | null> {
+      return values.get(key) ?? null;
+    },
+    async write(key: string, value: Uint8Array): Promise<void> {
+      values.set(key, value);
+    },
+    async remove(key: string): Promise<void> {
+      values.delete(key);
+    },
+    async list(prefix: string): Promise<string[]> {
+      return [...values.keys()].filter((key) => key.startsWith(prefix));
+    },
+  };
+}
+
+/** The contact of an account, which the book must hold. */
+async function contactOf(book: ContactBook, account: string): Promise<Contact> {
+  const contact = expectValue(await book.read(account));
+  if (contact === null) throw new Error("The account is no contact.");
+  return contact;
+}
+
+/** The signature key of an identity, as its certificate names it. */
+async function signatureKeyOf(identity: Identity): Promise<string> {
+  const exported = await crypto.subtle.exportKey("jwk", identity.signatureKeys.publicKey);
+  if (typeof exported.x !== "string") throw new Error("The key of the test has no member `x`.");
+  return exported.x;
+}
+
+/** The contact of an account in the state `invited` with its pinned key. */
+function invited(account: string, identityKey: string): Contact {
+  return { account, identityKey, state: "invited", presentedKey: null };
+}
+
+/**
+ * One link from the first client to the second: the second pins the first from
+ * the link, and the first pins the second from the acceptance.
+ */
+async function trade(first: Client, second: Client): Promise<void> {
+  const link = expectValue(parseInviteLink((await createInviteLink(ORIGIN, first.identity)).link));
+  expectValue(await second.book.pin(link.account, link.identityKey, "invited"));
+  const acceptance = await sealAcceptance(link, second.identity);
+  const certificate = expectValue(await openAcceptance(link, second.identity.account, acceptance));
+  expectValue(await first.book.pin(certificate.account, certificate.identityKey, "invited"));
+}
+
+/** A certificate whose signature is the signature of the certificate with one byte changed. */
+function withChangedSignature(certificate: string): string {
+  const parts = certificate.split(".");
+  const signature = Buffer.from(parts[1] ?? "", "base64url");
+  const last = signature.length - 1;
+  signature[last] = (signature[last] ?? 0) ^ 0xff;
+  return [parts[0], signature.toString("base64url")].join(".");
+}
+
+/** A certificate whose payload is the payload of the certificate with one byte changed. */
+function withChangedPayload(certificate: string): string {
+  const parts = certificate.split(".");
+  const payload = Buffer.from(parts[0] ?? "", "base64url");
+  const last = payload.length - 2;
+  payload[last] = (payload[last] ?? 0) ^ 0x01;
+  return [payload.toString("base64url"), parts[1]].join(".");
+}
+
+function expectFailure<T>(outcome: Outcome<T>, reason: string): Failure {
+  expect(outcome.ok).toBe(false);
+  if (outcome.kind !== "failure") throw new Error("The result is not a failure.");
+  expect(outcome.reason).toBe(reason);
+  return outcome;
+}
+
+function expectValue<T>(outcome: Outcome<T>): T {
+  expect(outcome.ok).toBe(true);
+  if (outcome.kind !== "success") throw new Error("The result is not a success.");
+  return outcome.value;
+}
+
+test("IDN-5: a leaf without a valid certificate is refused", async () => {
+  const a1 = await client("a1", "d1");
+  const a2 = await client("a2", "d2");
+  await trade(a1, a2);
+  const key = await signatureKeyOf(a2.identity);
+
+  // The leaf of `a2` with its certificate and its signature key passes.
+  expect(expectValue(await checkMember(a1.book, a2.identity.certificate, key))).toEqual(invited("a2", a2.identity.identityKey));
+
+  // An empty credential, and a certificate with one changed byte.
+  const refused = expectFailure(await checkMember(a1.book, "", key), "certificate");
+  expect(refused.message).toBe("The device certificate is not valid.");
+  expectFailure(await checkMember(a1.book, withChangedSignature(a2.identity.certificate), key), "certificate");
+  expectFailure(await checkMember(a1.book, withChangedPayload(a2.identity.certificate), key), "certificate");
+
+  // Texts that are no certificate: a JSON Web Token, a bare signature key, a certificate without its signature.
+  const [payload, signature] = a2.identity.certificate.split(".");
+  for (const credential of [
+    `${Buffer.from(JSON.stringify({ typ: "at+jwt", alg: "EdDSA" })).toString("base64url")}.${payload}.${signature}`,
+    key,
+    `${payload}.`,
+    "not-a-certificate",
+  ]) {
+    expectFailure(await checkMember(a1.book, credential, key), "certificate");
+  }
+
+  // No refused leaf changed the contact.
+  expect(await contactOf(a1.book, "a2")).toEqual(invited("a2", a2.identity.identityKey));
+});
+
+test("IDN-6: a leaf with the certificate of another device is refused", async () => {
+  const a1 = await client("a1", "d1");
+  const a2 = await client("a2", "d2");
+  const a3 = await client("a3", "d3");
+  await trade(a1, a2);
+  const keyOfD2 = await signatureKeyOf(a2.identity);
+  const keyOfD3 = await signatureKeyOf(a3.identity);
+
+  // The certificate of `d2` with the signature key of `d3`.
+  const refused = expectFailure(await checkMember(a1.book, a2.identity.certificate, keyOfD3), "leaf_key");
+  expect(refused.message).toBe("The certificate names another signature key.");
+
+  // The same certificate with the signature key that it names passes, and a leaf without a signature key does not.
+  expect(expectValue(await checkMember(a1.book, a2.identity.certificate, keyOfD2)).account).toBe("a2");
+  expectFailure(await checkMember(a1.book, a2.identity.certificate, ""), "leaf_key");
+  expectFailure(await checkMember(a1.book, a2.identity.certificate, `${keyOfD2}=`), "leaf_key");
+
+  // The check of the leaf key comes first: the certificate of `d3` with a wrong signature key is no leaf of `a3`.
+  expectFailure(await checkMember(a1.book, a3.identity.certificate, keyOfD2), "leaf_key");
+  expect(await contactOf(a1.book, "a2")).toEqual(invited("a2", a2.identity.identityKey));
+  expect(expectValue(await a1.book.read("a3"))).toBeNull();
+});
+
+test("IDN-7 IDN-34: another identity key sets the contact to changed", async () => {
+  const a1 = await client("a1", "d1");
+  const a2 = await client("a2", "d2");
+  await trade(a1, a2);
+
+  // A new client for `a2` with an empty storage has another identity key.
+  const lost = await client("a2", "d2");
+  expect(lost.identity.identityKey).not.toBe(a2.identity.identityKey);
+  const refused = expectFailure(
+    await checkMember(a1.book, lost.identity.certificate, await signatureKeyOf(lost.identity)),
+    "changed_key",
+  );
+  expect(refused.message).toBe("The identity key of the contact changed.");
+  expect(await contactOf(a1.book, "a2")).toEqual({
+    account: "a2",
+    identityKey: a2.identity.identityKey,
+    state: "changed",
+    presentedKey: lost.identity.identityKey,
+  });
+
+  // The leaf of the pinned key still passes, and the contact keeps its state.
+  const pinned = expectValue(await checkMember(a1.book, a2.identity.certificate, await signatureKeyOf(a2.identity)));
+  expect(pinned.identityKey).toBe(a2.identity.identityKey);
+  expect(pinned.state).toBe("changed");
+
+  // A third key is refused as well and becomes the presented key. The pinned key stays.
+  const third = await client("a2", "d2");
+  expectFailure(await checkMember(a1.book, third.identity.certificate, await signatureKeyOf(third.identity)), "changed_key");
+  expect(await contactOf(a1.book, "a2")).toEqual({
+    account: "a2",
+    identityKey: a2.identity.identityKey,
+    state: "changed",
+    presentedKey: third.identity.identityKey,
+  });
+
+  // The other book knows nothing of the new key.
+  expect(await contactOf(a2.book, "a1")).toEqual(invited("a1", a1.identity.identityKey));
+});
+
+test("IDN-8: a token that the gateway signed is no evidence", async () => {
+  const a1 = await client("a1", "d1");
+  const a2 = await client("a2", "d2");
+  await trade(a1, a2);
+
+  // The gateway mints a connection token for `a2`, and its own check of connection tokens accepts the token.
+  const clock: Clock = { now: () => NOW };
+  const issuer = await createTestIssuer(clock);
+  const environment = createTestEnv({ OIDC_ISSUER: issuer.url });
+  try {
+    const loaded = loadConfig(environment.env);
+    if (loaded.kind !== "success") throw new Error("The environment of the test is not valid.");
+    const readiness: Readiness = { alive: true, ready: false, issuerReadable: false };
+    const keys = createIssuerKeys(issuer.url, fetch, clock, readiness);
+    expect((await keys.refresh()).ok).toBe(true);
+    const gateway = await createGatewayKey(GATEWAY_ISSUER);
+    const member = await createMemberKey();
+    const token = expectValue(
+      await gateway.mint(
+        { subject: "a2", audience: "tukyr", scope: "tukyr", jkt: member.thumbprint, expiresAt: NOW + 600 },
+        clock,
+      ),
+    );
+    const claims = expectValue(await verifyToken(token, loaded.value, { ...keys, own: gateway }, clock));
+    expect(claims.subject).toBe("a2");
+
+    // The token is no device certificate, whatever the signature key of the leaf is.
+    const refused = expectFailure(await checkMember(a1.book, token, await signatureKeyOf(a2.identity)), "certificate");
+    expect(refused.message).toBe("The device certificate is not valid.");
+    expectFailure(await checkMember(a1.book, token, member.thumbprint), "certificate");
+    expectFailure(await checkMember(a1.book, `Bearer ${token}`, member.thumbprint), "certificate");
+  } finally {
+    await issuer.close();
+    environment.cleanup();
+  }
+
+  // The token made no contact and changed no contact.
+  expect(await contactOf(a1.book, "a2")).toEqual(invited("a2", a2.identity.identityKey));
+  expect(expectValue(await a1.book.read("a3"))).toBeNull();
+});
+
+test("IDN-33: one link gives both identity keys", async () => {
+  const a1 = await client("a1", "d1");
+  const a2 = await client("a2", "d2");
+
+  const link = expectValue(parseInviteLink((await createInviteLink(ORIGIN, a1.identity)).link));
+  expect(link.account).toBe("a1");
+  expect(link.identityKey).toBe(a1.identity.identityKey);
+
+  // `a2` pins `a1` from the link.
+  expect(expectValue(await a2.book.pin(link.account, link.identityKey, "invited"))).toEqual(
+    invited("a1", a1.identity.identityKey),
+  );
+
+  // `a1` pins `a2` from the acceptance of the redemption of `a2`.
+  const certificate = expectValue(await openAcceptance(link, "a2", await sealAcceptance(link, a2.identity)));
+  expect(certificate.account).toBe("a2");
+  expect(certificate.identityKey).toBe(a2.identity.identityKey);
+  expect(expectValue(await a1.book.pin(certificate.account, certificate.identityKey, "invited"))).toEqual(
+    invited("a2", a2.identity.identityKey),
+  );
+
+  // Each book holds the key of the other in the state `invited`, and each accepts the leaf of the other.
+  expect(await contactOf(a1.book, "a2")).toEqual(invited("a2", a2.identity.identityKey));
+  expect(await contactOf(a2.book, "a1")).toEqual(invited("a1", a1.identity.identityKey));
+  expect(expectValue(await checkMember(a1.book, a2.identity.certificate, await signatureKeyOf(a2.identity))).account).toBe("a2");
+  expect(expectValue(await checkMember(a2.book, a1.identity.certificate, await signatureKeyOf(a1.identity))).account).toBe("a1");
+
+  // An acceptance that is not for the redeemer pins nothing.
+  const other = await client("a3", "d3");
+  const third = expectValue(parseInviteLink((await createInviteLink(ORIGIN, a1.identity)).link));
+  const acceptance = await sealAcceptance(third, other.identity);
+  expectFailure(await openAcceptance(third, "a2", acceptance), "acceptance");
+  expect(expectValue(await a1.book.read("a3"))).toBeNull();
+  expect(expectValue(await other.book.read("a1"))).toBeNull();
+
+  // The contacts are in the encrypted storage: a second start of a book reads them.
+  const restarted = openContactBook(openSealedStore(a1.store, a1.key));
+  expect(await contactOf(restarted, "a2")).toEqual(invited("a2", a2.identity.identityKey));
+  expect(expectValue(await restarted.read("a1"))).toBeNull();
+});
+
+test("IDN-36: a pinned key changes only after a link or a confirmation", async () => {
+  const a1 = await client("a1", "d1");
+  const devices = await Promise.all([
+    client("a2", "d1"),
+    client("a2", "d2"),
+    client("a2", "d3"),
+    client("a2", "d4"),
+    client("a2", "d5"),
+  ]);
+  const [k0, k1, k2, k3, k4] = devices.map((device) => device.identity.identityKey);
+  if (k0 === undefined || k1 === undefined || k2 === undefined || k3 === undefined || k4 === undefined) {
+    throw new Error("The test has no five identity keys.");
+  }
+  expectValue(await a1.book.pin("a2", k0, "invited"));
+
+  // Five presentations of other keys keep the pinned key.
+  for (const key of [k1, k1, k2, k1, k2]) {
+    expect(expectValue(await a1.book.present("a2", key))).toEqual({
+      account: "a2",
+      identityKey: k0,
+      state: "changed",
+      presentedKey: key,
+    });
+  }
+  expect(await contactOf(a1.book, "a2")).toEqual({ account: "a2", identityKey: k0, state: "changed", presentedKey: k2 });
+
+  // An introduction replaces no key and lowers no state.
+  expect(expectValue(await a1.book.pin("a2", k3, "introduced"))).toEqual({
+    account: "a2",
+    identityKey: k0,
+    state: "changed",
+    presentedKey: k2,
+  });
+
+  // A confirmation pins the presented key.
+  expect(expectValue(await a1.book.verify("a2"))).toEqual({ account: "a2", identityKey: k2, state: "verified", presentedKey: null });
+
+  // An introduction lowers no state.
+  expect(expectValue(await a1.book.pin("a2", k0, "introduced"))).toEqual({
+    account: "a2",
+    identityKey: k2,
+    state: "verified",
+    presentedKey: null,
+  });
+
+  // The confirmed key stays through five presentations of another key. The contact keeps the state
+  // `changed` until the person confirms, also when the pinned key is presented again.
+  for (let round = 0; round < 5; round++) {
+    expectValue(await a1.book.present("a2", k4));
+  }
+  expect(expectValue(await a1.book.present("a2", k2))).toEqual({
+    account: "a2",
+    identityKey: k2,
+    state: "changed",
+    presentedKey: k4,
+  });
+  expect(expectValue(await a1.book.pin("a2", k0, "introduced"))).toEqual({
+    account: "a2",
+    identityKey: k2,
+    state: "changed",
+    presentedKey: k4,
+  });
+  expect(await contactOf(a1.book, "a2")).toEqual({ account: "a2", identityKey: k2, state: "changed", presentedKey: k4 });
+
+  // No state but `invited` and `introduced` is a pin.
+  for (const state of ["verified", "changed", "introduced ", "Invited", ""]) {
+    expectFailure(await a1.book.pin("a2", k0, state), "state");
+  }
+  expect((await contactOf(a1.book, "a2")).identityKey).toBe(k2);
+
+  // A new invite link replaces the pinned key and makes the contact `invited` again.
+  expect(expectValue(await a1.book.pin("a2", k4, "invited"))).toEqual(invited("a2", k4));
+  expect(await contactOf(a1.book, "a2")).toEqual(invited("a2", k4));
+
+  // A leaf of a key that was pinned before is refused and changes nothing of the pinned key.
+  const old = devices[0];
+  if (old === undefined) throw new Error("The test has no first device.");
+  expectFailure(await checkMember(a1.book, old.identity.certificate, await signatureKeyOf(old.identity)), "changed_key");
+  expect(await contactOf(a1.book, "a2")).toEqual({
+    account: "a2",
+    identityKey: k4,
+    state: "changed",
+    presentedKey: k0,
+  });
+
+  // An introduction of an account that is no contact is the one key that is pinned without a link.
+  expect(expectValue(await a1.book.pin("a3", k3, "introduced"))).toEqual({
+    account: "a3",
+    identityKey: k3,
+    state: "introduced",
+    presentedKey: null,
+  });
+  expect(expectValue(await a1.book.present("a4", k1))).toEqual({
+    account: "a4",
+    identityKey: k1,
+    state: "introduced",
+    presentedKey: null,
+  });
+});
+
+test("IDN-38: only a confirmation gives the state verified", async () => {
+  const a1 = await client("a1", "d1");
+  const a2 = await client("a2", "d2");
+  const a3 = await client("a3", "d3");
+  await trade(a1, a2);
+
+  // After the link the state is `invited`, and nothing but `verify` makes it `verified`.
+  expect((await contactOf(a1.book, "a2")).state).toBe("invited");
+  expectValue(await a1.book.present("a2", a2.identity.identityKey));
+  expectValue(await a1.book.pin("a2", a2.identity.identityKey, "introduced"));
+  expectValue(await checkMember(a1.book, a2.identity.certificate, await signatureKeyOf(a2.identity)));
+  expectFailure(await a1.book.pin("a2", a2.identity.identityKey, "verified"), "state");
+  expect((await contactOf(a1.book, "a2")).state).toBe("invited");
+
+  // The confirmation of the person sets `verified`.
+  expect(expectValue(await a1.book.verify("a2")).state).toBe("verified");
+  expect((await contactOf(a1.book, "a2")).state).toBe("verified");
+  expect(expectValue(await a1.book.verify("a2")).state).toBe("verified");
+
+  // An account that is no contact cannot be confirmed and is no member.
+  expectFailure(await a1.book.verify("a3"), "unknown_member");
+  const refused = expectFailure(
+    await checkMember(a1.book, a3.identity.certificate, await signatureKeyOf(a3.identity)),
+    "unknown_member",
+  );
+  expect(refused.message).toBe("The account is not a contact.");
+  expect(expectValue(await a1.book.read("a3"))).toBeNull();
+
+  // A stored value that is no contact is refused, and a storage that fails gives the kind `unknown`.
+  const corrupt = memoryStore();
+  const key = a1.key;
+  const sealed = openSealedStore(corrupt, key);
+  expectValue(await sealed.write("contact/a2", JSON.stringify({ account: "a2", identityKey: "k", state: "verified" })));
+  expectFailure(await openContactBook(sealed).read("a2"), "contact");
+  const failing = openContactBook(
+    openSealedStore(
+      {
+        ...memoryStore(),
+        read: async (): Promise<never> => {
+          throw new Error("The storage of the test fails.");
+        },
+      },
+      key,
+    ),
+  );
+  const read = await failing.read("a2");
+  expect(read.ok).toBe(false);
+  if (read.kind !== "unknown") throw new Error("The result is not an unknown outcome.");
+  expect(read.cause).toBe("The storage did not complete the operation.");
+});
