@@ -25,10 +25,10 @@
  * by the encrypted bytes, in base64url.
  *
  * `openAcceptance` decrypts an acceptance, reads the certificate in it and
- * compares its account with the account of the redemption. It gives no
- * certificate whose identity key is the identity key of the link: the caller
- * pins that key only through a channel that the person trusts (see
- * `contacts.ts`).
+ * compares its account with the account of the redemption. It compares
+ * nothing else: the identity key of the certificate may be another key than
+ * the identity key of the link, and the caller decides whether to pin it,
+ * through a channel that the person trusts (see `contacts.ts`).
  *
  * The module uses only the Web Crypto API and the text codecs of a browser.
  * It writes nothing to a log, and no failure names a secret, a key or an
