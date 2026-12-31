@@ -6,7 +6,7 @@
  * state `waiting` and sets the grant of the redeemer for the creator, so that
  * the creator can answer. The creator decides with `accepted` or `declined`:
  * `accepted` sets the grant of the creator for the redeemer, and `declined`
- * removes the grant that the redemption created and no other one.
+ * puts the grant of the redeemer for the creator back to its earlier state.
  *
  * ## The redemption key
  *
@@ -22,6 +22,13 @@
  * existence of the invite, the account of the invite, the hash of the key and
  * the state of the invite. An unknown invite and an expired invite give the
  * same answer.
+ *
+ * ## The earlier state of the grant
+ *
+ * The record of a redeemed invite keeps the state that the grant of the
+ * redeemer for the creator had before the redemption: `absent`, `granted`,
+ * `replied` or `revoked`. A decline puts the grant back to that state, and
+ * removes the grant if the state is `absent`.
  *
  * ## The lock of an invite
  *
@@ -65,6 +72,9 @@ const WAITING = "waiting";
 
 /** The state of a grant that lets a sender send messages to an account. */
 const GRANTED = "granted";
+
+/** The earlier state of a grant that did not exist. */
+const ABSENT = "absent";
 
 /** The bytes of a redemption key. */
 const KEY_BYTES = 32;
@@ -142,7 +152,7 @@ export function redemptionRoutes(
     const written = await grants.set(redeemer, invite.account, GRANTED);
     if (!written.ok) return problem(500, "Internal Server Error", "The gateway could not write the grant.");
 
-    const waiting: InviteRecord = { ...invite, state: WAITING, redeemer, acceptance, grantCreated: !before.ok };
+    const waiting: InviteRecord = { ...invite, state: WAITING, redeemer, acceptance, grantBefore: before.ok ? before.value : ABSENT };
     const saved = await store.save(waiting);
     if (!saved.ok) {
       // The invite stays as it was, so the grant that this redemption wrote goes back.
@@ -183,12 +193,11 @@ export function redemptionRoutes(
         return problem(500, "Internal Server Error", "The gateway could not store the decision.");
       }
     } else {
-      // Only the grant that the redemption created is removed: a grant that
-      // the redeemer had before the redemption stays.
-      if (invite.grantCreated === true) {
-        const removed = await grants.remove(redeemer, creator);
-        if (!removed.ok) return problem(500, "Internal Server Error", "The gateway could not remove the grant.");
-      }
+      // The grant of the redeemer for the creator goes back to its earlier state.
+      const earlier = invite.grantBefore ?? ABSENT;
+      const restored =
+        earlier === ABSENT ? await grants.remove(redeemer, creator) : await grants.set(redeemer, creator, earlier);
+      if (!restored.ok) return problem(500, "Internal Server Error", "The gateway could not restore the grant.");
       const saved = await store.save({ ...invite, state: decision });
       if (!saved.ok) {
         if (saved.kind === "failure" && saved.reason === "not_found") return notFound();

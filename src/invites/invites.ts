@@ -47,14 +47,14 @@ export interface InviteRecord {
   redeemer: string | null;
   acceptance: string | null;
   /**
-   * Whether the redemption created the grant of the redeemer for the creator.
+   * The state of the grant of the redeemer for the creator before the
+   * redemption: `absent`, `granted`, `replied` or `revoked`.
    *
-   * The member belongs to a record that a redemption wrote: it is `true` when
-   * the redeemer had no grant for the creator before the redemption, so that a
-   * decline removes that grant and no other one. A record without the member
-   * is a record that no redemption wrote.
+   * The member belongs to a record that a redemption wrote, so that a decline
+   * puts that grant back to its earlier state. A record without the member is
+   * a record that no redemption wrote.
    */
-  grantCreated?: boolean;
+  grantBefore?: string;
 }
 
 export interface InviteStore {
@@ -70,6 +70,9 @@ const RECORD_KIND = "invite";
 
 /** The states of an invite (table 1 of the specification of identity). */
 const STATES = new Set(["open", "waiting", "accepted", "declined"]);
+
+/** The states of the grant of the redeemer for the creator that a record may keep. */
+const GRANT_STATES = new Set(["absent", "granted", "replied", "revoked"]);
 
 /** The state of an invite that waits for a redemption. */
 const OPEN = "open";
@@ -363,25 +366,26 @@ function parseInvite(value: string): InviteRecord | null {
     return null;
   }
   if (!isRecord(parsed)) return null;
-  const { id, account, keyHash, state, expiresAt, redeemer, acceptance, grantCreated } = parsed;
+  const { id, account, keyHash, state, expiresAt, redeemer, acceptance, grantBefore } = parsed;
   if (typeof id !== "string" || typeof account !== "string" || typeof keyHash !== "string") return null;
   if (typeof state !== "string" || typeof expiresAt !== "number") return null;
   if (redeemer !== null && typeof redeemer !== "string") return null;
   if (acceptance !== null && typeof acceptance !== "string") return null;
-  if (grantCreated !== undefined && typeof grantCreated !== "boolean") return null;
+  if (grantBefore !== undefined && (typeof grantBefore !== "string" || !GRANT_STATES.has(grantBefore))) return null;
   const record: InviteRecord = { id, account, keyHash, state, expiresAt, redeemer, acceptance };
-  if (grantCreated !== undefined) record.grantCreated = grantCreated;
+  if (grantBefore !== undefined) record.grantBefore = grantBefore;
   return isInvite(record) ? record : null;
 }
 
-/** Tells whether a record can be stored: its identifier, its account, its hash, its state and its expiry are valid. */
+/** Tells whether a record can be stored: its identifier, its account, its hash, its state, its expiry and its earlier grant are valid. */
 function isInvite(record: InviteRecord): boolean {
   return (
     isBase64Url(record.id, ID_BYTES) &&
     record.account !== "" &&
     isBase64Url(record.keyHash, KEY_HASH_BYTES) &&
     STATES.has(record.state) &&
-    Number.isSafeInteger(record.expiresAt)
+    Number.isSafeInteger(record.expiresAt) &&
+    (record.grantBefore === undefined || GRANT_STATES.has(record.grantBefore))
   );
 }
 

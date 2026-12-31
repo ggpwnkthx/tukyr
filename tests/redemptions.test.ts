@@ -487,13 +487,13 @@ test("IDN-31: a declined redemption leaves no grant", async () => {
   expect(await inviteOf("a1", invite.id)).toMatchObject({ state: "declined", redeemer: "a2" });
   expect((await decide(invite.id, "a1", "declined")).status).toBe(409);
 
-  // A grant that the redeemer had before the redemption stays.
+  // A grant that the redeemer had before the redemption is put back to its earlier state.
   expect((await grants.set("a3", "a1", "replied")).ok).toBe(true);
   const kept = await createInvite("a1");
   expect((await redeem(kept, "a3")).status).toBe(200);
   expect(await stateOf(grants, "a3", "a1")).toBe("granted");
   expect((await decide(kept.id, "a1", "declined")).status).toBe(200);
-  expect(await stateOf(grants, "a3", "a1")).toBe("granted");
+  expect(await stateOf(grants, "a3", "a1")).toBe("replied");
   expect(await stateOf(grants, "a1", "a3")).toBeNull();
   expect(await inviteOf("a1", kept.id)).toMatchObject({ state: "declined", redeemer: "a3" });
 });
