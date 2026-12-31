@@ -23,7 +23,7 @@ This guide does not include:
 
 - the installation of authentik and the flows of its users. The documentation of authentik has them.
 - the checks of the exchange. `docs/specs/gateway/gateway.md` has them: GTW-43 to GTW-84.
-- the sign-in of the web app. `docs/specs/web-app/web-app.md` has it: WEB-7 to WEB-51.
+- the sign-in of the web app. `docs/specs/web-app/web-app.md` has it: WEB-7 to WEB-58.
 
 ## 2. What the gateway expects from the issuer
 
@@ -214,6 +214,8 @@ The settings of the exchange:
 - `PUBLIC_ORIGIN` is necessary when `TOKEN_EXCHANGE_ISSUERS` is set: it is the issuer of the minted tokens and the address of the `htu` claim of the proofs.
   The gateway does not start without it, and it must not be a listed issuer.
   `OIDC_SCOPE` must not be `device_registration`.
+
+The sign-in of the web app must finish in the browser that started it, within ten minutes: the callback of another browser is refused with `Invalid state`.
 
 With one public provider for everything, the environment has one entry in `TOKEN_EXCHANGE_ISSUERS`, `OIDC_ISSUER` and `OIDC_AUDIENCE` name that provider, and `OIDC_CLIENT_SECRET_FILE` is absent.
 

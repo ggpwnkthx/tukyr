@@ -25,7 +25,7 @@ This specification does not include:
 - the registration of a device. Push notifications has it: PSH-1 to PSH-16 and PSH-53.
 - the groups, the commits and the application messages. Groups has them: GRP-1 to GRP-35.
 - the publish request, the queue and the receipts. Messaging has them: MSG-1 to MSG-47.
-- the sign-in of the web app. Web app has it: WEB-7 to WEB-51.
+- the sign-in of the web app. Web app has it: WEB-7 to WEB-58.
 
 ## 3. Terms
 
