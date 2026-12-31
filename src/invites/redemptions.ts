@@ -7,6 +7,8 @@
  * the creator can answer. The creator decides with `accepted` or `declined`:
  * `accepted` sets the grant of the creator for the redeemer, and `declined`
  * puts the grant of the redeemer for the creator back to its earlier state.
+ * A redemption keeps the invite for at least seven days, so that the creator
+ * has time to decide.
  *
  * ## The redemption key
  *
@@ -77,6 +79,9 @@ const WINDOW_SECONDS = 60;
 
 /** The largest number of characters of an acceptance. */
 const MAX_ACCEPTANCE_CHARACTERS = 4096;
+
+/** The seconds that an invite stays after a redemption, at the least: 7 days. */
+const KEEP_SECONDS = 604800;
 
 /** The number of times that a request reads an invite whose accounts changed while it waited for the lock of the pair. */
 const LOCK_ATTEMPTS = 3;
@@ -195,6 +200,8 @@ export function redemptionRoutes(
       redeemer,
       acceptance,
       grantBefore: earlier,
+      // The invite stays at least seven days after its redemption, so that the creator has time to decide.
+      expiresAt: Math.max(invite.expiresAt, clock.now() + KEEP_SECONDS),
     };
     const saved = await store.save(waiting);
     if (!saved.ok) {

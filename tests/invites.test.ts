@@ -1,7 +1,7 @@
 /**
  * The invites at the gateway: the token of a request, the default expiry, the
- * longest expiry, the limit of open invites, the reading of an account and the
- * removal of an invite.
+ * longest expiry, the limit of open invites, the reading of an account, the
+ * removal of an invite and the time that a redemption leaves for the decision.
  */
 
 import { afterEach, beforeEach, expect, test } from "bun:test";
@@ -15,6 +15,8 @@ import type { Clock } from "../src/clock.ts";
 import { loadConfig, type Config } from "../src/config.ts";
 import { createRouter, type Router } from "../src/http/router.ts";
 import { inviteRoutes, openInviteStore, type InviteRecord, type InviteStore } from "../src/invites/invites.ts";
+import { redemptionRoutes } from "../src/invites/redemptions.ts";
+import { openGrantStore, type GrantStore } from "../src/messaging/grants.ts";
 import type { Outcome } from "../src/result.ts";
 import { openRecordStore, type RecordStore } from "../src/store/records.ts";
 import { createTestEnv, TEST_DATA_KEY, type TestEnv } from "./fixtures/env.ts";
@@ -36,6 +38,15 @@ const MAX_EXPIRY_SECONDS = 2592000;
 /** The base64url of 32 bytes: the hash of a redemption key. */
 const KEY_HASH = Buffer.alloc(32, 7).toString("base64url");
 
+/** The base64url of 32 bytes: the redemption key of the test of a late redemption. */
+const KEY = Buffer.alloc(32, 3).toString("base64url");
+
+/** The text of the acceptance of the test of a late redemption. */
+const ACCEPTANCE = "YWNjZXB0YW5jZQ";
+
+/** The seconds that an invite stays after a redemption, at the least: 7 days. */
+const KEEP_SECONDS = 604800;
+
 /** An entry of the answer of the list of the invites of an account. */
 interface InviteEntry {
   id: string;
@@ -43,6 +54,7 @@ interface InviteEntry {
   expires_at: number;
   redeemer: string | null;
   acceptance: string | null;
+  account?: string;
 }
 
 let now: number;
@@ -58,6 +70,7 @@ let dataDir: string;
 let dataKey: CryptoKey;
 let records: RecordStore;
 let store: InviteStore;
+let grants: GrantStore;
 let router: Router;
 
 beforeEach(async () => {
@@ -82,9 +95,12 @@ beforeEach(async () => {
   ]);
   records = opened(await openRecordStore(dataDir, dataKey));
   store = openInviteStore(records, clock);
+  grants = openGrantStore(records);
   router = createRouter();
   // The routes take the check of the gateway: the token check that demands a proof of possession.
-  inviteRoutes(router, store, createBoundTokenCheck(check, clock), clock);
+  const bound = createBoundTokenCheck(check, clock);
+  inviteRoutes(router, store, bound, clock);
+  redemptionRoutes(router, store, grants, bound, clock);
 });
 
 afterEach(async () => {
@@ -105,6 +121,12 @@ let identifiers = 0;
 function id(): string {
   identifiers += 1;
   return Buffer.alloc(16, identifiers).toString("base64url");
+}
+
+/** The base64url of the SHA-256 hash of the UTF-8 bytes of a text. */
+async function hashOf(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Buffer.from(digest).toString("base64url");
 }
 
 /** The body of a request that creates an invite with a new identifier. */
@@ -357,4 +379,46 @@ test("IDN-18: a removed invite is absent", async () => {
   expect((await remove("a1", shortId)).status).toBe(404);
   expect((await remove("a1", keptId)).status).toBe(204);
   expect(opened(await records.list("invite"))).toEqual([]);
+});
+
+test("IDN-39: a late redemption leaves time for the decision", async () => {
+  // An invite that expires in one minute, redeemed 60 seconds before its expiry.
+  const inviteId = id();
+  const created = await create("a1", { id: inviteId, key_hash: await hashOf(KEY), expires_in: 60 });
+  expect(created.status).toBe(201);
+  expect(((await created.json()) as InviteEntry).expires_at).toBe(NOW + 60);
+
+  const redeemed = await router.handle(
+    await tokenRequest("POST", `${INVITES_URL}/${inviteId}/redemption`, "a2", { key: KEY, acceptance: ACCEPTANCE }),
+  );
+  expect(redeemed.status).toBe(200);
+  const entry = (await redeemed.json()) as InviteEntry;
+  expect(entry.state).toBe("waiting");
+  // The invite stays 604800 seconds after the redemption.
+  expect(entry.expires_at).toBe(NOW + KEEP_SECONDS);
+  expect(await recordOf(inviteId)).toMatchObject({ state: "waiting", expiresAt: NOW + KEEP_SECONDS });
+
+  // An invite whose expiry is further away than that keeps its expiry.
+  const long = await create("a1", { key_hash: await hashOf(KEY), expires_in: MAX_EXPIRY_SECONDS });
+  const longId = ((await long.json()) as InviteEntry).id;
+  const late = await router.handle(
+    await tokenRequest("POST", `${INVITES_URL}/${longId}/redemption`, "a2", { key: KEY, acceptance: ACCEPTANCE }),
+  );
+  expect(late.status).toBe(200);
+  expect(((await late.json()) as InviteEntry).expires_at).toBe(NOW + MAX_EXPIRY_SECONDS);
+
+  // The creator accepts six days later, when the invite would have expired without the redemption.
+  now = NOW + 6 * 86400;
+  expect((await invitesOf("a1")).map((listed) => listed.id).sort()).toEqual([inviteId, longId].sort());
+  const accepted = await router.handle(
+    await tokenRequest("PUT", `${INVITES_URL}/${inviteId}/decision`, "a1", { decision: "accepted" }),
+  );
+  expect(accepted.status).toBe(200);
+  expect(await accepted.json()).toEqual({
+    id: inviteId,
+    state: "accepted",
+    expires_at: NOW + KEEP_SECONDS,
+    redeemer: "a2",
+    acceptance: ACCEPTANCE,
+  });
 });
