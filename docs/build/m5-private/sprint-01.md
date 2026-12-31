@@ -3,7 +3,7 @@
 Milestone: M5 private messages
 Sprint: M5-S1
 Depends on: M4-S1
-Requirements: IDN 1-3, 5-11, 13-34, 36-38; LIB 2; PSH 54
+Requirements: IDN 1-3, 5-11, 13-34, 36-39; LIB 2; PSH 54
 Specifications: docs/specs/identity/identity.md, docs/specs/client/client-library.md, docs/specs/push/push.md
 Tasks: 8
 New dependencies: none
@@ -173,7 +173,7 @@ Expected: `4 pass`, `0 fail`; exit code 0.
 
 - Size: medium
 - Depends on: none
-- Implements: IDN-13, IDN-14, IDN-15, IDN-16, IDN-17, IDN-18
+- Implements: IDN-13, IDN-14, IDN-15, IDN-16, IDN-17, IDN-18, IDN-39
 - Read: docs/specs/identity/identity.md section 4.4 "The states of an invite"
 - Files: create `src/invites/invites.ts`; change `src/gateway.ts`; create `tests/invites.test.ts`
 - Gives:
@@ -204,6 +204,7 @@ Expected: `4 pass`, `0 fail`; exit code 0.
 | `IDN-15: an expiry of more than 30 days gets 400` | same | The values `2592000` and `2592001` give status `201` and status `400`. |
 | `IDN-16: the twenty-first open invite gets 429` | same | After 20 invites the next one gives status `429`, and after one `DELETE` it gives status `201`. |
 | `IDN-17: an account reads only its own invites` | same | `a1` with two invites and `a2` with one invite read `2` and `1` entries. |
+| `IDN-39: a late redemption leaves time for the decision` | same | An invite that `a2` redeems 60 seconds before its expiry has `expires_at` equal to `604800` seconds after the redemption. |
 | `IDN-18: a removed invite is absent` | same | `DELETE` gives status `204`, a second `DELETE` gives `404`, and a `DELETE` by `a2` of an invite of `a1` gives `404`. |
 
 **Acceptance**
@@ -213,7 +214,7 @@ bun test tests/invites.test.ts
 bun run check
 ```
 
-Expected: `6 pass`, `0 fail`; exit code 0.
+Expected: `7 pass`, `0 fail`; exit code 0.
 
 **Done when**
 - [ ] The module has no field for an invite secret.
@@ -242,7 +243,7 @@ Expected: `6 pass`, `0 fail`; exit code 0.
 4. Answer `problem(400, "Invalid redemption", "The invite belongs to this account.")`, `problem(403, "Forbidden", "The redemption key is not valid.")` and `problem(409, "Conflict", "The invite is used.")` for the others.
 5. Hold one lock for each invite during the check and the write. An accepted redemption sets the state `waiting`, the redeemer and the acceptance, and sets the grant of the redeemer for the creator.
 6. `PUT /v1/invites/{invite}/decision` of the creator takes `accepted` or `declined` for the state `waiting`. Answer another state with `problem(409, "Conflict", "The invite waits for no decision.")`.
-7. `accepted` sets the grant of the creator for the redeemer. `declined` removes the grant of the redeemer only if the redemption created it.
+7. `accepted` sets the grant of the creator for the redeemer. `declined` puts the grant of the redeemer back to its state before the redemption, unless another invite between the two accounts is `waiting` or `accepted`.
 8. If a grant is not written, answer status 500 and keep the earlier state of the invite.
 
 **Tests**
@@ -440,7 +441,7 @@ bun run check
 bun test tests/keypackages-mls.test.ts tests/client-store.test.ts tests/client-identity.test.ts tests/invites.test.ts tests/redemptions.test.ts tests/client-invites.test.ts tests/client-contacts.test.ts tests/demo-m5-s1.test.ts
 ```
 
-Expected: exit code 0; `40 pass`, `0 fail`.
+Expected: exit code 0; `41 pass`, `0 fail`.
 
 ## Demonstration
 

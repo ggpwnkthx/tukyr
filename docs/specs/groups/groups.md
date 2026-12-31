@@ -27,7 +27,7 @@ This specification does not include:
 - the configuration, the logs and the answers of the gateway. Gateway has them: GTW-1 to GTW-42.
 - the steps of MLS on a device. No specification includes them.
 - the export of the keys of old epochs between members. No specification includes it.
-- the verification of the members of a group between two persons. Identity and invites has it: IDN-1 to IDN-38.
+- the verification of the members of a group between two persons. Identity and invites has it: IDN-1 to IDN-39.
 - the members, the roles and the ratchet tree of a chat. Group chats has them: CHT-1 to CHT-28.
 
 ## 3. Terms

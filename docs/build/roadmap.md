@@ -26,10 +26,10 @@ How to read a sprint entry:
 | M3-S1 | Push delivery | 38 |
 | M3-S2 | Web application | 42 |
 | M4-S1 | Token exchange and bound sign-in | 64 |
-| M5-S1 | Identity keys and invite links | 37 |
+| M5-S1 | Identity keys and invite links | 38 |
 | M5-S2 | Private conversations | 36 |
 | M6-S1 | Group chats | 29 |
-| Total | 10 sprints | 412 |
+| Total | 10 sprints | 413 |
 
 ## M1 gateway
 
@@ -177,7 +177,7 @@ Expected result: `message request from a2`, `a2 received: hello from a1`, `a1 re
 ### M5-S1 Identity keys and invite links
 
 - Goal: Two persons trade an invite link, and the library refuses a member that only the gateway vouches for.
-- Requirements: IDN 1-3, 5-11, 13-34, 36-38; LIB 2; PSH 54
+- Requirements: IDN 1-3, 5-11, 13-34, 36-39; LIB 2; PSH 54
 - Specifications: docs/specs/identity/identity.md, docs/specs/client/client-library.md, docs/specs/push/push.md
 - Depends on: M4-S1
 - Deliveries:
