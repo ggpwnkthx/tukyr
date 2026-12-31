@@ -34,6 +34,19 @@
  * the plan. The reason `rejected` ends the retries at once (PSH-26), and so
  * does every other result that this module does not know.
  *
+ * The retries end as well when the message is expired (MSG-30): the first
+ * attempt is always sent, and a later attempt is sent only when the seconds
+ * that the waits asked for so far and the next wait together stay below
+ * `options.ttlSeconds`, the seconds until the message expires at the first
+ * attempt. A wait that would reach or pass that value is not made, and the
+ * function gives the last answer. A retry that would come after a
+ * `Retry-After` of a day is neither waited for nor sent.
+ *
+ * Each attempt after the first gets a copy of the options whose `ttlSeconds`
+ * is `options.ttlSeconds` less the seconds that the waits asked for, so that
+ * the `TTL` header of a retry holds the seconds that are left (PSH-43). The
+ * object of the caller is not changed.
+ *
  * `sendWithRetries` calls the sender once for each attempt, so the sender runs
  * its check of the endpoint again before each request. A sender that gives a
  * failure or an unknown, or that throws, gave no answer of a provider: the
@@ -148,6 +161,12 @@ export function createRetryPlan(): RetryPlan {
  * `Retry-After` header. The reason `rejected` ends the retries after the
  * first answer.
  *
+ * The retries end when the next wait would reach or pass `options.ttlSeconds`:
+ * the function waits no longer and sends no further request, and it gives the
+ * last answer. The first attempt is always sent. Every attempt after the first
+ * gets a copy of `options` whose `ttlSeconds` is `options.ttlSeconds` less the
+ * seconds that the waits asked for, and `options` itself is not changed.
+ *
  * The reason `unregistered` removes the device from `stores.devices` and its
  * pending events from `stores.records`, when the stored record still holds
  * the token of `device`. A store that fails ends the function with that
@@ -167,10 +186,13 @@ export async function sendWithRetries(
 ): Promise<Outcome<PushResult>> {
   const delays = [...plan.delays];
   let retries = 0;
+  // The seconds that the waits of this push notification asked for, and the options of the next request.
+  let waited = 0;
+  let next = options;
   try {
     for (;;) {
       // The sender checks the endpoint again before each request, so every attempt runs that check.
-      const answer = await sendOnce(sender, device, payload, options);
+      const answer = await sendOnce(sender, device, payload, next);
 
       const retryable = answer.result === "unknown" || answer.reason === "error" || answer.reason === "rate_limited";
       if (!retryable) {
@@ -182,9 +204,15 @@ export async function sendWithRetries(
 
       const delay = delays[retries];
       if (delay === undefined) return success(answer);
+      // The message is expired when the next wait is over: the function gives the last answer without a wait and without a request (MSG-30).
+      const wait = waitOf(answer, delay);
+      if (waited + wait >= options.ttlSeconds) return success(answer);
       retries += 1;
       plan.attempt = retries;
-      await sleep(waitOf(answer, delay));
+      await sleep(wait);
+      waited += wait;
+      // A copy of the options of the caller: the request carries the seconds that are left (PSH-43).
+      next = { ...options, ttlSeconds: options.ttlSeconds - waited };
     }
   } finally {
     // A second push notification starts again at the first delay.
