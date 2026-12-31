@@ -114,24 +114,24 @@ export async function verifyProof(
   const read = readProofHeader(proof);
   if (!read.ok) return read;
   const { headerPart, payloadPart, signaturePart, header } = read.value;
-  if (header.alg !== ALGORITHM) return refused("algorithm");
+  if (header.alg !== ALGORITHM) return proofFailure("algorithm");
 
   // The gateway knows the key of the member only by its thumbprint, so it
   // takes the key from the header and checks that the thumbprint is the `jkt`.
   const jwk = isRecord(header.jwk) ? header.jwk : null;
   const x = jwk?.x;
   if (jwk === null || jwk.kty !== "OKP" || jwk.crv !== "Ed25519" || typeof x !== "string") {
-    return refused("signature");
+    return proofFailure("signature");
   }
   const keyBytes = decodeBytes(x);
-  if (keyBytes === null || keyBytes.length !== KEY_LENGTH_BYTES) return refused("signature");
+  if (keyBytes === null || keyBytes.length !== KEY_LENGTH_BYTES) return proofFailure("signature");
   // The thumbprint of RFC 7638: the SHA-256 hash of the JSON object of the
   // required members of the key, in lexicographic order and without whitespace.
   const thumbprint = await sha256(JSON.stringify({ crv: "Ed25519", kty: "OKP", x }));
-  if (thumbprint !== claims.jkt) return refused("signature");
+  if (thumbprint !== claims.jkt) return proofFailure("signature");
 
   const signature = decodeBytes(signaturePart);
-  if (signature === null) return refused("malformed");
+  if (signature === null) return proofFailure("malformed");
 
   const signed = encoder.encode(`${headerPart}.${payloadPart}`);
   let verified = false;
@@ -149,11 +149,11 @@ export async function verifyProof(
   } catch {
     // The key or the signature is not a value that the algorithm accepts.
   }
-  if (!verified) return refused("signature");
+  if (!verified) return proofFailure("signature");
 
   // The payload is read only now, after the signature is checked.
   const payload = decodePart(payloadPart);
-  if (payload === null) return refused("malformed");
+  if (payload === null) return proofFailure("malformed");
 
   return checkProofClaims(payload, request, clock, used);
 }
@@ -180,19 +180,19 @@ export interface ProofHeader {
  */
 export function readProofHeader(proof: string): Outcome<ProofHeader> {
   const parts = proof.split(".");
-  if (parts.length !== 3) return refused("malformed");
+  if (parts.length !== 3) return proofFailure("malformed");
   const headerPart = parts[0];
   const payloadPart = parts[1];
   const signaturePart = parts[2];
   if (headerPart === undefined || payloadPart === undefined || signaturePart === undefined) {
-    return refused("malformed");
+    return proofFailure("malformed");
   }
 
   const header = decodePart(headerPart);
-  if (header === null) return refused("malformed");
+  if (header === null) return proofFailure("malformed");
   // An extension of the header that the gateway must understand is not supported.
-  if (header.crit !== undefined) return refused("malformed");
-  if (header.typ !== PROOF_TYPE) return refused("type");
+  if (header.crit !== undefined) return proofFailure("malformed");
+  if (header.typ !== PROOF_TYPE) return proofFailure("type");
 
   return success({ headerPart, payloadPart, signaturePart, header });
 }
@@ -224,17 +224,17 @@ export async function checkProofClaims(
     !isWholeSeconds(iat) ||
     jti === ""
   ) {
-    return refused("claims");
+    return proofFailure("claims");
   }
 
   const now = clock.now();
-  if (htm !== request.method) return refused("claims");
-  if (htu !== targetOf(request)) return refused("claims");
-  if (iat > now || now - iat > WINDOW_SECONDS) return refused("claims");
+  if (htm !== request.method) return proofFailure("claims");
+  if (htu !== targetOf(request)) return proofFailure("claims");
+  if (iat > now || now - iat > WINDOW_SECONDS) return proofFailure("claims");
 
   const token = tokenOf(request);
-  if (token === null) return refused("claims");
-  if (ath !== (await sha256(token))) return refused("claims");
+  if (token === null) return proofFailure("claims");
+  if (ath !== (await sha256(token))) return proofFailure("claims");
 
   // The search and the entry happen without an interruption between them, so
   // that two requests with the same `jti` at the same moment cannot both pass.
@@ -248,7 +248,7 @@ export async function checkProofClaims(
     }
     if (record === null ? entry === jti : record[2] === jti) replay = true;
   }
-  if (replay) return refused("replay");
+  if (replay) return proofFailure("replay");
   used.add(`${now}:${jti}`);
 
   return success({ htm, htu, iat, jti, ath });
@@ -267,7 +267,7 @@ export function createProofCheck(check: TokenCheck, clock: Clock): ProofCheck {
   const used = new Set<string>();
   return async (request: Request): Promise<Outcome<void>> => {
     const proof = request.headers.get("dpop");
-    if (proof === null || proof.trim() === "") return refused("missing");
+    if (proof === null || proof.trim() === "") return proofFailure("missing");
     const claims = await check(request);
     if (!claims.ok) return claims;
     const verified = await verifyProof(proof, request, claims.value, clock, used);
@@ -276,8 +276,8 @@ export function createProofCheck(check: TokenCheck, clock: Clock): ProofCheck {
   };
 }
 
-/** The failure of a reason of `MESSAGES`. */
-function refused(reason: keyof typeof MESSAGES): Failure {
+/** The failure of a reason of `MESSAGES`, which every proof of possession gives for the same reason. */
+export function proofFailure(reason: keyof typeof MESSAGES): Failure {
   return failure(reason, MESSAGES[reason]);
 }
 
