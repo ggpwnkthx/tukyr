@@ -1,0 +1,528 @@
+# M5-S2 Private conversations
+
+Milestone: M5 private messages
+Sprint: M5-S2
+Depends on: M5-S1
+Requirements: IDN 4, 12, 35; LIB 1, 3-24, 26-34
+Specifications: docs/specs/identity/identity.md, docs/specs/client/client-library.md
+Tasks: 9
+New dependencies: ts-mls (group encryption of RFC 9420 in the exact version 2.0.0)
+
+## Goal
+
+Two applications exchange encrypted text messages through the client library.
+A person accepts a message request, blocks an account and sets a timer.
+The gateway holds no text of a message.
+
+## Prerequisites
+
+Sprint M5-S1 must be complete.
+
+```sh
+bun run check
+```
+
+Expected: exit code 0.
+
+## Deliveries
+
+- D1: The library gets a token, registers its device and holds a session (M5-S2-T01, M5-S2-T02)
+- D2: Two members exchange a message with keys that the gateway does not hold (M5-S2-T03, M5-S2-T04)
+- D3: Each message arrives one time after a fault, a retry or a restart (M5-S2-T05, M5-S2-T06)
+- D4: A person decides about a message request and blocks an account (M5-S2-T07)
+- D5: A message disappears after its timer, and the script shows the sprint (M5-S2-T08, M5-S2-T09)
+
+## Tasks
+
+### M5-S2-T01 Get connection tokens and register the device
+
+- Size: medium
+- Depends on: M5-S1-T03
+- Implements: LIB-5, LIB-6
+- Read: docs/specs/client/client-library.md section 4.1 "The role of the client library"
+- Files: create `src/client/token.ts`; create `tests/client-token.test.ts`
+- Gives:
+  - `TokenSource` in `src/client/token.ts`: `interface TokenSource { origin: string; pair(): Promise<{ accessToken: string; idToken: string; boundKeys: CryptoKeyPair }> }`
+  - `ConnectionTokens` in `src/client/token.ts`: `interface ConnectionTokens { current(): Promise<Outcome<{ token: string; expiresAt: number }>>; proof(method: string, url: string, token: string): Promise<string> }`
+  - `openConnectionTokens` in `src/client/token.ts`: `openConnectionTokens(source: TokenSource, identity: Identity, clock: Clock): ConnectionTokens`
+  - `ensureDevice` in `src/client/token.ts`: `ensureDevice(source: TokenSource, identity: Identity, keyPackages: object[], clock: Clock): Promise<Outcome<void>>`
+- Uses:
+  - `Identity` in `src/client/identity.ts`: `interface Identity { account: string; deviceId: string; identityKey: string; signatureKeys: CryptoKeyPair; certificate: string; sign(bytes: Uint8Array): Promise<string> }` (M5-S1-T03)
+  - `unknown` in `src/result.ts`: `unknown(cause: string): Unknown` (M1-S1-T01)
+
+**Goal.** The library changes the token pair of the application into a connection token. A new device registers itself before its first session.
+
+**Steps**
+1. Create `src/client/token.ts`. `openConnectionTokens` sends the token pair and the two proofs to `POST /v1/token` and keeps the answer in memory only.
+2. The binding proof uses `boundKeys`, and the signature proof uses the signature key of `Identity`. Each request gets a new `jti`.
+3. `ensureDevice` asks for a registration token with the purpose `device_registration` and registers the device with the platform `none` and its key packages.
+4. If the exchange answers 401 or 403, give `failure("refused", "The gateway refused the token pair.")`. If it answers 429, give `failure("rate_limited", "The gateway limits the token exchange.")`.
+5. For a network fault or a status of 500 or more, give the kind `unknown` with the cause "The gateway did not answer the token request.".
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `LIB-5: a token pair gives a connection token` | `tests/client-token.test.ts` | The test gateway accepts the token of `current` at a route, and a second call in its lifetime sends `0` new requests. |
+| `LIB-6: a new device registers itself` | same | After `ensureDevice` the gateway holds `d1` for `a1`, and `current` then gives a token. |
+| `LIB-5: a refused token pair is a failure` | same | The status `401` gives the failure `refused`, and a closed port gives the kind `unknown`. |
+
+**Acceptance**
+
+```sh
+bun test tests/client-token.test.ts
+bun run check
+```
+
+Expected: `3 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] No token is in the storage and in no message of a failure.
+
+### M5-S2-T02 Hold one session and restore it
+
+- Size: medium
+- Depends on: M5-S2-T01
+- Implements: LIB-7, LIB-8
+- Read: docs/specs/client/client-library.md section 4.1 "The role of the client library"
+- Files: create `src/client/connection.ts`; create `tests/client-connection.test.ts`
+- Gives:
+  - `Connection` in `src/client/connection.ts`: `interface Connection { send(frame: object): Promise<Outcome<object>>; onFrame(handler: (frame: object) => Promise<void>): void; close(): void }`
+  - `openConnection` in `src/client/connection.ts`: `openConnection(tokens: ConnectionTokens, identity: Identity, clock: Clock, connect: (url: string) => WebSocket): Connection`
+- Uses:
+  - `ConnectionTokens` in `src/client/token.ts`: `interface ConnectionTokens { current(): Promise<Outcome<{ token: string; expiresAt: number }>>; proof(method: string, url: string, token: string): Promise<string> }` (M5-S2-T01)
+  - `Identity` in `src/client/identity.ts`: `interface Identity { account: string; deviceId: string; identityKey: string; signatureKeys: CryptoKeyPair; certificate: string; sign(bytes: Uint8Array): Promise<string> }` (M5-S1-T03)
+  - `unknown` in `src/result.ts`: `unknown(cause: string): Unknown` (M1-S1-T01)
+
+**Goal.** The library holds one session, renews its token and connects again after a fault.
+
+**Steps**
+1. Create `src/client/connection.ts`. `openConnection` opens `/v1/connect` and sends an `authenticate` frame with a token and a new proof.
+2. Send a new `authenticate` frame when 60 seconds or less remain before the expiry of the token.
+3. After a closed session wait 1 second, and double the delay to a maximum of 60 seconds. Set the delay to 1 second after a session stays open for 60 seconds.
+4. After the close code 4403 do not connect again, and give `failure("forbidden", "The gateway refused the device or the account.")` to each open `send`.
+5. `send` gives the answer frame with the same request identifier. If the session closes first, give the kind `unknown` with the cause "The session closed before the answer.".
+6. Answer each `heartbeat` frame.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `LIB-7: the token is renewed before its expiry` | `tests/client-connection.test.ts` | With a token of 300 seconds, the library sends a second `authenticate` frame at `240` seconds. |
+| `LIB-8: the delay doubles up to 60 seconds` | same | Eight closed sessions give the delays `1, 2, 4, 8, 16, 32, 60, 60`. |
+| `LIB-8: a refused device does not connect again` | same | After the code `4403` the count of new connections is `0`. |
+| `LIB-7: an open request is not known after a fault` | same | A session that closes before the answer gives the kind `unknown`. |
+
+**Acceptance**
+
+```sh
+bun test tests/client-connection.test.ts
+bun run check
+```
+
+Expected: `4 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] The module reads the time only from the clock of its caller.
+
+### M5-S2-T03 Add the group engine over the protocol package
+
+- Size: medium
+- Depends on: M5-S1-T07
+- Implements: IDN-4, IDN-12, LIB-1, LIB-4
+- Read: docs/specs/identity/identity.md section 4.2 "The device certificate"; docs/specs/client/client-library.md section 4.2 "What the gateway can see"
+- Files: create `src/client/mls.ts`; change `package.json`; change `bun.lock`; create `tests/client-mls.test.ts`
+- Gives:
+  - `GroupState` in `src/client/mls.ts`: `interface GroupState { groupId: string; epoch: number; bytes: string; accounts: string[]; leaves: string[] }`
+  - `CommitRule` in `src/client/mls.ts`: `type CommitRule = (change: { committer: string; added: string[]; removed: string[] }) => boolean`
+  - `Processed` in `src/client/mls.ts`: `interface Processed { state: GroupState; content: string | null; sender: string }`
+  - `GroupEngine` in `src/client/mls.ts`: `interface GroupEngine { keyPackage(): Promise<Outcome<object>>; create(groupId: string): Promise<Outcome<GroupState>>; change(state: GroupState, add: string[], remove: string[]): Promise<Outcome<{ state: GroupState; commit: string; welcome: string | null; tree: string }>> }`
+  - `GroupCrypto` in `src/client/mls.ts`: `interface GroupCrypto { join(welcome: string, tree: string): Promise<Outcome<GroupState>>; encrypt(state: GroupState, content: string): Promise<Outcome<{ state: GroupState; message: string }>>; process(state: GroupState, payload: string, rule: CommitRule): Promise<Outcome<Processed>> }`
+  - `openGroupEngine` in `src/client/mls.ts`: `openGroupEngine(identity: Identity, book: ContactBook, store: SealedStore): GroupEngine & GroupCrypto`
+- Uses:
+  - `Identity` in `src/client/identity.ts`: `interface Identity { account: string; deviceId: string; identityKey: string; signatureKeys: CryptoKeyPair; certificate: string; sign(bytes: Uint8Array): Promise<string> }` (M5-S1-T03)
+  - `ContactBook` in `src/client/contacts.ts`: `interface ContactBook { read(account: string): Promise<Outcome<Contact | null>>; pin(account: string, identityKey: string, state: string): Promise<Outcome<Contact>>; verify(account: string): Promise<Outcome<Contact>>; present(account: string, identityKey: string): Promise<Outcome<Contact>> }` (M5-S1-T07)
+  - `checkMember` in `src/client/contacts.ts`: `checkMember(book: ContactBook, credential: string, signatureKey: string): Promise<Outcome<Contact>>` (M5-S1-T07)
+  - `SealedStore` in `src/client/store.ts`: `interface SealedStore { read(key: string): Promise<Outcome<string | null>>; write(key: string, value: string): Promise<Outcome<void>>; remove(key: string): Promise<Outcome<void>>; list(prefix: string): Promise<Outcome<string[]>> }` (M5-S1-T02)
+
+**Goal.** One module holds each use of the package `ts-mls`. Another package can replace it without a change of another file.
+
+**Steps**
+1. Add `ts-mls` in the exact version `2.0.0` to `package.json`. Use the cipher suite 1, which is the suite of the gateway.
+2. Create `src/client/mls.ts`. The credential of each leaf is a basic credential whose identity is the device certificate.
+3. Give the package an authentication service that calls `checkMember` for each credential. Never use the test service of the package that accepts each credential.
+4. `change` makes one commit with its adds and removes and gives the ratchet tree beside the welcome. The welcome does not hold the tree.
+5. `process` calls `CommitRule` before it applies a commit. For `false` give `failure("commit_refused", "The commit breaks a rule of the group.")`.
+6. For a payload that does not decrypt give `failure("decrypt", "The message does not decrypt.")`. For a key package without `mls` give `failure("key_package", "The key package has no protocol part.")`.
+7. Overwrite each used key that the package reports, and keep only the newest state of a group.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `IDN-4: the credential of a leaf is the device certificate` | `tests/client-mls.test.ts` | The identity bytes of a new key package equal `Identity.certificate`. |
+| `IDN-12: a key package without a protocol part is refused` | same | `change` with a key package without `mls` gives the failure `key_package`. |
+| `LIB-4: a used message key is gone` | same | The second `process` of one message with the stored state gives the failure `decrypt`. |
+| `LIB-1: the library builds for a browser` | same | A build for the target `browser` succeeds, and its output has `0` imports of `bun:` or `node:`. |
+| `IDN-4: two members exchange a message` | same | `a1` creates a group and adds `a2`, and `a2` decrypts the text `hello`. |
+| `IDN-4: a member with an unknown identity is refused` | same | `change` with the key package of an account that is no contact gives the failure `unknown_member`. |
+
+**Acceptance**
+
+```sh
+bun test tests/client-mls.test.ts
+bun run check
+```
+
+Expected: `6 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] Only `src/client/mls.ts` imports `ts-mls`.
+- [ ] The lock file holds the exact version `2.0.0`.
+
+### M5-S2-T04 Encode the content of a message
+
+- Size: small
+- Depends on: none
+- Implements: LIB-10, LIB-11, LIB-28, LIB-29
+- Read: docs/specs/client/client-library.md section 4.2 "What the gateway can see"; docs/specs/client/client-library.md section 4.5 "Disappearing messages"
+- Files: create `src/client/content.ts`; create `tests/client-content.test.ts`
+- Gives:
+  - `Content` in `src/client/content.ts`: `interface Content { version: 1; kind: string; id: string; timer: number | null; sentAt: number; body: object }`
+  - `encodeContent` in `src/client/content.ts`: `encodeContent(content: Content): Outcome<string>`
+  - `decodeContent` in `src/client/content.ts`: `decodeContent(text: string): Outcome<Content>`
+- Uses: none
+
+**Goal.** Each message has one versioned form. The padded size hides the exact length of a text.
+
+**Steps**
+1. Create `src/client/content.ts`. `encodeContent` writes JSON and adds space characters until the UTF-8 size is a multiple of 256 bytes.
+2. The kinds are `text`, `timer` and `chat_state`. For another kind `decodeContent` gives `failure("content_kind", "The kind of the content is not known.")`.
+3. For a text of more than 16384 bytes give `failure("too_large", "The text is larger than 16384 bytes.")`.
+4. The timer is `null` or a whole number of 5 to 2419200 seconds. For another value give `failure("timer", "The timer is not valid.")`.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `LIB-10: the limit of a text is 16384 bytes` | `tests/client-content.test.ts` | A text of `16384` bytes is encoded, and one of `16385` bytes gives the failure `too_large`. |
+| `LIB-11: the size is a multiple of 256 bytes` | same | Texts of 1 and 100 bytes both give `256` bytes. |
+| `LIB-28: the limits of a timer` | same | The values `4` and `2419201` give the failure `timer`, and `5`, `2419200` and `null` are accepted. |
+| `LIB-29: the timer is in the content` | same | `decodeContent` of a text with the timer 60 gives `60`. |
+
+**Acceptance**
+
+```sh
+bun test tests/client-content.test.ts
+bun run check
+```
+
+Expected: `4 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] The module has no state.
+
+### M5-S2-T05 Process events and send receipts
+
+- Size: medium
+- Depends on: M5-S2-T02, M5-S2-T03, M5-S2-T04
+- Implements: LIB-3, LIB-15, LIB-16, LIB-17
+- Read: docs/specs/client/client-library.md section 4.1 "The role of the client library"
+- Files: create `src/client/inbox.ts`; create `tests/client-inbox.test.ts`
+- Gives:
+  - `ClientEvent` in `src/client/inbox.ts`: `interface ClientEvent { kind: string; groupId: string; sender: string; content: Content | null; missing: number }`
+  - `Inbox` in `src/client/inbox.ts`: `interface Inbox { handle(frame: object): Promise<Outcome<void>>; state(groupId: string): Promise<Outcome<GroupState | null>> }`
+  - `openInbox` in `src/client/inbox.ts`: `openInbox(connection: Connection, engine: GroupEngine & GroupCrypto, store: SealedStore, emit: (event: ClientEvent) => void): Inbox`
+- Uses:
+  - `Connection` in `src/client/connection.ts`: `interface Connection { send(frame: object): Promise<Outcome<object>>; onFrame(handler: (frame: object) => Promise<void>): void; close(): void }` (M5-S2-T02)
+  - `GroupState` in `src/client/mls.ts`: `interface GroupState { groupId: string; epoch: number; bytes: string; accounts: string[]; leaves: string[] }` (M5-S2-T03)
+  - `CommitRule` in `src/client/mls.ts`: `type CommitRule = (change: { committer: string; added: string[]; removed: string[] }) => boolean` (M5-S2-T03)
+  - `GroupCrypto` in `src/client/mls.ts`: `interface GroupCrypto { join(welcome: string, tree: string): Promise<Outcome<GroupState>>; encrypt(state: GroupState, content: string): Promise<Outcome<{ state: GroupState; message: string }>>; process(state: GroupState, payload: string, rule: CommitRule): Promise<Outcome<Processed>> }` (M5-S2-T03)
+  - `Content` in `src/client/content.ts`: `interface Content { version: 1; kind: string; id: string; timer: number | null; sentAt: number; body: object }` (M5-S2-T04)
+  - `decodeContent` in `src/client/content.ts`: `decodeContent(text: string): Outcome<Content>` (M5-S2-T04)
+  - `SealedStore` in `src/client/store.ts`: `interface SealedStore { read(key: string): Promise<Outcome<string | null>>; write(key: string, value: string): Promise<Outcome<void>>; remove(key: string): Promise<Outcome<void>>; list(prefix: string): Promise<Outcome<string[]>> }` (M5-S1-T02)
+
+**Goal.** The library processes each event one time and in order. A fault between two steps does not lose a message.
+
+**Steps**
+1. Create `src/client/inbox.ts`. For each event, process it, write the state, the last event number and the message as one stored value, then give the message to `emit`, then send the receipt.
+2. If the write does not succeed, send no receipt and give the result of the write.
+3. Give `process` a `CommitRule` that accepts only leaves of the two accounts of a conversation. For a refused commit send a `commit_invalid` frame.
+4. For an event number that is not larger than the stored number, send the receipt and do nothing else.
+5. If a message does not decrypt, call `emit` with the kind `undecryptable`, store the event number and send the receipt.
+6. If the sequence number jumps, set `missing` to the number of absent messages.
+7. After a restart, give each stored message without a delivery mark to `emit` again, and set the mark after `emit` returns.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `LIB-3: no receipt goes out before the state is stored` | `tests/client-inbox.test.ts` | A storage that refuses the write gives `0` receipts, and after a restart the message arrives one time. |
+| `LIB-15: a repeated event gives one message` | same | Two deliveries of the event 3 give `1` message and `2` receipts. |
+| `LIB-16: a message that does not decrypt does not stop the next one` | same | A changed message and a valid message give the kinds `undecryptable` and `text`. |
+| `LIB-17: a gap is counted` | same | The sequence numbers 1 and 4 give `missing` equal to `2`. |
+
+**Acceptance**
+
+```sh
+bun test tests/client-inbox.test.ts
+bun run check
+```
+
+Expected: `4 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] The receipt is the last step of each event.
+
+### M5-S2-T06 Send messages and commits with safe retries
+
+- Size: medium
+- Depends on: M5-S2-T05
+- Implements: IDN-35, LIB-9, LIB-12, LIB-13, LIB-14, LIB-18
+- Read: docs/specs/client/client-library.md section 4.3 "The states of a sent message"
+- Files: create `src/client/outbox.ts`; create `tests/client-outbox.test.ts`
+- Gives:
+  - `Outbox` in `src/client/outbox.ts`: `interface Outbox { onAccepted(handler: (messageId: string, at: number) => void): void; send(groupId: string, content: Content): Promise<Outcome<string>>; commit(groupId: string, add: string[], remove: string[]): Promise<Outcome<GroupState>>; resume(): Promise<void> }`
+  - `openOutbox` in `src/client/outbox.ts`: `openOutbox(connection: Connection, engine: GroupEngine & GroupCrypto, inbox: Inbox, book: ContactBook, store: SealedStore, clock: Clock): Outbox`
+- Uses:
+  - `Connection` in `src/client/connection.ts`: `interface Connection { send(frame: object): Promise<Outcome<object>>; onFrame(handler: (frame: object) => Promise<void>): void; close(): void }` (M5-S2-T02)
+  - `GroupEngine` in `src/client/mls.ts`: `interface GroupEngine { keyPackage(): Promise<Outcome<object>>; create(groupId: string): Promise<Outcome<GroupState>>; change(state: GroupState, add: string[], remove: string[]): Promise<Outcome<{ state: GroupState; commit: string; welcome: string | null; tree: string }>> }` (M5-S2-T03)
+  - `GroupCrypto` in `src/client/mls.ts`: `interface GroupCrypto { join(welcome: string, tree: string): Promise<Outcome<GroupState>>; encrypt(state: GroupState, content: string): Promise<Outcome<{ state: GroupState; message: string }>>; process(state: GroupState, payload: string, rule: CommitRule): Promise<Outcome<Processed>> }` (M5-S2-T03)
+  - `Inbox` in `src/client/inbox.ts`: `interface Inbox { handle(frame: object): Promise<Outcome<void>>; state(groupId: string): Promise<Outcome<GroupState | null>> }` (M5-S2-T05)
+  - `encodeContent` in `src/client/content.ts`: `encodeContent(content: Content): Outcome<string>` (M5-S2-T04)
+  - `SealedStore` in `src/client/store.ts`: `interface SealedStore { read(key: string): Promise<Outcome<string | null>>; write(key: string, value: string): Promise<Outcome<void>>; remove(key: string): Promise<Outcome<void>>; list(prefix: string): Promise<Outcome<string[]>> }` (M5-S1-T02)
+  - `ContactBook` in `src/client/contacts.ts`: `interface ContactBook { read(account: string): Promise<Outcome<Contact | null>>; pin(account: string, identityKey: string, state: string): Promise<Outcome<Contact>>; verify(account: string): Promise<Outcome<Contact>>; present(account: string, identityKey: string): Promise<Outcome<Contact>> }` (M5-S1-T07)
+  - `unknown` in `src/result.ts`: `unknown(cause: string): Unknown` (M1-S1-T01)
+
+**Goal.** A message has one key for each attempt, so a retry never gives two messages. A commit that loses a race starts again on the new epoch.
+
+**Steps**
+1. Create `src/client/outbox.ts`. Store the content, the encrypted message and a new idempotency key before the first attempt.
+2. Send the `publish` frame with the topic `chat` and without a display text.
+3. If a member of the group is a contact in the state `changed`, give `failure("changed_key", "The identity key of the contact changed.")` and send nothing.
+4. For an `unknown` result keep the state `sending` and send the same bytes and the same key after the next connection. For the code `conflict` encrypt again on the new epoch with the same key.
+5. Call the handler of `onAccepted` with the time of the acceptance. For another code set the state `failed` and give `failure("refused", "The gateway refused the message.")`.
+6. `commit` keeps the new state only after an accepted `commit_result`. For `conflict` wait for the newer commit and try again. After 5 more attempts give `failure("conflict", "The group changes too often.")`.
+7. After each connection and each taken key package, publish key packages of `GroupEngine` until the gateway holds 5, if it holds fewer than 3.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `LIB-12 LIB-13: the frame has the topic chat and no display text` | `tests/client-outbox.test.ts` | The frame has `topic` equal to `chat` and no key `display_text`. |
+| `LIB-14: a retry uses the same idempotency key` | same | A lost answer gives two frames with one key, and the receiver gets `1` message. |
+| `LIB-18: two commits at one epoch both succeed` | same | Two clients commit at the epoch 1, and the group reaches the epoch `3`. |
+| `LIB-18: the attempts end` | same | Six `conflict` codes give the failure `conflict`. |
+| `IDN-35: no message goes to a changed contact` | same | `send` gives the failure `changed_key` and the count of frames is `0`. |
+| `LIB-9: the key packages are filled again` | same | With 2 available key packages, the library publishes `3` more. |
+
+**Acceptance**
+
+```sh
+bun test tests/client-outbox.test.ts
+bun run check
+```
+
+Expected: `6 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] The outbox deletes no message in the state `sending`.
+
+### M5-S2-T07 Handle message requests, conversations and blocking
+
+- Size: medium
+- Depends on: M5-S2-T06
+- Implements: LIB-19, LIB-20, LIB-21, LIB-22, LIB-23, LIB-24, LIB-26, LIB-27
+- Read: docs/specs/client/client-library.md section 4.4 "Message requests"; docs/specs/identity/identity.md section 4.3 "The invite link"
+- Files: create `src/client/conversations.ts`; create `tests/client-conversations.test.ts`
+- Gives:
+  - `Conversations` in `src/client/conversations.ts`: `interface Conversations { requests(): Promise<Outcome<string[]>>; decide(inviteId: string, accept: boolean): Promise<Outcome<void>>; open(account: string): Promise<Outcome<string>>; block(account: string): Promise<Outcome<void>>; blocked(account: string): Promise<boolean> }`
+  - `openConversations` in `src/client/conversations.ts`: `openConversations(tokens: ConnectionTokens, book: ContactBook, inbox: Inbox, outbox: Outbox, store: SealedStore): Conversations`
+- Uses:
+  - `ConnectionTokens` in `src/client/token.ts`: `interface ConnectionTokens { current(): Promise<Outcome<{ token: string; expiresAt: number }>>; proof(method: string, url: string, token: string): Promise<string> }` (M5-S2-T01)
+  - `ContactBook` in `src/client/contacts.ts`: `interface ContactBook { read(account: string): Promise<Outcome<Contact | null>>; pin(account: string, identityKey: string, state: string): Promise<Outcome<Contact>>; verify(account: string): Promise<Outcome<Contact>>; present(account: string, identityKey: string): Promise<Outcome<Contact>> }` (M5-S1-T07)
+  - `checkMember` in `src/client/contacts.ts`: `checkMember(book: ContactBook, credential: string, signatureKey: string): Promise<Outcome<Contact>>` (M5-S1-T07)
+  - `openAcceptance` in `src/client/invites.ts`: `openAcceptance(link: InviteLink, redeemer: string, acceptance: string): Promise<Outcome<DeviceCertificate>>` (M5-S1-T06)
+  - `Inbox` in `src/client/inbox.ts`: `interface Inbox { handle(frame: object): Promise<Outcome<void>>; state(groupId: string): Promise<Outcome<GroupState | null>> }` (M5-S2-T05)
+  - `Outbox` in `src/client/outbox.ts`: `interface Outbox { onAccepted(handler: (messageId: string, at: number) => void): void; send(groupId: string, content: Content): Promise<Outcome<string>>; commit(groupId: string, add: string[], remove: string[]): Promise<Outcome<GroupState>>; resume(): Promise<void> }` (M5-S2-T06)
+  - `SealedStore` in `src/client/store.ts`: `interface SealedStore { read(key: string): Promise<Outcome<string | null>>; write(key: string, value: string): Promise<Outcome<void>>; remove(key: string): Promise<Outcome<void>>; list(prefix: string): Promise<Outcome<string[]>> }` (M5-S1-T02)
+
+**Goal.** The person decides who can write. A conversation starts only after the decision, and a block ends it.
+
+**Steps**
+1. Create `src/client/conversations.ts`. `requests` reads the invites, calls `openAcceptance` for each invite in the state `waiting` and gives the valid ones.
+2. `decide` with `true` pins the identity key, sends the decision `accepted` and creates the conversation. With `false` it sends `declined`.
+3. `open` gives the identifier of the unbroken conversation or creates one. For an account that is no accepted contact give `failure("not_accepted", "The contact did not accept a message request.")`.
+4. Handle a `group_sync` frame: add a pending member only if `checkMember` succeeds for its key package, and commit each pending removal.
+5. `block` stores the account, removes the grant at the gateway and creates no message. If the removal gives no success, keep the block and try again after the next connection.
+6. Decline a redemption of a blocked account without a message request.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `LIB-19 LIB-21: nothing goes out before the decision` | `tests/client-conversations.test.ts` | With a waiting redemption, `open` gives the failure `not_accepted`, and the count of `create_group` and `publish` frames is `0`. |
+| `LIB-20: a valid redemption is a message request` | same | `requests` gives one entry for `a2`, and an acceptance of another secret gives `0` entries. |
+| `LIB-22: a device without a valid certificate is not added` | same | A `group_sync` frame that names `d9` with another identity key gives `0` commits. |
+| `LIB-23: a broken conversation starts again` | same | After `commit_invalid`, `open` gives a new identifier and the text `again` arrives. |
+| `LIB-24 LIB-27: a block removes the grant without a notice` | same | After `block`, a message of `a2` gets the code `forbidden`, and `a1` sent `0` frames to the group. |
+| `LIB-26: a blocked account cannot redeem` | same | The invite gets the state `declined`, and `requests` gives `0` entries. |
+
+**Acceptance**
+
+```sh
+bun test tests/client-conversations.test.ts
+bun run check
+```
+
+Expected: `6 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] Each member of a conversation passed `checkMember`.
+
+**Out of scope.** Blocked accounts in a chat are in M6-S1-T07.
+
+### M5-S2-T08 Delete messages when their timer ends
+
+- Size: medium
+- Depends on: M5-S2-T06
+- Implements: LIB-30, LIB-31, LIB-32, LIB-33, LIB-34
+- Read: docs/specs/client/client-library.md section 4.5 "Disappearing messages"
+- Files: create `src/client/timers.ts`; create `tests/client-timers.test.ts`
+- Gives:
+  - `Timers` in `src/client/timers.ts`: `interface Timers { set(groupId: string, seconds: number | null): Promise<Outcome<void>>; started(messageId: string, seconds: number): Promise<Outcome<void>>; sweep(): Promise<Outcome<string[]>> }`
+  - `openTimers` in `src/client/timers.ts`: `openTimers(outbox: Outbox, store: SealedStore, clock: Clock, deleted: (messageId: string) => void): Timers`
+- Uses:
+  - `Outbox` in `src/client/outbox.ts`: `interface Outbox { onAccepted(handler: (messageId: string, at: number) => void): void; send(groupId: string, content: Content): Promise<Outcome<string>>; commit(groupId: string, add: string[], remove: string[]): Promise<Outcome<GroupState>>; resume(): Promise<void> }` (M5-S2-T06)
+  - `SealedStore` in `src/client/store.ts`: `interface SealedStore { read(key: string): Promise<Outcome<string | null>>; write(key: string, value: string): Promise<Outcome<void>>; remove(key: string): Promise<Outcome<void>>; list(prefix: string): Promise<Outcome<string[]>> }` (M5-S1-T02)
+  - `Content` in `src/client/content.ts`: `interface Content { version: 1; kind: string; id: string; timer: number | null; sentAt: number; body: object }` (M5-S2-T04)
+
+**Goal.** A message disappears on each device after its timer. A stopped application does not keep it longer than its next start.
+
+**Steps**
+1. Create `src/client/timers.ts`. `set` sends a content of the kind `timer` and stores the value for the group.
+2. `started` stores the end time of a message. Call it from `onAccepted` of `Outbox` for a sent message. The application calls it when it shows a received message. A second call changes nothing.
+3. `sweep` deletes each message whose end time is reached, calls `deleted` one time for each and gives the identifiers.
+4. Call `sweep` before the first event after a start, and then at the next stored end time.
+5. A received content of the kind `timer` stores the new value and goes to the application with its sender.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `LIB-30: the timer of the sender starts at the acceptance` | `tests/client-timers.test.ts` | A message accepted at 100 with the timer 60 is absent at `160` and present at `159`. |
+| `LIB-31: the timer of a receiver starts when the message is shown` | same | The message is present after 120 seconds, and it is absent `60` seconds after `started`. |
+| `LIB-32: an ended timer deletes at the start` | same | After a stop of 500 seconds, the storage holds `0` messages before the first event. |
+| `LIB-33: a change of the timer names its account` | same | The application of `a2` receives the timer `60` and the sender `a1`. |
+| `LIB-34: a deletion is reported one time` | same | Two calls of `sweep` give the identifier `1` time. |
+
+**Acceptance**
+
+```sh
+bun test tests/client-timers.test.ts
+bun run check
+```
+
+Expected: `5 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] The deletion removes the stored value and not only its index.
+
+### M5-S2-T09 Join the parts into one client
+
+- Size: medium
+- Depends on: M5-S2-T07, M5-S2-T08, M5-S1-T08
+- Implements: none
+- Secondary: LIB-2, LIB-20, LIB-30
+- Read: docs/specs/client/client-library.md section 4.1 "The role of the client library"
+- Files: create `src/client/client.ts`; create `scripts/demo-m5-s2.ts`; create `tests/demo-m5-s2.test.ts`
+- Gives:
+  - `Client` in `src/client/client.ts`: `interface Client { invite(): Promise<Outcome<string>>; redeem(link: string): Promise<Outcome<void>>; send(account: string, text: string): Promise<Outcome<string>>; conversations: Conversations; timers: Timers; contacts: ContactBook; close(): void }`
+  - `createClient` in `src/client/client.ts`: `createClient(options: { source: TokenSource; store: ClientStore; storageKey: CryptoKey; account: string; deviceId: string; clock: Clock; emit: (event: ClientEvent) => void }): Promise<Outcome<Client>>`
+  - `runConversationDemo` in `scripts/demo-m5-s2.ts`: `runConversationDemo(write: (line: string) => void): Promise<void>`
+- Uses:
+  - `ClientStore` in `src/client/store.ts`: `interface ClientStore { read(key: string): Promise<Uint8Array | null>; write(key: string, value: Uint8Array): Promise<void>; remove(key: string): Promise<void>; list(prefix: string): Promise<string[]> }` (M5-S1-T02)
+  - `openSealedStore` in `src/client/store.ts`: `openSealedStore(store: ClientStore, storageKey: CryptoKey): SealedStore` (M5-S1-T02)
+  - `loadIdentity` in `src/client/identity.ts`: `loadIdentity(store: SealedStore, account: string, deviceId: string): Promise<Outcome<Identity>>` (M5-S1-T03)
+  - `openContactBook` in `src/client/contacts.ts`: `openContactBook(store: SealedStore): ContactBook` (M5-S1-T07)
+  - `openConnectionTokens` in `src/client/token.ts`: `openConnectionTokens(source: TokenSource, identity: Identity, clock: Clock): ConnectionTokens` (M5-S2-T01)
+  - `ensureDevice` in `src/client/token.ts`: `ensureDevice(source: TokenSource, identity: Identity, keyPackages: object[], clock: Clock): Promise<Outcome<void>>` (M5-S2-T01)
+  - `openConnection` in `src/client/connection.ts`: `openConnection(tokens: ConnectionTokens, identity: Identity, clock: Clock, connect: (url: string) => WebSocket): Connection` (M5-S2-T02)
+  - `openGroupEngine` in `src/client/mls.ts`: `openGroupEngine(identity: Identity, book: ContactBook, store: SealedStore): GroupEngine & GroupCrypto` (M5-S2-T03)
+  - `openInbox` in `src/client/inbox.ts`: `openInbox(connection: Connection, engine: GroupEngine & GroupCrypto, store: SealedStore, emit: (event: ClientEvent) => void): Inbox` (M5-S2-T05)
+  - `openOutbox` in `src/client/outbox.ts`: `openOutbox(connection: Connection, engine: GroupEngine & GroupCrypto, inbox: Inbox, book: ContactBook, store: SealedStore, clock: Clock): Outbox` (M5-S2-T06)
+  - `openConversations` in `src/client/conversations.ts`: `openConversations(tokens: ConnectionTokens, book: ContactBook, inbox: Inbox, outbox: Outbox, store: SealedStore): Conversations` (M5-S2-T07)
+  - `openTimers` in `src/client/timers.ts`: `openTimers(outbox: Outbox, store: SealedStore, clock: Clock, deleted: (messageId: string) => void): Timers` (M5-S2-T08)
+
+**Goal.** An application uses one function to start the library. Two persons exchange disappearing messages through a real gateway process.
+
+**Steps**
+1. Create `src/client/client.ts`. `createClient` calls `openSealedStore`, `loadIdentity`, `openContactBook`, `openConnectionTokens`, `openGroupEngine`, `ensureDevice`, `openConnection`, `openInbox`, `openOutbox`, `openConversations` and `openTimers` in this order.
+2. If one step gives no success, close each part that is open and give the result of that step.
+3. `invite` creates an invite and gives its link. `redeem` pins the identity key of the link and sends the acceptance.
+4. Create `scripts/demo-m5-s2.ts` with `runConversationDemo`. Two clients trade a link, exchange two texts and set a timer.
+5. Read the data directory of the gateway during the run and search for the two texts.
+6. Write the five lines of the section Demonstration and stop each process.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `LIB-20 LIB-30: two persons exchange disappearing messages` | `tests/demo-m5-s2.test.ts` | The first line is `message request from a2` and the last line is `message deleted after 60 seconds`. |
+| `LIB-2: the gateway holds no text` | same | The count of files that contain `hello from a1` is `0`. |
+
+**Acceptance**
+
+```sh
+bun test tests/demo-m5-s2.test.ts
+bun run check
+```
+
+Expected: `2 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] `src/client/client.ts` is the only module that an application imports.
+
+## Carried
+
+None.
+
+## Not by test
+
+None.
+
+## Sprint check
+
+```sh
+bun run check
+bun test tests/client-token.test.ts tests/client-connection.test.ts tests/client-mls.test.ts tests/client-content.test.ts tests/client-inbox.test.ts tests/client-outbox.test.ts tests/client-conversations.test.ts tests/client-timers.test.ts tests/demo-m5-s2.test.ts
+```
+
+Expected: exit code 0; `40 pass`, `0 fail`.
+
+## Demonstration
+
+A person runs the script and sees a conversation from the invite link to the deletion of a message.
+
+```sh
+bun run scripts/demo-m5-s2.ts
+```
+
+Expected: `message request from a2`, `a2 received: hello from a1`, `a1 received: hello from a2`, `the gateway holds no text` and `message deleted after 60 seconds`.
+
+## Skills
+
+Baseline for each task: none.
+Sprint list: none
+
+| Task | Skills | Why |
+| --- | --- | --- |
+| M5-S2-T01 | none | The project has no catalog of skills. |
+| M5-S2-T02 | none | The project has no catalog of skills. |
+| M5-S2-T03 | none | The project has no catalog of skills. |
+| M5-S2-T04 | none | The project has no catalog of skills. |
+| M5-S2-T05 | none | The project has no catalog of skills. |
+| M5-S2-T06 | none | The project has no catalog of skills. |
+| M5-S2-T07 | none | The project has no catalog of skills. |
+| M5-S2-T08 | none | The project has no catalog of skills. |
+| M5-S2-T09 | none | The project has no catalog of skills. |

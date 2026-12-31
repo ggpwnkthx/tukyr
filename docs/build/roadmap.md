@@ -2,7 +2,8 @@
 
 This file gives the milestones and sprints of the build plan of Tukyr, in the sequence of acceptance.
 Each requirement of `docs/specs/` is in exactly one sprint or in the section Deferred.
-The plan builds one gateway process that delivers an encrypted message to the Home Screen web app of an iPhone.
+The milestones M1 to M4 build one gateway process that delivers an encrypted message to the Home Screen web app of an iPhone.
+The milestones M5 and M6 build a client library with which persons exchange private messages.
 
 How to read a sprint entry:
 
@@ -24,8 +25,11 @@ How to read a sprint entry:
 | M2-S2 | Messaging and receipts | 48 |
 | M3-S1 | Push delivery | 38 |
 | M3-S2 | Web application | 42 |
-| M4-S1 | Token exchange and bound sign-in | 56 |
-| Total | 7 sprints | 302 |
+| M4-S1 | Token exchange and bound sign-in | 64 |
+| M5-S1 | Identity keys and invite links | 36 |
+| M5-S2 | Private conversations | 35 |
+| M6-S1 | Group chats | 29 |
+| Total | 10 sprints | 410 |
 
 ## M1 gateway
 
@@ -149,15 +153,77 @@ Exit checks:
 ### M4-S1 Token exchange and bound sign-in
 
 - Goal: The gateway exchanges a token pair and two proofs of possession for a minted connection token or a registration token, and the bound sign-in checks its token pair itself.
-- Requirements: GTW 43-83; SES 42-45; PSH 53; WEB 42-51
+- Requirements: GTW 43-84; SES 42-45; PSH 53; WEB 42-58
 - Specifications: docs/specs/gateway/gateway.md, docs/specs/session/session.md, docs/specs/push/push.md, docs/specs/web-app/web-app.md
-- Depends on: M1-S1, M3-S2
+- Depends on: M3-S2
 - Deliveries:
   - A valid token pair with both proofs gives a minted token, and each failed check gives its status and its title.
   - A minted token opens a session and passes a route, and a restart voids it.
   - A new device registers with a registration token, which no session and no other route accepts.
   - A bound sign-in creates a sign-in session only for a pair whose ID token carries the nonce of the sign-in request and the binding to the key of the token request.
   - A gateway without the four settings behaves as before.
+- Carried: None.
+
+## M5 private messages
+
+Directory: docs/build/m5-private/
+Goal: Two persons verify each other with an invite link and exchange encrypted messages through a client library.
+Exit demonstration: `bun run scripts/demo-m5-s2.ts`
+Expected result: `message request from a2`, `a2 received: hello from a1`, `a1 received: hello from a2`, `the gateway holds no text` and `message deleted after 60 seconds`
+
+1. Run `bun run check` and read the result of the type check and of the tests.
+2. Run the exit demonstration and read its lines.
+
+### M5-S1 Identity keys and invite links
+
+- Goal: Two persons trade an invite link, and the library refuses a member that only the gateway vouches for.
+- Requirements: IDN 1-3, 5-11, 13-34, 36-38; LIB 2
+- Specifications: docs/specs/identity/identity.md, docs/specs/client/client-library.md
+- Depends on: M4-S1
+- Deliveries:
+  - A key package carries its protocol part through the gateway.
+  - The library makes an identity key and keeps it encrypted.
+  - An account creates an invite, and one other account redeems it one time.
+  - One link gives both persons the identity key of the other, and a false member is refused.
+  - Both persons compute the same safety number.
+- Carried: None.
+
+### M5-S2 Private conversations
+
+- Goal: Two applications exchange encrypted and disappearing text messages through the client library.
+- Requirements: IDN 4, 12, 35; LIB 1, 3-24, 26-34
+- Specifications: docs/specs/identity/identity.md, docs/specs/client/client-library.md
+- Depends on: M5-S1
+- Deliveries:
+  - The library gets a token, registers its device and holds a session.
+  - Two members exchange a message with keys that the gateway does not hold.
+  - Each message arrives one time after a fault, a retry or a restart.
+  - A person decides about a message request and blocks an account.
+  - A message disappears after its timer, and the script shows the sprint.
+- Carried: None.
+
+## M6 group chats
+
+Directory: docs/build/m6-chats/
+Goal: Up to 100 accounts exchange encrypted messages in a chat.
+Exit demonstration: `bun run scripts/demo-m6-s1.ts`
+Expected result: `chat created by a1`, `a2 and a3 joined the chat`, `message of a1 reached a2 and a3`, `a3 left the chat` and `message of a2 did not reach a3`
+
+1. Run `bun run check` and read the result of the type check and of the tests.
+2. Run the exit demonstration and read its lines.
+
+### M6-S1 Group chats
+
+- Goal: Up to 100 accounts exchange messages in a chat whose admins control the members.
+- Requirements: LIB 25; CHT 1-28
+- Specifications: docs/specs/chats/group-chats.md, docs/specs/client/client-library.md
+- Depends on: M5-S2
+- Deliveries:
+  - An admin creates a chat and adds an account that knows the admin.
+  - An admin changes the roles, and an account leaves the chat.
+  - Each member gets the messages, and the post policy stops the others.
+  - A new member reads the ratchet tree and joins.
+  - Each client refuses a change that breaks a rule, and the script shows a chat.
 - Carried: None.
 
 ## Deferred
@@ -185,3 +251,5 @@ Exit checks:
 | WEB-37 | M3-S2 | On an iPhone, the person sends three push notifications to the web app and counts three notifications. |
 | WEB-40 | M3-S2 | On an iPhone, the person taps a notification and sees the web app come to the front. |
 | GTW-50, GTW-53, GTW-57, WEB-46, PSH-53 | M4-S1 | The person follows `docs/authentik.md` in a test installation of authentik 2026.11.1, completes a sign-in, registers a new device and decodes the token pair: the access token has the type `JWT` and the scope `tukyr`, and the ID token has the type `dpop+id_token`, the same `jti`, the same `sub` and a `cnf` claim. |
+| LIB-5 | M5-S2 | The person starts a client with a token pair of a real authentik 2026.11.1 and sees an open session. |
+| IDN-37 | M5-S1 | Two persons read the safety number to each other from two devices. |

@@ -1,0 +1,441 @@
+# M6-S1 Group chats
+
+Milestone: M6 group chats
+Sprint: M6-S1
+Depends on: M5-S2
+Requirements: LIB 25; CHT 1-28
+Specifications: docs/specs/chats/group-chats.md, docs/specs/client/client-library.md
+Tasks: 8
+New dependencies: none
+
+## Goal
+
+Up to 100 accounts exchange encrypted messages in one chat.
+Admins control the members, the roles and the post policy.
+Each client checks each change of a chat itself.
+
+## Prerequisites
+
+Sprint M5-S2 must be complete.
+
+```sh
+bun run check
+```
+
+Expected: exit code 0.
+
+## Deliveries
+
+- D1: An admin creates a chat and adds an account that knows the admin (M6-S1-T01, M6-S1-T02)
+- D2: An admin changes the roles, and an account leaves the chat (M6-S1-T03)
+- D3: Each member gets the messages, and the post policy stops the others (M6-S1-T04)
+- D4: A new member reads the ratchet tree and joins (M6-S1-T05, M6-S1-T07)
+- D5: Each client refuses a change that breaks a rule, and the script shows a chat (M6-S1-T06, M6-S1-T07, M6-S1-T08)
+
+## Tasks
+
+### M6-S1-T01 Create chats at the gateway
+
+- Size: medium
+- Depends on: none
+- Implements: CHT-1, CHT-2, CHT-3
+- Read: docs/specs/chats/group-chats.md section 4.1 "The chat"
+- Files: create `src/chats/chats.ts`; change `src/groups/groups.ts`; create `tests/chats.test.ts`
+- Gives:
+  - `ChatRecord` in `src/chats/chats.ts`: `interface ChatRecord { groupId: string; accounts: string[]; admins: string[]; postPolicy: string; left: string[]; epochs: { epoch: number; committer: string }[] }`
+  - `ChatStore` in `src/chats/chats.ts`: `interface ChatStore { read(groupId: string): Promise<Outcome<ChatRecord>>; save(record: ChatRecord): Promise<Outcome<void>>; remove(groupId: string): Promise<Outcome<void>> }`
+  - `openChatStore` in `src/chats/chats.ts`: `openChatStore(records: RecordStore): ChatStore`
+- Uses: none
+
+**Goal.** The gateway knows a fourth kind of group. A chat keeps its accounts, its admins and its post policy.
+
+**Steps**
+1. Create `src/chats/chats.ts`. One chat is one record of the kind `chat` with the group identifier as its identifier.
+2. In `src/groups/groups.ts`, accept the kind `chat` with exactly the account of the creator and without a service. Its key is `chat/` and the group identifier, so two chats never share a key.
+3. Write the chat record before the group record, with the creator as the only account and admin, no entry in `epochs` and the post policy `everyone`.
+4. If the group record is not written, remove the chat record and give the result of the write.
+5. For more than one account give `failure("bad_request", "A chat starts with the account of its creator.")`.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `CHT-1: a chat is created at epoch 0` | `tests/chats.test.ts` | The `group_created` frame has the epoch `0`. |
+| `CHT-2: the creator is the only account and admin` | same | The record has `accounts` equal to `["a1"]` and `admins` equal to `["a1"]`. |
+| `CHT-3: one account can have two chats` | same | Two frames give two different identifiers and `0` errors. |
+| `CHT-1: a chat with two accounts at its creation is refused` | same | The `error` frame has the code `bad_request`. |
+
+**Acceptance**
+
+```sh
+bun test tests/chats.test.ts
+bun run check
+```
+
+Expected: `4 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] The rules of the other three kinds have no change.
+
+### M6-S1-T02 Check the members of a chat commit
+
+- Size: medium
+- Depends on: M6-S1-T01
+- Implements: CHT-4, CHT-5, CHT-6, CHT-7, CHT-10
+- Read: docs/specs/chats/group-chats.md section 4.3 "Two checks of each rule"
+- Files: create `src/chats/members.ts`; change `src/groups/commits.ts`; create `tests/chat-members.test.ts`
+- Gives:
+  - `checkChatCommit` in `src/chats/members.ts`: `checkChatCommit(chat: ChatRecord, committer: string, added: string[], removed: string[], grants: GrantStore): Promise<Outcome<ChatRecord>>`
+- Uses:
+  - `ChatRecord` in `src/chats/chats.ts`: `interface ChatRecord { groupId: string; accounts: string[]; admins: string[]; postPolicy: string; left: string[]; epochs: { epoch: number; committer: string }[] }` (M6-S1-T01)
+  - `ChatStore` in `src/chats/chats.ts`: `interface ChatStore { read(groupId: string): Promise<Outcome<ChatRecord>>; save(record: ChatRecord): Promise<Outcome<void>>; remove(groupId: string): Promise<Outcome<void>> }` (M6-S1-T01)
+
+**Goal.** Only an admin changes the members of a chat. Nobody can add a person who did not trade an invite link with the admin.
+
+**Steps**
+1. Create `src/chats/members.ts`. `checkChatCommit` takes the accounts that a commit adds and removes and gives the new `ChatRecord`.
+2. If a member that is no admin adds an account, give `failure("forbidden", "Only an admin changes the members of a chat.")`.
+3. If the added account has no grant `granted` or `replied` for the committer, give `failure("forbidden", "The account did not accept this sender.")`.
+4. If the new record has more than 100 accounts, give `failure("forbidden", "A chat has at most 100 accounts.")`.
+5. A member can remove a leaf only if its account is in `left`. An admin can remove each account.
+6. In `src/groups/commits.ts`, call `checkChatCommit` for the kind `chat` before the acceptance. Write the chat record in the same lock as the group record, with the new epoch and its committer in `epochs` if the commit has a welcome.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `CHT-4: a member cannot add an account` | `tests/chat-members.test.ts` | The commit of `a2` gives the code `forbidden`. |
+| `CHT-5: an account without a grant is not added` | same | The commit of the admin `a1` for `a3` gives the code `forbidden`, and after a grant the epoch is `2`. |
+| `CHT-6: the limit is 100 accounts` | same | The commit for account 100 is accepted, and the commit for account 101 gives the code `forbidden`. |
+| `CHT-7: only an admin removes an account` | same | The commit of `a2` gives the code `forbidden`, and the commit of `a1` removes `a3`. |
+| `CHT-10: a member removes the leaf of an account that left` | same | With `a3` in `left`, the commit of `a2` is accepted and `left` is `[]`. |
+
+**Acceptance**
+
+```sh
+bun test tests/chat-members.test.ts
+bun run check
+```
+
+Expected: `5 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] The checks for the other kinds have no change.
+
+### M6-S1-T03 Change roles and leave a chat
+
+- Size: medium
+- Depends on: M6-S1-T02
+- Implements: CHT-8, CHT-9, CHT-11, CHT-12
+- Read: docs/specs/chats/group-chats.md section 4.2 "The roles and the post policy"
+- Files: create `src/chats/roles.ts`; change `src/gateway.ts`; change `src/groups/sync.ts`; create `tests/chat-roles.test.ts`
+- Gives:
+  - `chatLeaveHandler` in `src/chats/roles.ts`: `chatLeaveHandler(chats: ChatStore, groups: GroupStore): FrameHandler`
+  - `chatRolesHandler` in `src/chats/roles.ts`: `chatRolesHandler(chats: ChatStore): FrameHandler`
+- Uses:
+  - `ChatRecord` in `src/chats/chats.ts`: `interface ChatRecord { groupId: string; accounts: string[]; admins: string[]; postPolicy: string; left: string[]; epochs: { epoch: number; committer: string }[] }` (M6-S1-T01)
+  - `ChatStore` in `src/chats/chats.ts`: `interface ChatStore { read(groupId: string): Promise<Outcome<ChatRecord>>; save(record: ChatRecord): Promise<Outcome<void>>; remove(groupId: string): Promise<Outcome<void>> }` (M6-S1-T01)
+
+**Goal.** A chat always has an admin, and each account can leave. An account that left gets no later event.
+
+**Steps**
+1. Create `src/chats/roles.ts`. A `chat_roles` frame has `group_id`, `admins` and `post_policy`. Its answer is a `chat_updated` frame.
+2. For a sender that is no admin give `failure("forbidden", "Only an admin changes the roles of a chat.")`.
+3. For an empty list of admins, or the last admin that leaves other accounts, give `failure("conflict", "A chat needs an admin.")`.
+4. For an admin that is not an account of the chat, or another post policy than `everyone` and `admins`, give `failure("bad_request", "The roles of the chat are not valid.")`.
+5. `chatLeaveHandler` moves the account to `left`, removes its pending events of the chat and takes its members out of the delivery. If no account stays, remove the chat.
+6. In `src/groups/sync.ts`, name the leaves of `left` in the removals. In `src/gateway.ts`, add the frames `chat_roles` and `chat_leave`.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `CHT-8: an account that left gets no event` | `tests/chat-roles.test.ts` | After `chat_leave` of `a3`, a message of `a1` gives `0` events for `a3`. |
+| `CHT-9: the leaves of the account are removals` | same | `a1` and `a2` receive a `group_sync` frame whose `removals` hold the leaf of `a3`. |
+| `CHT-11: only an admin changes the roles` | same | The frame of `a2` gives the code `forbidden`, and the frame of `a1` makes `a2` an admin. |
+| `CHT-12: a chat keeps an admin` | same | The only admin gets the code `conflict`, and with a second admin the answer is `chat_updated`. |
+
+**Acceptance**
+
+```sh
+bun test tests/chat-roles.test.ts
+bun run check
+```
+
+Expected: `4 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] A chat without an account has no record.
+
+### M6-S1-T04 Accept messages for a chat
+
+- Size: medium
+- Depends on: M6-S1-T02
+- Implements: CHT-13, CHT-14, CHT-15
+- Read: docs/specs/chats/group-chats.md section 4.2 "The roles and the post policy"
+- Files: change `src/messaging/publish.ts`; create `tests/chat-publish.test.ts`
+- Gives: none
+- Uses:
+  - `ChatRecord` in `src/chats/chats.ts`: `interface ChatRecord { groupId: string; accounts: string[]; admins: string[]; postPolicy: string; left: string[]; epochs: { epoch: number; committer: string }[] }` (M6-S1-T01)
+  - `ChatStore` in `src/chats/chats.ts`: `interface ChatStore { read(groupId: string): Promise<Outcome<ChatRecord>>; save(record: ChatRecord): Promise<Outcome<void>>; remove(groupId: string): Promise<Outcome<void>> }` (M6-S1-T01)
+  - `openChatStore` in `src/chats/chats.ts`: `openChatStore(records: RecordStore): ChatStore` (M6-S1-T01)
+
+**Goal.** A `publish` frame can name a chat in place of a recipient. Each device of the chat gets the message.
+
+**Steps**
+1. In `src/messaging/publish.ts`, accept the channel `chat` only in a `publish` frame. The frame has `group_id` and no `recipient`.
+2. For a request over HTTP with the channel `chat`, or a group of another kind, give `failure("bad_request", "The group is not a chat.")`.
+3. For a sender that is no member of the chat, or an unknown group, give `failure("forbidden", "The sender is not a member of the chat.")`.
+4. If the post policy is `admins` and the sender is no admin, give `failure("forbidden", "Only an admin sends messages in this chat.")`.
+5. Skip the revoked accounts of the chat in the delivery. The message lifetime is the time to live of the frame or the default lifetime, whichever is shorter.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `CHT-14: each member gets the message` | `tests/chat-publish.test.ts` | A message of `a1` in a chat of three accounts gives `1` event for `a2` and `1` event for `a3`. |
+| `CHT-14: a stranger cannot send` | same | The frame of `a4` gives the code `forbidden`, and an unknown group gives the same code and text. |
+| `CHT-13: the post policy admins stops a member` | same | The frame of `a2` gives the code `forbidden`, and the frame of the admin `a1` is accepted. |
+| `CHT-15: a conversation is no chat` | same | The channel `chat` with the identifier of a conversation gives the code `bad_request`. |
+
+**Acceptance**
+
+```sh
+bun test tests/chat-publish.test.ts
+bun run check
+```
+
+Expected: `4 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] The channels `device`, `service` and `conversation` have no change.
+
+### M6-S1-T05 Serve the ratchet tree of a chat
+
+- Size: small
+- Depends on: M6-S1-T03
+- Implements: CHT-16, CHT-17, CHT-18, CHT-28
+- Read: docs/specs/chats/group-chats.md section 4.5 "The ratchet tree"
+- Files: create `src/chats/tree.ts`; change `src/gateway.ts`; create `tests/chat-tree.test.ts`
+- Gives:
+  - `treeRoutes` in `src/chats/tree.ts`: `treeRoutes(router: Router, chats: ChatStore, groups: GroupStore, check: TokenCheck): void`
+- Uses:
+  - `ChatRecord` in `src/chats/chats.ts`: `interface ChatRecord { groupId: string; accounts: string[]; admins: string[]; postPolicy: string; left: string[]; epochs: { epoch: number; committer: string }[] }` (M6-S1-T01)
+  - `ChatStore` in `src/chats/chats.ts`: `interface ChatStore { read(groupId: string): Promise<Outcome<ChatRecord>>; save(record: ChatRecord): Promise<Outcome<void>>; remove(groupId: string): Promise<Outcome<void>> }` (M6-S1-T01)
+
+**Goal.** A new member of a large chat reads the ratchet tree over HTTP. A frame of 64 KiB cannot hold the tree of 100 accounts.
+
+**Steps**
+1. Create `src/chats/tree.ts` with `PUT` and `GET` on `/v1/groups/{group}/tree`. The body is binary, and the header `Epoch` names its epoch.
+2. Read the body with a limit. For more than 262144 bytes answer `problem(413, "Content Too Large", "The ratchet tree is larger than 262144 bytes.")`.
+3. For an epoch that `epochs` does not hold with the account of the request, answer `problem(403, "Forbidden", "Only the committer stores the ratchet tree.")`.
+4. For an account outside the chat, or an epoch without a tree, answer `problem(404, "Not Found", "There is no such ratchet tree.")`.
+5. Keep one tree for each entry of `epochs`. At each request for the chat, first remove each entry whose epoch has no pending welcome event. Remove all with the chat. In `src/gateway.ts`, wire `treeRoutes` with the check that demands a proof of possession.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `CHT-16: the limit is 262144 bytes` | `tests/chat-tree.test.ts` | A tree of `262144` bytes gives status `204`, and one of `262145` bytes gives status `413`. |
+| `CHT-17: only the committer stores the current tree` | same | Another member gives status `403`, and the committer of the epoch 2 gives status `204` after a commit of the epoch 3. |
+| `CHT-28: a tree stays until the last welcome has its receipt` | same | After two later commits `a3` reads the tree of its epoch with status `200`, and after its receipt the status is `404`. |
+| `CHT-18: only an account of the chat reads the tree` | same | `a2` gets status `200` and the same bytes, and `a4` gets status `404`. |
+
+**Acceptance**
+
+```sh
+bun test tests/chat-tree.test.ts
+bun run check
+```
+
+Expected: `4 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] The gateway does not decode the tree.
+
+### M6-S1-T06 Check the rules of a chat in the library
+
+- Size: small
+- Depends on: none
+- Implements: CHT-20, CHT-21
+- Read: docs/specs/chats/group-chats.md section 4.3 "Two checks of each rule"
+- Files: create `src/client/chatstate.ts`; create `tests/client-chatstate.test.ts`
+- Gives:
+  - `ChatState` in `src/client/chatstate.ts`: `interface ChatState { groupId: string; name: string; admins: string[]; postPolicy: string; accepted: boolean }`
+  - `chatCommitRule` in `src/client/chatstate.ts`: `chatCommitRule(state: ChatState, left: string[]): CommitRule`
+  - `applyChatState` in `src/client/chatstate.ts`: `applyChatState(state: ChatState | null, sender: string, next: ChatState): Outcome<ChatState>`
+- Uses:
+  - `CommitRule` in `src/client/mls.ts`: `type CommitRule = (change: { committer: string; added: string[]; removed: string[] }) => boolean` (M5-S2-T03)
+
+**Goal.** The library knows the roles from encrypted content. A gateway under the control of an attacker cannot give a member the rights of an admin.
+
+**Steps**
+1. Create `src/client/chatstate.ts`. `chatCommitRule` gives `true` for each change of an admin.
+2. For another member it gives `true` only if the commit adds no account and removes only accounts of `left` or leaves of its own account.
+3. `applyChatState` accepts the first state of a chat from the account that added the person, and each later state from an admin of the present state.
+4. For another sender give `failure("forbidden", "Only an admin changes the state of a chat.")`.
+5. For a state without an admin or with an empty name give `failure("chat_state", "The state of the chat is not valid.")`.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `CHT-20: a commit of a member that adds an account is refused` | `tests/client-chatstate.test.ts` | The rule gives `false` for the committer `a2` with `added` equal to `["a4"]` and `true` for `a1`. |
+| `CHT-20: a member can remove an account that left` | same | The rule gives `true` for `a2` with `removed` equal to `["a3"]` and `left` equal to `["a3"]`. |
+| `CHT-21: a chat state of a member is refused` | same | A state from `a2` gives the failure `forbidden`, and the earlier name stays. |
+
+**Acceptance**
+
+```sh
+bun test tests/client-chatstate.test.ts
+bun run check
+```
+
+Expected: `3 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] The two functions read no storage and send no frame.
+
+### M6-S1-T07 Run chats in the client library
+
+- Size: medium
+- Depends on: M6-S1-T03, M6-S1-T04, M6-S1-T05, M6-S1-T06, M5-S2-T09
+- Implements: CHT-19, CHT-22, CHT-23, CHT-24, CHT-25, CHT-26, CHT-27, LIB-25
+- Read: docs/specs/chats/group-chats.md section 4.4 "The introduction of a member"; docs/specs/chats/group-chats.md section 4.5 "The ratchet tree"
+- Files: create `src/client/chats.ts`; change `src/client/inbox.ts`; change `src/client/client.ts`; create `tests/client-chats.test.ts`
+- Gives:
+  - `ChatMembers` in `src/client/chats.ts`: `interface ChatMembers { add(groupId: string, account: string): Promise<Outcome<void>>; remove(groupId: string, account: string): Promise<Outcome<void>>; decide(groupId: string, accept: boolean): Promise<Outcome<void>> }`
+  - `Chats` in `src/client/chats.ts`: `interface Chats { members: ChatMembers; create(name: string): Promise<Outcome<string>>; update(next: ChatState): Promise<Outcome<void>>; send(groupId: string, text: string): Promise<Outcome<string>> }`
+  - `openChats` in `src/client/chats.ts`: `openChats(tokens: ConnectionTokens, book: ContactBook, inbox: Inbox, outbox: Outbox, conversations: Conversations, store: SealedStore): Chats`
+- Uses:
+  - `ChatState` in `src/client/chatstate.ts`: `interface ChatState { groupId: string; name: string; admins: string[]; postPolicy: string; accepted: boolean }` (M6-S1-T06)
+  - `chatCommitRule` in `src/client/chatstate.ts`: `chatCommitRule(state: ChatState, left: string[]): CommitRule` (M6-S1-T06)
+  - `applyChatState` in `src/client/chatstate.ts`: `applyChatState(state: ChatState | null, sender: string, next: ChatState): Outcome<ChatState>` (M6-S1-T06)
+  - `ContactBook` in `src/client/contacts.ts`: `interface ContactBook { read(account: string): Promise<Outcome<Contact | null>>; pin(account: string, identityKey: string, state: string): Promise<Outcome<Contact>>; verify(account: string): Promise<Outcome<Contact>>; present(account: string, identityKey: string): Promise<Outcome<Contact>> }` (M5-S1-T07)
+  - `ConnectionTokens` in `src/client/token.ts`: `interface ConnectionTokens { current(): Promise<Outcome<{ token: string; expiresAt: number }>>; proof(method: string, url: string, token: string): Promise<string> }` (M5-S2-T01)
+  - `Outbox` in `src/client/outbox.ts`: `interface Outbox { onAccepted(handler: (messageId: string, at: number) => void): void; send(groupId: string, content: Content): Promise<Outcome<string>>; commit(groupId: string, add: string[], remove: string[]): Promise<Outcome<GroupState>>; resume(): Promise<void> }` (M5-S2-T06)
+  - `Inbox` in `src/client/inbox.ts`: `interface Inbox { handle(frame: object): Promise<Outcome<void>>; state(groupId: string): Promise<Outcome<GroupState | null>> }` (M5-S2-T05)
+  - `Conversations` in `src/client/conversations.ts`: `interface Conversations { requests(): Promise<Outcome<string[]>>; decide(inviteId: string, accept: boolean): Promise<Outcome<void>>; open(account: string): Promise<Outcome<string>>; block(account: string): Promise<Outcome<void>>; blocked(account: string): Promise<boolean> }` (M5-S2-T07)
+  - `GroupCrypto` in `src/client/mls.ts`: `interface GroupCrypto { join(welcome: string, tree: string): Promise<Outcome<GroupState>>; encrypt(state: GroupState, content: string): Promise<Outcome<{ state: GroupState; message: string }>>; process(state: GroupState, payload: string, rule: CommitRule): Promise<Outcome<Processed>> }` (M5-S2-T03)
+  - `Client` in `src/client/client.ts`: `interface Client { invite(): Promise<Outcome<string>>; redeem(link: string): Promise<Outcome<void>>; send(account: string, text: string): Promise<Outcome<string>>; conversations: Conversations; timers: Timers; contacts: ContactBook; close(): void }` (M5-S2-T09)
+  - `createClient` in `src/client/client.ts`: `createClient(options: { source: TokenSource; store: ClientStore; storageKey: CryptoKey; account: string; deviceId: string; clock: Clock; emit: (event: ClientEvent) => void }): Promise<Outcome<Client>>` (M5-S2-T09)
+
+**Goal.** Up to 100 accounts exchange messages, and each client checks each change itself.
+
+**Steps**
+1. Create `src/client/chats.ts`. `add` commits, stores the ratchet tree at the gateway, then sends the content `chat_state`.
+2. In `src/client/inbox.ts`, read the tree of the epoch before the join. If the tree is absent, try again after 5 seconds. If the hash does not fit, give `failure("tree", "The ratchet tree does not fit the welcome message.")` and keep the event for a later attempt.
+3. Give `chatCommitRule` to each `process` of a chat. For a refused commit send a `commit_invalid` frame and report the chat as broken.
+4. Before the check of a new member, pin its identity key as `introduced` if the committer is a contact that is not `changed`. Refuse the commit of an unknown committer.
+5. Report a new chat as a message request, and show its messages after the decision. A declined request sends `chat_leave` and deletes the chat from the storage.
+6. `send` commits each pending removal before the message, and sends nothing if that commit gives no success.
+7. Drop each message of a blocked account after its receipt.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `CHT-19: a changed tree stops the join` | `tests/client-chats.test.ts` | A tree with one changed byte gives the failure `tree`, and the chat has `0` stored messages. |
+| `CHT-22 CHT-23: the name reaches only the members` | same | The application of `a3` receives `chat-name-marker`, and `0` files of the gateway contain it. |
+| `CHT-24 CHT-25: a chat is a message request` | same | `a2` receives one request, and after a decline the gateway receives `1` frame `chat_leave`. |
+| `CHT-26: an admin introduces a member` | same | `a2` holds `a3` as `introduced`, and a commit of an unknown account gives the failure `unknown_member`. |
+| `CHT-27: a pending removal comes before the message` | same | After `a3` leaves, the frames of `a2` are `commit` and then `publish`. |
+| `LIB-25: a blocked account is silent in a chat` | same | The application of `a1` receives `0` messages of `a2`, and `a3` receives `1`. |
+
+**Acceptance**
+
+```sh
+bun test tests/client-chats.test.ts
+bun run check
+```
+
+Expected: `6 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] The chat name is in no argument of a request to the gateway.
+
+### M6-S1-T08 Show a chat of three accounts
+
+- Size: small
+- Depends on: M6-S1-T07
+- Implements: none
+- Secondary: CHT-6, CHT-14, CHT-16, CHT-26
+- Read: docs/specs/chats/group-chats.md section 4.1 "The chat"
+- Files: create `scripts/demo-m6-s1.ts`; create `tests/demo-m6-s1.test.ts`
+- Gives:
+  - `runChatDemo` in `scripts/demo-m6-s1.ts`: `runChatDemo(write: (line: string) => void): Promise<void>`
+- Uses:
+  - `createClient` in `src/client/client.ts`: `createClient(options: { source: TokenSource; store: ClientStore; storageKey: CryptoKey; account: string; deviceId: string; clock: Clock; emit: (event: ClientEvent) => void }): Promise<Outcome<Client>>` (M5-S2-T09)
+  - `ChatMembers` in `src/client/chats.ts`: `interface ChatMembers { add(groupId: string, account: string): Promise<Outcome<void>>; remove(groupId: string, account: string): Promise<Outcome<void>>; decide(groupId: string, accept: boolean): Promise<Outcome<void>> }` (M6-S1-T07)
+  - `Chats` in `src/client/chats.ts`: `interface Chats { members: ChatMembers; create(name: string): Promise<Outcome<string>>; update(next: ChatState): Promise<Outcome<void>>; send(groupId: string, text: string): Promise<Outcome<string>> }` (M6-S1-T07)
+
+**Goal.** A person sees the release from invite links to a chat. The script uses only the public interface of the library.
+
+**Steps**
+1. Create `scripts/demo-m6-s1.ts` with `runChatDemo`. Start a gateway, a test issuer and three clients with `createClient`.
+2. The client `a1` trades one link with `a2` and one with `a3`, creates a chat, adds both and sends one text.
+3. Let `a3` leave, let `a2` send a text and count the messages of `a3`.
+4. Write the five lines of the section Demonstration and stop each process.
+5. In `tests/demo-m6-s1.test.ts`, also add accounts until a chat has 100 accounts and read the size of the largest frame.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `CHT-14 CHT-26: three accounts exchange messages` | `tests/demo-m6-s1.test.ts` | The first line is `chat created by a1` and the last line is `message of a2 did not reach a3`. |
+| `CHT-6 CHT-16: a chat of 100 accounts stays below the frame limit` | same | The last account joins and reads one text, and the largest frame has fewer than `65536` bytes. |
+
+**Acceptance**
+
+```sh
+bun test tests/demo-m6-s1.test.ts
+bun run check
+```
+
+Expected: `2 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] The script keeps no process and no file after its end.
+
+## Carried
+
+None.
+
+## Not by test
+
+None.
+
+## Sprint check
+
+```sh
+bun run check
+bun test tests/chats.test.ts tests/chat-members.test.ts tests/chat-roles.test.ts tests/chat-publish.test.ts tests/chat-tree.test.ts tests/client-chatstate.test.ts tests/client-chats.test.ts tests/demo-m6-s1.test.ts
+```
+
+Expected: exit code 0; `32 pass`, `0 fail`.
+
+## Demonstration
+
+A person runs the script and sees a chat of three accounts.
+
+```sh
+bun run scripts/demo-m6-s1.ts
+```
+
+Expected: `chat created by a1`, `a2 and a3 joined the chat`, `message of a1 reached a2 and a3`, `a3 left the chat` and `message of a2 did not reach a3`.
+
+## Skills
+
+Baseline for each task: none.
+Sprint list: none
+
+| Task | Skills | Why |
+| --- | --- | --- |
+| M6-S1-T01 | none | The project has no catalog of skills. |
+| M6-S1-T02 | none | The project has no catalog of skills. |
+| M6-S1-T03 | none | The project has no catalog of skills. |
+| M6-S1-T04 | none | The project has no catalog of skills. |
+| M6-S1-T05 | none | The project has no catalog of skills. |
+| M6-S1-T06 | none | The project has no catalog of skills. |
+| M6-S1-T07 | none | The project has no catalog of skills. |
+| M6-S1-T08 | none | The project has no catalog of skills. |

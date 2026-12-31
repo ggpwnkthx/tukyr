@@ -11,7 +11,7 @@ The column "Status" has one of these values:
 - "Needs the project owner". Only the project owner can decide the question. The row names the requirement that holds until then.
 
 If a decision changes, change the requirements that the row names, then write the new date in the last column.
-A number in this file does not change. The next free number is D-27.
+A number in this file does not change. The next free number is D-40.
 
 The column "Basis" gives the reason of each decision:
 
@@ -121,6 +121,7 @@ The table below names each threat that the project owner has considered for the 
 | The gateway restarts. | The lists of used `jti` values are empty, so a proof that was used before the restart can be used again. A replayed exchange then gives a token that is bound to the signature key of the original request, and only the holder of that key can use it. The key of the gateway is gone, so every minted token of the earlier process is void. |
 | A thief holds the bound key of an account. | The exchange lets the holder of the bound key register a device for its own account, which a connection token of that account could do already. A registration token opens no session and passes no other route. |
 | A thief steals a registration token. | It is valid for at most 60 seconds, only at `POST /v1/devices`, only for the `device_id` of its claim, and only with a proof of possession of the signature key. |
+| The gateway signs a token for a false member of a group. | The exchange gives the gateway a key that can sign the credential of a leaf. A member checks the device certificate of each client device against its pinned key (D-30), so such a token identifies nobody to another member. |
 | Someone alters the body of an exchange request in transit. | The proofs cover the method, the URL, the time, the hash of the access token and the key thumbprint of the signature key, and not the body, so the `device_id` or the `purpose` of the request could be changed. That gives nothing: TLS protects the request, and the minted token stays bound to the signature key of the member. |
 | An attacker starts a sign-in, signs in at the issuer with their own account and makes a victim open the callback URL (login CSRF). | The sign-in request keeps the hash of the cookie `__Host-signin` of the browser that started it. A callback of a browser without that cookie is refused with `Invalid state` before any request goes to the issuer, and it leaves the sign-in to its own browser. The browser of the victim gets no session of the account of the attacker. |
 | An account without a rule of the publish policy registers a client device for itself. | Any account whose token pair and proofs pass can ask for a registration token with the purpose `device_registration`, also an account that the operator uses for a service and that has no rule in `PUBLISH_POLICY`. That is no new right: `POST /v1/devices` never asked the publish policy, before the exchange either. For an operator the publish policy limits publishing as a service, and not which accounts of the issuer may be members. Who may get tokens is decided at the issuer, with the scope and the application bindings. |
@@ -139,3 +140,31 @@ The gateway accepts only the type `dpop+id_token` for an ID token.
 An authentik pair that was made without the scope `bound_key` has an ID token of the type `JWT`, and the gateway refuses it as `Invalid ID token`.
 A token of the type `dpop+id_token` without a `cnf` claim, or with a `cnf` claim that holds neither a `jwk` nor a `jkt`, is refused as `Unbound token`.
 A `cnf` claim that holds a key which the gateway does not accept is refused as `Unsupported binding key`.
+
+## 8. Identity
+
+| Number | Decision | Basis | Requirements | Status |
+| --- | --- | --- | --- | --- |
+| D-27 | The first delivery is a shared client library, and an application with a user interface comes later. | Statement of the project owner, who selected the library. | LIB-1 of Client library. | Decided 2026-12-31 |
+| D-28 | Each account that the token issuer accepts can use the messenger, and an invite link is the only way to a contact. No directory and no username exist. | Statement of the project owner. | IDN-13 to IDN-21 of Identity and invites. | Decided 2026-12-31 |
+| D-29 | An invite link is the first verification of a person, and the pinned identity key identifies the person after that. | Statement of the project owner. | IDN-33 to IDN-36 of Identity and invites. | Decided 2026-12-31 |
+| D-30 | A device certificate and not a connection token identifies a member to another member. | Recommendation of the writer of the specification that the project owner accepted, because the gateway signs the tokens of the token exchange itself and could add a false member. | IDN-2 to IDN-8 of Identity and invites. | Decided 2026-12-31 |
+| D-31 | One link verifies both persons, because the acceptance needs the invite secret. A second link in the other direction is possible and not necessary. | Recommendation of the writer of the specification that the project owner accepted, because the statement about traded links did not tell the number of links. | IDN-27, IDN-28 and IDN-33 of Identity and invites. | Decided 2026-12-31 |
+| D-32 | The creator of an invite decides about each redemption. | Recommendation of the writer of the specification that the project owner accepted, because a thief can redeem a stolen link first. | IDN-29 to IDN-31 of Identity and invites and LIB-21 of Client library. | Decided 2026-12-31 |
+| D-33 | One account has one client device, and the loss of the device ends the identity key. | Recommendation of the writer of the specification that the project owner accepted, because the transfer of an identity key needs its own design. | IDN-1 and IDN-34 of Identity and invites and LIB-22 of Client library. | Decided 2026-12-31 |
+
+## 9. Client library
+
+| Number | Decision | Basis | Requirements | Status |
+| --- | --- | --- | --- | --- |
+| D-34 | The first release has text messages, chats, message requests, blocking, safety numbers and disappearing messages. | Statement of the project owner. | LIB-10 to LIB-34 of Client library. | Decided 2026-12-31 |
+| D-35 | The library uses the package ts-mls in the version 2.0.0 for the Messaging Layer Security protocol. | Recommendation of the writer of the specification that the project owner accepted, because the package has the cipher suite of the gateway and runs in a browser. Its authors state that it has no formal security audit. | LIB-1 and LIB-4 of Client library. | Decided 2026-12-31 |
+| D-36 | The library sends no display text, so a push notification shows only a generic text. | Recommendation of the writer of the specification that the project owner accepted, because a display text is clear text at the gateway and at the push provider. | LIB-12 of Client library. | Decided 2026-12-31 |
+
+## 10. Group chats
+
+| Number | Decision | Basis | Requirements | Status |
+| --- | --- | --- | --- | --- |
+| D-37 | A chat has at most 100 accounts and has admins, and a chat can restrict messages to its admins. | Statement of the project owner. | CHT-4 to CHT-13 of Group chats. | Decided 2026-12-31 |
+| D-38 | An admin introduces the members of a chat to each other. | Recommendation of the writer of the specification that the project owner accepted, because 100 persons cannot trade invite links with each other. | CHT-26 of Group chats. | Decided 2026-12-31 |
+| D-39 | The gateway sees the accounts and the roles of a chat and not its name. | Recommendation of the writer of the specification that the project owner accepted, because the gateway cannot enforce a role that it does not see. | CHT-11, CHT-13 and CHT-22 of Group chats. | Decided 2026-12-31 |

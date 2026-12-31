@@ -181,6 +181,9 @@ Table 3: The frames of a session
 | `receipt` | member to gateway | It confirms a group event. |
 | `group_sync` | gateway to member | It gives the pending changes of a group. |
 | `commit_invalid` | member to gateway | It reports that a commit of a group is not valid. |
+| `chat_roles` | member to gateway | It changes the admins and the post policy of a chat. |
+| `chat_updated` | gateway to member | It confirms a change of a chat. |
+| `chat_leave` | member to gateway | It removes the account of the member from a chat. |
 | `error` | gateway to member | It rejects a frame of the member. |
 
 Every frame is a JSON text frame with a `type` field, and a binary frame is not valid.
