@@ -17,12 +17,12 @@
  * The name under which a contact is stored is `contact/` and the account.
  * The name of a key is not encrypted (see `store.ts`).
  *
- * A pinned key changes in two ways only: `pin` with the state `invited`
- * replaces it, because a new invite link is the decision of the person, and
- * `verify` makes the presented key the pinned key of a contact in the state
- * `changed`, because the person compared the number of that key. `present`
- * never replaces a pinned key, and `pin` with the state `introduced` replaces
- * nothing and lowers no state.
+ * Only `pin` creates a contact, and only `pin` with the state `invited`
+ * replaces a pinned key, because a new invite link is the decision of the
+ * person. `verify` names the identity key whose safety number the person
+ * compared: the contact becomes `verified` with that key as its pinned key.
+ * `present` never replaces a pinned key, and `pin` with the state `introduced`
+ * replaces nothing and lowers no state.
  *
  * ## The check of a member
  *
@@ -31,7 +31,8 @@
  * certificate, and if the identity key of the certificate is the pinned key of
  * its account. A connection token is no certificate, so a token that the
  * gateway signed is no evidence. The check knows no account that is not a
- * contact: it pins no key by itself and sends no request.
+ * contact: it pins no key by itself and sends no request. `present` refuses an
+ * account that is no contact, so that no key is pinned on first use.
  *
  * Every key is named by the base64url of its 32 public key bytes (see
  * `identity.ts`).
@@ -61,16 +62,31 @@ export interface ContactBook {
   /** The contact of an account, or `null` if the account is no contact. */
   read(account: string): Promise<Outcome<Contact | null>>;
   /**
-   * Pins an identity key for an account.
+   * Pins an identity key for an account. This is the only way to create a contact.
    *
-   * The state `invited` replaces an earlier key. The state `introduced` keeps
-   * an earlier contact as it is. Every other state is refused.
+   * The state `invited` replaces an earlier key, and keeps the state
+   * `verified` of a contact whose pinned key is that key. The state
+   * `introduced` keeps an earlier contact as it is. Every other state is
+   * refused.
    */
   pin(account: string, identityKey: string, state: string): Promise<Outcome<Contact>>;
-  /** Confirms the identity key of a contact, after the person compared the safety number. */
-  verify(account: string): Promise<Outcome<Contact>>;
-  /** Records the identity key that an account presents. */
-  present(account: string, identityKey: string): Promise<Outcome<Contact>>;
+  /**
+   * Confirms the identity key whose safety number the person compared.
+   *
+   * The contact becomes `verified` and keeps the pinned key. A contact in the
+   * state `changed` whose presented key is the given key gets that key as its
+   * pinned key. Every other key is refused, and an account that is no contact
+   * stays without a contact.
+   */
+  verify(account: string, key: string): Promise<Outcome<Contact>>;
+  /**
+   * Records the identity key that an account presents.
+   *
+   * The contact keeps its pinned key, the key becomes its presented key and
+   * its state becomes `changed`. An account that is no contact is refused and
+   * stays without a contact.
+   */
+  present(account: string, key: string): Promise<Outcome<Contact>>;
 }
 
 /** The prefix of the name under which the encrypted storage holds a contact. */
@@ -139,32 +155,36 @@ export function openContactBook(store: SealedStore): ContactBook {
         // An introduction gives a key to an account that has none. An account
         // that has a pinned key keeps it and keeps its state.
         if (state === INTRODUCED && contact !== null) return success(contact);
+        // A link with the key that the persons already compared changes nothing.
+        if (state === INVITED && contact !== null && contact.state === VERIFIED && contact.identityKey === identityKey) {
+          return success(contact);
+        }
         return save({ account, identityKey, state, presentedKey: null });
       });
     },
 
-    verify(account: string): Promise<Outcome<Contact>> {
+    verify(account: string, key: string): Promise<Outcome<Contact>> {
       return enqueue(async () => {
         const existing = await load(account);
         if (!existing.ok) return existing;
         const contact = existing.value;
         if (contact === null) return refused("unknown_member");
-        if (contact.state === CHANGED && contact.presentedKey !== null) {
-          return save({ account, identityKey: contact.presentedKey, state: VERIFIED, presentedKey: null });
-        }
-        return save({ account, identityKey: contact.identityKey, state: VERIFIED, presentedKey: null });
+        // Only the key that the person compared is confirmed. A key that
+        // arrived after the comparison is refused, and nothing is stored.
+        if (contact.identityKey !== key && contact.presentedKey !== key) return refused("changed_key");
+        return save({ account, identityKey: key, state: VERIFIED, presentedKey: null });
       });
     },
 
-    present(account: string, identityKey: string): Promise<Outcome<Contact>> {
+    present(account: string, key: string): Promise<Outcome<Contact>> {
       return enqueue(async () => {
         const existing = await load(account);
         if (!existing.ok) return existing;
         const contact = existing.value;
-        // A key that the account presents for the first time is an introduction.
-        if (contact === null) return save({ account, identityKey, state: INTRODUCED, presentedKey: null });
-        if (contact.identityKey === identityKey || contact.presentedKey === identityKey) return success(contact);
-        return save({ account, identityKey: contact.identityKey, state: CHANGED, presentedKey: identityKey });
+        // Only `pin` creates a contact, so that no key is pinned on first use.
+        if (contact === null) return refused("unknown_member");
+        if (contact.identityKey === key || contact.presentedKey === key) return success(contact);
+        return save({ account, identityKey: contact.identityKey, state: CHANGED, presentedKey: key });
       });
     },
   };

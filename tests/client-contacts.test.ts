@@ -203,6 +203,21 @@ test("IDN-7 IDN-34: another identity key sets the contact to changed", async () 
     presentedKey: third.identity.identityKey,
   });
 
+  // The confirmation of the pinned key keeps the pinned key and ends the state `changed`.
+  expect(expectValue(await a1.book.verify("a2", a2.identity.identityKey))).toEqual({
+    account: "a2",
+    identityKey: a2.identity.identityKey,
+    state: "verified",
+    presentedKey: null,
+  });
+  expectFailure(await checkMember(a1.book, lost.identity.certificate, await signatureKeyOf(lost.identity)), "changed_key");
+  expect(await contactOf(a1.book, "a2")).toEqual({
+    account: "a2",
+    identityKey: a2.identity.identityKey,
+    state: "changed",
+    presentedKey: lost.identity.identityKey,
+  });
+
   // The other book knows nothing of the new key.
   expect(await contactOf(a2.book, "a1")).toEqual(invited("a1", a1.identity.identityKey));
 });
@@ -323,11 +338,17 @@ test("IDN-36: a pinned key changes only after a link or a confirmation", async (
     presentedKey: k2,
   });
 
-  // A confirmation pins the presented key.
-  expect(expectValue(await a1.book.verify("a2"))).toEqual({ account: "a2", identityKey: k2, state: "verified", presentedKey: null });
+  // A confirmation of the presented key pins it.
+  expect(expectValue(await a1.book.verify("a2", k2))).toEqual({ account: "a2", identityKey: k2, state: "verified", presentedKey: null });
 
-  // An introduction lowers no state.
+  // An introduction lowers no state, and a link with the same key keeps the state `verified`.
   expect(expectValue(await a1.book.pin("a2", k0, "introduced"))).toEqual({
+    account: "a2",
+    identityKey: k2,
+    state: "verified",
+    presentedKey: null,
+  });
+  expect(expectValue(await a1.book.pin("a2", k2, "invited"))).toEqual({
     account: "a2",
     identityKey: k2,
     state: "verified",
@@ -359,6 +380,10 @@ test("IDN-36: a pinned key changes only after a link or a confirmation", async (
   }
   expect((await contactOf(a1.book, "a2")).identityKey).toBe(k2);
 
+  // A link for a changed contact makes the contact `invited`, also with the key that is pinned.
+  expect(expectValue(await a1.book.pin("a2", k2, "invited"))).toEqual(invited("a2", k2));
+  expect(expectValue(await a1.book.pin("a2", k2, "invited"))).toEqual(invited("a2", k2));
+
   // A new invite link replaces the pinned key and makes the contact `invited` again.
   expect(expectValue(await a1.book.pin("a2", k4, "invited"))).toEqual(invited("a2", k4));
   expect(await contactOf(a1.book, "a2")).toEqual(invited("a2", k4));
@@ -381,12 +406,57 @@ test("IDN-36: a pinned key changes only after a link or a confirmation", async (
     state: "introduced",
     presentedKey: null,
   });
-  expect(expectValue(await a1.book.present("a4", k1))).toEqual({
-    account: "a4",
+  // A presentation for an account that is no contact stores nothing.
+  expectFailure(await a1.book.present("a4", k1), "unknown_member");
+  expect(expectValue(await a1.book.read("a4"))).toBeNull();
+});
+
+test("IDN-36: a key that arrives during the comparison is not confirmed", async () => {
+  const a1 = await client("a1", "d1");
+  const devices = await Promise.all([client("a2", "d1"), client("a2", "d2"), client("a2", "d3"), client("a2", "d4")]);
+  const [first, second, third, fourth] = devices;
+  if (first === undefined || second === undefined || third === undefined || fourth === undefined) {
+    throw new Error("The test has no four devices.");
+  }
+  const k1 = first.identity.identityKey;
+  const k2 = second.identity.identityKey;
+  const k3 = third.identity.identityKey;
+  const k4 = fourth.identity.identityKey;
+  expectValue(await a1.book.pin("a2", k1, "invited"));
+
+  // `a2` presents K2, and the persons compare the number of K2.
+  expect(expectValue(await a1.book.present("a2", k2))).toEqual({
+    account: "a2",
     identityKey: k1,
-    state: "introduced",
+    state: "changed",
+    presentedKey: k2,
+  });
+
+  // During the comparison the gateway shows a certificate with K3.
+  expectFailure(await checkMember(a1.book, third.identity.certificate, await signatureKeyOf(third.identity)), "changed_key");
+  expect(await contactOf(a1.book, "a2")).toEqual({ account: "a2", identityKey: k1, state: "changed", presentedKey: k3 });
+
+  // The confirmation of K2 changes nothing: the pinned key stays K1 and K3 stays the presented key.
+  const refused = expectFailure(await a1.book.verify("a2", k2), "changed_key");
+  expect(refused.message).toBe("The identity key of the contact changed.");
+  expect(await contactOf(a1.book, "a2")).toEqual({ account: "a2", identityKey: k1, state: "changed", presentedKey: k3 });
+
+  // A key that the contact never presented is refused as well.
+  expectFailure(await a1.book.verify("a2", k4), "changed_key");
+  expect(await contactOf(a1.book, "a2")).toEqual({ account: "a2", identityKey: k1, state: "changed", presentedKey: k3 });
+
+  // The confirmation of K3 pins K3.
+  expect(expectValue(await a1.book.verify("a2", k3))).toEqual({
+    account: "a2",
+    identityKey: k3,
+    state: "verified",
     presentedKey: null,
   });
+
+  // After that K2 is a key like every key that is not pinned.
+  expectFailure(await a1.book.verify("a2", k2), "changed_key");
+  expectFailure(await a1.book.verify("a2", k4), "changed_key");
+  expect(await contactOf(a1.book, "a2")).toEqual({ account: "a2", identityKey: k3, state: "verified", presentedKey: null });
 });
 
 test("IDN-38: only a confirmation gives the state verified", async () => {
@@ -403,13 +473,16 @@ test("IDN-38: only a confirmation gives the state verified", async () => {
   expectFailure(await a1.book.pin("a2", a2.identity.identityKey, "verified"), "state");
   expect((await contactOf(a1.book, "a2")).state).toBe("invited");
 
-  // The confirmation of the person sets `verified`.
-  expect(expectValue(await a1.book.verify("a2")).state).toBe("verified");
+  // The confirmation of the person sets `verified`, and a link with the same key keeps it.
+  expect(expectValue(await a1.book.verify("a2", a2.identity.identityKey)).state).toBe("verified");
   expect((await contactOf(a1.book, "a2")).state).toBe("verified");
-  expect(expectValue(await a1.book.verify("a2")).state).toBe("verified");
+  expect(expectValue(await a1.book.verify("a2", a2.identity.identityKey)).state).toBe("verified");
+  expect(expectValue(await a1.book.pin("a2", a2.identity.identityKey, "invited")).state).toBe("verified");
 
-  // An account that is no contact cannot be confirmed and is no member.
-  expectFailure(await a1.book.verify("a3"), "unknown_member");
+  // An account that is no contact cannot be confirmed, cannot present a key and is no member.
+  expectFailure(await a1.book.verify("a3", a3.identity.identityKey), "unknown_member");
+  expectFailure(await a1.book.present("a3", a3.identity.identityKey), "unknown_member");
+  expect(expectValue(await a1.book.read("a3"))).toBeNull();
   const refused = expectFailure(
     await checkMember(a1.book, a3.identity.certificate, await signatureKeyOf(a3.identity)),
     "unknown_member",
