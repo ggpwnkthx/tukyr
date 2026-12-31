@@ -16,10 +16,26 @@
  * its member by the bare device identifier and a group lists its members by
  * the same identifier, so a device identifier that two accounts share would
  * name two devices (PSH-33). A registration whose device identifier is already
- * registered to another account gets status 409 and writes nothing. The check
- * comes before every write and before the step that removes the devices of
- * other accounts, and it holds for every platform, the platform `none`
- * included.
+ * registered to another account gets status 409 and writes nothing, unless it
+ * takes the device over: a registration that carries a token whose value is
+ * exactly the stored token of the holder gets the device of the holder. The
+ * gateway removes the record of the holder and the pending events of the
+ * holder, and then registers the device for the new account with status 201
+ * (PSH-34). The token shows that the registration comes from the installation
+ * whose device the holder was, as a browser keeps its device identifier in
+ * local storage when a second person signs in on the same phone. A tokenless
+ * registration never takes a device over, and a registration whose token is
+ * not the token of the holder gets status 409 and writes nothing. The check
+ * comes before every write, and it holds for every platform, the platform
+ * `none` included.
+ *
+ * `resolveHeldIdentifier` is that rule, and `POST /v1/webapp/registration`
+ * calls it as well, so that both registration routes treat a held identifier
+ * in the same way. A takeover removes the holder before the record of the new
+ * account is written, so a registration that fails after the removal leaves
+ * the identifier unregistered. A store whose keys cannot be listed, or whose
+ * record of a holder cannot be read, gets status 500 and writes nothing: the
+ * gateway cannot tell whether the registration takes the device over.
  *
  * A device token belongs to one device of one account: a registration whose
  * token is the token of a device of another account removes that device and
@@ -46,14 +62,23 @@
  * subscription module gives. A subscription that fails a check gets status
  * 400 and writes nothing.
  *
- * The module writes no device token to a log. It keeps one piece of state of
- * its own: the registrations and the removals of one device identifier take
- * their turn, so that two requests of two accounts for one identifier cannot
- * both pass the check, and so that a registration cannot write the record of
- * a device that a removal has just removed.
+ * The module writes no device token to a log. It keeps no state of its own:
+ * the registrations and the removals of one device identifier take their turn
+ * through `inTurn` of `src/push/turns.ts`, which both registration routes
+ * share. Two requests of two accounts for one identifier cannot both pass the
+ * check, whatever route they use, and a registration cannot write the record
+ * of a device that a removal has just removed.
  * The checks of a web push subscription belong to the subscription module,
  * and the check of the addresses of its endpoint belongs to the endpoint
  * module.
+ *
+ * `registry` is the registry of the open sessions, the last parameter of
+ * `registerDevice`. The wiring of the gateway process MUST pass it: a
+ * registration that takes a device over, and a registration that removes a
+ * device of another account with the same token, close the open sessions of
+ * the removed device with `closeSessionsOfDevice` when they get the registry.
+ * A caller that passes no registry registers devices as before and closes no
+ * session, which leaves the sessions of a removed device open.
  *
  * The registration of a web push device resolves the host of the endpoint
  * through the `lookup` argument of `registerDevice`, and it refuses a host
@@ -74,6 +99,7 @@ import { problem } from "../http/answers.ts";
 import type { Router } from "../http/router.ts";
 import { removePendingEventsOfDevice } from "../messaging/queue.ts";
 import { checkEndpointBeforeSend, type DnsLookup } from "./endpoint.ts";
+import { inTurn } from "./turns.ts";
 import {
   checkSubscription,
   matchDeviceBySubscription,
@@ -112,24 +138,15 @@ const NOTIFIER = "notifier";
 const DEVICE_RECORD_KIND = "device";
 
 /**
- * The requests that wait for their turn, by device identifier.
- *
- * The value of an identifier is the promise that settles when the request
- * that holds the turn has finished. An identifier leaves the map when its
- * last request has finished, so the map holds only the identifiers that are
- * being registered or removed.
- */
-const turns = new Map<string, Promise<void>>();
-
-/**
  * Adds the route `POST /v1/devices` to the router.
  *
  * A request without a valid connection token or without a valid proof of
  * possession gets status 401. A body whose device identifier, platform or
  * token is not valid, a platform without a configured adapter and a web push
  * subscription that fails a check get status 400. A device identifier that is
- * registered to another account gets status 409. A record that cannot be read
- * or written gets status 500.
+ * registered to another account gets status 409, unless the registration
+ * takes the device over. A record that cannot be read or written gets status
+ * 500.
  *
  * `lookup` resolves the host of the endpoint of a web push subscription. The
  * wiring of the gateway process must pass `systemDnsLookup` of
@@ -137,6 +154,12 @@ const turns = new Map<string, Promise<void>>();
  * device without the check of the addresses of its host, and a host whose
  * addresses cannot be resolved gets status 500. A test passes a lookup that
  * gives the addresses of its choice.
+ *
+ * `registry` is the registry of the open sessions. The wiring of the gateway
+ * process must pass it: a registration that takes a device over or removes a
+ * device of another account with the same token closes the open sessions of
+ * the removed device when it gets the registry, and a caller without a
+ * registry closes no session. The header comment of this module tells why.
  */
 export function registerDevice(
   router: Router,
@@ -146,6 +169,7 @@ export function registerDevice(
   config: Config,
   records: RecordStore,
   lookup?: DnsLookup,
+  registry?: SessionRegistry,
 ): void {
   router.add("POST", "/v1/devices", async (request) => {
     const claims = await check(request);
@@ -188,9 +212,12 @@ export function registerDevice(
     }
 
     const account = claims.value.subject;
-    // The registrations of one device identifier take their turn, so that two
-    // requests of two accounts for one identifier cannot both pass the check.
-    return inTurn(registration.deviceId, () => registerKnownDevice(account, registration, token, store, records));
+    // The registrations of one device identifier take their turn, whatever
+    // route they use, so that two requests of two accounts for one identifier
+    // cannot both pass the check.
+    return inTurn(registration.deviceId, () =>
+      registerKnownDevice(account, registration, token, store, records, registry),
+    );
   });
 }
 
@@ -198,11 +225,13 @@ export function registerDevice(
  * Registers a device for an account, one registration of the identifier at a
  * time.
  *
- * The registration first looks for an account that already holds the device
- * identifier. A holder of another account refuses the registration with status
- * 409 before anything is written. Then the registration reads the record of
- * the device, writes the new record, and removes the devices of other accounts
- * that hold the token of the new record.
+ * The registration first settles the device identifier with
+ * `resolveHeldIdentifier`: a holder of another account refuses the
+ * registration with status 409 before anything is written, unless the
+ * registration takes the device over. Then the registration reads the record
+ * of the device, writes the new record, and removes the devices of other
+ * accounts that hold the token of the new record. A registration that took a
+ * device over answers with status 201.
  *
  * The token is the token of the registration, or the token that the checks of
  * a web push subscription gave.
@@ -213,14 +242,10 @@ async function registerKnownDevice(
   token: string | null,
   store: DeviceStore,
   records: RecordStore,
+  registry: SessionRegistry | undefined,
 ): Promise<Response> {
-  const keys = await records.list(DEVICE_RECORD_KIND);
-  // A store whose keys cannot be listed refuses the registration: it cannot
-  // tell whether the identifier belongs to another account.
-  if (!keys.ok) return problem(500, "Internal Server Error", "The records of the devices cannot be read.");
-  if (keys.value.some((key) => isHeldByAnotherAccount(key, account, registration.deviceId))) {
-    return problem(409, "Conflict", "The device identifier belongs to another account.");
-  }
+  const held = await resolveHeldIdentifier(store, records, registry, account, registration.deviceId, token);
+  if (!held.ok) return heldIdentifierProblem(held);
 
   const key = deviceKey(account, registration.deviceId);
   const known = await store.read(key);
@@ -265,10 +290,102 @@ async function registerKnownDevice(
       if (!events.ok) {
         return problem(500, "Internal Server Error", "The pending events of a device of another account cannot be removed.");
       }
+      // The device is gone, so its sessions end with it.
+      if (registry !== undefined) closeSessionsOfDevice(registry, holder.account, holder.deviceId);
     }
   }
 
-  return deviceAnswer(known.ok ? 200 : 201, record.kind, record.deviceId);
+  return deviceAnswer(held.value === "taken" || !known.ok ? 201 : 200, record.kind, record.deviceId);
+}
+
+/**
+ * The state of a device identifier for a registration, after the check of the
+ * accounts that hold it.
+ *
+ * - `free`: no other account holds the identifier.
+ * - `taken`: another account held the identifier, the registration carried the
+ *   token of the holder, and the holder was removed with its pending events.
+ */
+export type HeldIdentifier = "free" | "taken";
+
+/**
+ * Settles a device identifier that another account may hold.
+ *
+ * The function is the one rule for a held identifier, and both registration
+ * routes call it inside the turn of the identifier. It writes nothing unless
+ * it takes the device over.
+ *
+ * - No other account holds the identifier: `success("free")`.
+ * - Another account holds the identifier and the registration carries a token
+ *   whose value is exactly the stored token of every holder: the record and
+ *   the pending events of each holder are removed, the open sessions of the
+ *   holder are closed when `registry` is given, and the function gives
+ *   `success("taken")`. The caller registers the device for its account with
+ *   status 201.
+ * - Another account holds the identifier and the registration carries no
+ *   token, or a token that is not the stored token of a holder: nothing is
+ *   written and the function gives
+ *   `failure("conflict", "The device identifier belongs to another account.")`.
+ * - The records cannot be read, or a holder cannot be removed: the function
+ *   gives a failure of the reason `unreadable`, and `heldIdentifierProblem`
+ *   answers it with status 500.
+ *
+ * `token` is the token of the registration, or the token that the checks of a
+ * web push subscription gave.
+ */
+export async function resolveHeldIdentifier(
+  store: DeviceStore,
+  records: RecordStore,
+  registry: SessionRegistry | undefined,
+  account: string,
+  deviceId: string,
+  token: string | null,
+): Promise<Outcome<HeldIdentifier>> {
+  const keys = await records.list(DEVICE_RECORD_KIND);
+  // A store whose keys cannot be listed refuses the registration: it cannot
+  // tell whether the identifier belongs to another account.
+  if (!keys.ok) return failure("unreadable", "The records of the devices cannot be read.");
+  const holderKeys = keys.value.filter((key) => isHeldByAnotherAccount(key, account, deviceId));
+  if (holderKeys.length === 0) return success("free");
+  // A tokenless registration never takes a device over.
+  if (token === null) return conflict();
+
+  // Every holder is read before anything is written, so that a registration
+  // that takes no device over leaves every holder in its account.
+  const holders: DeviceRecord[] = [];
+  for (const key of holderKeys) {
+    const holder = await store.read(key);
+    if (!holder.ok) {
+      // The record left the store after the list: no account holds it any more.
+      if (isMissing(holder)) continue;
+      return failure("unreadable", "The record of the device cannot be read.");
+    }
+    if (holder.value.token !== token) return conflict();
+    holders.push(holder.value);
+  }
+
+  for (const holder of holders) {
+    const removed = await store.remove(deviceKey(holder.account, holder.deviceId));
+    if (!removed.ok) return failure("unreadable", "A device of another account cannot be removed.");
+    const events = await removePendingEventsOfDevice(records, holder.account, holder.deviceId);
+    if (!events.ok) {
+      return failure("unreadable", "The pending events of a device of another account cannot be removed.");
+    }
+    if (registry !== undefined) closeSessionsOfDevice(registry, holder.account, holder.deviceId);
+  }
+  return success("taken");
+}
+
+/**
+ * Gives the problem of a registration whose device identifier another account
+ * holds and that does not take the device over, or whose records cannot be
+ * read: status 409 for a conflict, and status 500 for everything else.
+ */
+export function heldIdentifierProblem(outcome: Failure | Unknown): Response {
+  if (outcome.kind === "failure" && outcome.reason === "conflict") {
+    return problem(409, "Conflict", outcome.message);
+  }
+  return problem(500, "Internal Server Error", detail(outcome));
 }
 
 /**
@@ -318,8 +435,8 @@ async function firstHolderOfOtherAccount(
  * empty body.
  *
  * The removal takes its turn with the registrations of the same device
- * identifier, so that a registration that waits behind it cannot write the
- * record of the device after the removal answered.
+ * identifier on both registration routes, so that a registration that waits
+ * behind it cannot write the record of the device after the removal answered.
  */
 export function removeDevice(
   router: Router,
@@ -459,31 +576,6 @@ function parseRegistration(text: string): Outcome<DeviceRegistration> {
 }
 
 /**
- * Runs a step after the steps that wait for the same device identifier.
- *
- * The step runs whether the step before it succeeded or failed, so a
- * registration that threw does not hold up the registrations behind it.
- *
- * The turn of an identifier is a promise that never rejects, so a step that
- * throws settles its turn at once for the steps behind it.
- */
-async function inTurn<T>(deviceId: string, step: () => Promise<T>): Promise<T> {
-  const before = turns.get(deviceId) ?? Promise.resolve();
-  const result = before.then(step, step);
-  const finished = result.then(
-    () => undefined,
-    () => undefined,
-  );
-  turns.set(deviceId, finished);
-  try {
-    return await result;
-  } finally {
-    // The identifier leaves the map when no request waits behind this one.
-    if (turns.get(deviceId) === finished) turns.delete(deviceId);
-  }
-}
-
-/**
  * Tells whether the key of a record of a device is the key of the device
  * identifier in an account other than the given account.
  *
@@ -498,6 +590,11 @@ function isHeldByAnotherAccount(key: string, account: string, deviceId: string):
 /** The key of the record of a device: the account, the character `/` and the device identifier. */
 function deviceKey(account: string, deviceId: string): string {
   return `${account}/${deviceId}`;
+}
+
+/** The refusal of a registration that does not take the device of another account over. */
+function conflict(): Failure {
+  return failure("conflict", "The device identifier belongs to another account.");
 }
 
 /** Tells whether the outcome is the failure of a record that does not exist. */
