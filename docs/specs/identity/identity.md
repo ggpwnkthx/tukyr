@@ -79,7 +79,9 @@ A stolen link lets the thief redeem it first, thus the creator decides about eac
 ### 4.4 The states of an invite
 
 The creator needs time to decide, so a redemption keeps the invite for at least 7 more days.
-A declined redemption changes no grant that another invite between the two accounts still needs.
+A declined redemption changes no grant that another waiting invite of the same two accounts in the same direction still needs.
+An accepted redemption confirms the grants of both accounts, so a later decline of another invite does not remove them.
+If the redeemer removed the grant before the decline, the decline does not bring it back.
 The removal or the expiry of a waiting invite changes no grant, because the redeemer permitted the messages of the creator.
 
 Table 1 gives the states of an invite.
@@ -214,7 +216,7 @@ The digits of an account come from 5200 rounds of SHA-512 over the version, the 
 | IDN-28 | Present an acceptance of account `a2` in a redemption of account `a3`. Make sure that the client library refuses it. |
 | IDN-29 | Redeem an invite of `a1` as `a2`. Make sure that `a2` has a grant for `a1` and that `a1` has no grant for `a2`. |
 | IDN-30 | Accept the redemption of `a2`. Make sure that `a1` has a grant for `a2` and the state is `accepted`. |
-| IDN-31 | Decline the redemption of `a2`. Make sure that `a2` has no grant for `a1` and the state is `declined`. Redeem two invites of `a1` as `a2`, accept one and decline the other. Make sure that `a2` keeps its grant for `a1`. |
+| IDN-31 | Decline the redemption of `a2`. Make sure that `a2` has no grant for `a1` and the state is `declined`. Redeem two invites of `a1` as `a2`, accept one and decline the other. Make sure that `a2` keeps its grant for `a1`. Give `a2` a grant for `a1`, redeem an invite, remove the grant and decline. Make sure that `a2` has no grant for `a1`. |
 | IDN-39 | Redeem an invite 60 seconds before its expiry. Make sure that `a1` can accept it 6 days later. |
 | IDN-32 | Create, redeem and accept an invite. Make sure that no log line holds one of the three values. |
 | IDN-33 | Trade one invite link between two clients. Make sure that each client holds the identity key of the other in the state `invited`. |

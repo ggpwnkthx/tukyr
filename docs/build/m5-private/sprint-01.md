@@ -243,7 +243,7 @@ Expected: `7 pass`, `0 fail`; exit code 0.
 4. Answer `problem(400, "Invalid redemption", "The invite belongs to this account.")`, `problem(403, "Forbidden", "The redemption key is not valid.")` and `problem(409, "Conflict", "The invite is used.")` for the others.
 5. Hold one lock for each invite during the check and the write. An accepted redemption sets the state `waiting`, the redeemer and the acceptance, and sets the grant of the redeemer for the creator. The answer names the creator in `account`.
 6. `PUT /v1/invites/{invite}/decision` of the creator takes `accepted` or `declined` for the state `waiting`. Answer another state with `problem(409, "Conflict", "The invite waits for no decision.")`.
-7. `accepted` sets the grant of the creator for the redeemer. `declined` puts the grant of the redeemer back to its state before the redemption, unless another invite between the two accounts is `waiting` or `accepted`.
+7. `accepted` sets the grant of the creator for the redeemer. `accepted` also makes `granted` the earlier state of each other waiting invite of the two accounts. `declined` puts a grant that is still `granted` back to its earlier state, unless the same redeemer has another waiting invite of the creator.
 8. If a grant is not written, answer status 500 and keep the earlier state of the invite.
 
 **Tests**
