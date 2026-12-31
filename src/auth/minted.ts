@@ -7,17 +7,23 @@
  * new key with a new random identifier. The public key is the only key that
  * leaves the module, through the member `publicKey`.
  *
- * `mint` signs a connection token with that key. The header of the token is
+ * `mint` signs a token with that key. The header of the token is
  * `{ typ: "at+jwt", alg: "EdDSA", kid }`, and its claims are the issuer of the
  * key, the audience, the subject, the scope, `iat`, `nbf`, `exp`, a random
  * `jti` and `cnf.jkt`. The `iat` and the `nbf` of a token are the time of the
  * clock, and its `exp` is the `expiresAt` of the claims.
  *
- * Minting refuses an empty subject, audience, scope or `jkt`, and an expiry
- * that is not later than the time of the clock, so that the gateway never signs
- * a token that its own check refuses for one of those reasons. The module
- * keeps no token and no claim after it gives its result, and no message of a
- * failure names a claim, a key or a token.
+ * A registration token is such a token whose scope is `REGISTRATION_SCOPE`
+ * and that names its device in the claim `device_id`: the claim is in the
+ * token only if the claims give a `deviceId`. A connection token names no
+ * device.
+ *
+ * Minting refuses an empty subject, audience, scope or `jkt`, a `deviceId`
+ * that is empty or holds the character `/`, and an expiry that is not later
+ * than the time of the clock, so that the gateway never signs a token that
+ * its own check refuses for one of those reasons. The module keeps no token
+ * and no claim after it gives its result, and no message of a failure names a
+ * claim, a key or a token.
  */
 
 import type { Clock } from "../clock.ts";
@@ -35,6 +41,8 @@ export interface MintedClaims {
   jkt: string;
   /** The expiry of the token in whole seconds since the Unix epoch. */
   expiresAt: number;
+  /** The device that a registration token names. A connection token has no such claim. */
+  deviceId?: string;
 }
 
 /** The key of the gateway, which signs the connection tokens of the token exchange. */
@@ -52,6 +60,13 @@ export interface GatewayKey {
 /** The type of a connection token in its header. */
 const TOKEN_TYPE = "at+jwt";
 
+/**
+ * The scope of a registration token, its only scope. It is never the scope of
+ * a connection token: `loadConfig` refuses the setting `OIDC_SCOPE` with this
+ * value when the configuration lists an issuer of the token exchange.
+ */
+export const REGISTRATION_SCOPE = "device_registration";
+
 /** The algorithm of the key of the gateway, as the header of a token names it. */
 const ALGORITHM = "EdDSA";
 
@@ -66,6 +81,7 @@ const MESSAGES = {
   audience: "The audience of the connection token is empty.",
   scope: "The scope of the connection token is empty.",
   jkt: "The connection token is not bound to a key.",
+  device: "The registration token names no device.",
   expiry: "The connection token has expired.",
   signing: "The connection token cannot be signed.",
 } as const;
@@ -94,6 +110,8 @@ export async function createGatewayKey(issuer: string): Promise<GatewayKey> {
       if (typeof claims.audience !== "string" || claims.audience === "") return refused("audience");
       if (typeof claims.scope !== "string" || claims.scope === "") return refused("scope");
       if (typeof claims.jkt !== "string" || claims.jkt === "") return refused("jkt");
+      const deviceId = claims.deviceId;
+      if (deviceId !== undefined && (typeof deviceId !== "string" || !isDeviceId(deviceId))) return refused("device");
       if (!(claims.expiresAt > now)) return refused("expiry");
 
       const header = { typ: TOKEN_TYPE, alg: ALGORITHM, kid };
@@ -107,6 +125,7 @@ export async function createGatewayKey(issuer: string): Promise<GatewayKey> {
         exp: claims.expiresAt,
         jti: identifier(),
         cnf: { jkt: claims.jkt },
+        ...(claims.deviceId === undefined ? {} : { device_id: claims.deviceId }),
       };
       const signingInput = `${encode(header)}.${encode(payload)}`;
       try {
@@ -117,6 +136,11 @@ export async function createGatewayKey(issuer: string): Promise<GatewayKey> {
       }
     },
   };
+}
+
+/** Tells whether a text names a device: it is not empty and holds no `/`. */
+function isDeviceId(value: string): boolean {
+  return value !== "" && !value.includes("/");
 }
 
 /** The failure of a reason of `MESSAGES`. */

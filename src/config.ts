@@ -16,6 +16,7 @@
 
 import { createECDH } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
+import { REGISTRATION_SCOPE } from "./auth/minted.ts";
 import { failure, success, type Outcome } from "./result.ts";
 
 /** The rules that tell which service may publish to which account and topic. */
@@ -485,10 +486,13 @@ export function loadConfig(env: Record<string, string | undefined>): Outcome<Con
   };
   // The exchange works with the tokens of the gateway: without the issuer,
   // the audience and the scope of the gateway it has no token to exchange.
+  // The exchange mints a registration token beside the connection token, and
+  // the two kinds are told apart by their scope alone: the scope of the
+  // connection token can never be the scope of the registration token.
   if (text(env, "TOKEN_EXCHANGE_ISSUERS") !== "") {
     if (oidcIssuer === "") mark("OIDC_ISSUER");
     if (oidcAudience === "") mark("OIDC_AUDIENCE");
-    if (oidcScope === "") mark("OIDC_SCOPE");
+    if (oidcScope === "" || oidcScope === REGISTRATION_SCOPE) mark("OIDC_SCOPE");
   }
   // The scopes of the sign-in are the scope of the gateway and more. The
   // scope that turns on the binding of the sign-in is a scope that the
