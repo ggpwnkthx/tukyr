@@ -62,6 +62,15 @@
  * `message_id`. A message that fails a check is not stored, and the failure
  * becomes an `error` frame.
  *
+ * This handler is the one of the card M2-S1-T05: it reads a frame that
+ * carries the keys `group_id`, `epoch` and `message`, and it queues no
+ * pending event for the message. The handler of the type `publish` that the
+ * gateway wires is `publishFrameHandler` of `src/messaging/publish.ts`
+ * (M2-S2-T08): it reads the keys of a publish request, checks them with
+ * `checkApplicationMessage` and stores the message with
+ * `storeApplicationMessage` before it queues one pending event for each
+ * member.
+ *
  * An accepted message is an event of its group: when the handler has a log,
  * it appends a `message` event with the epoch of the group, the member of the
  * session as sender and the text of the message as payload. The record of the
@@ -76,8 +85,28 @@
  * of an epoch gets its number before the commit that ends the epoch, so that
  * a member processes the events of an epoch before it processes the commit
  * that ends it.
+ *
+ * ## The copy of a message
+ *
+ * `removeApplicationMessage` removes the record of one application message.
+ * `droppingMessageCopies` gives a record store that calls it: the store
+ * removes the copies of a message when the last pending event of that message
+ * leaves the queue, so that the data directory keeps no copy of a message
+ * after its last pending event is gone (GTW-19). The gateway passes that
+ * store to the code that takes a pending event out of the queue: the handler
+ * of a `receipt` frame, the removal of the expired events and the removal of
+ * the events of a device.
+ *
+ * A message has up to three records that hold its text: the record of the
+ * kind `application-message` of this module, the record of the kind `message`
+ * of `src/messaging/publish.ts` and the record of the kind `group-event` of
+ * the log of the group events, whose payload is the text of the message. The
+ * store removes the three of them. It removes no record of an idempotency
+ * key, of a confirmation, of a receipt or of an alert: none of them holds a
+ * text of a message.
  */
 
+import { pendingEventOf, type PendingEvent } from "../messaging/queue.ts";
 import { failure, success, type Outcome } from "../result.ts";
 import type { FrameHandler } from "../session/frames.ts";
 import type { Session } from "../session/handshake.ts";
@@ -87,6 +116,15 @@ import { isGroupMember, withGroupLock, type GroupRecord, type GroupStore } from 
 
 /** The kind of the record of an application message in the record store. */
 const RECORD_KIND = "application-message";
+
+/** The kind of the record of a pending event in the record store. */
+const PENDING_EVENT_KIND = "pending-event";
+
+/** The kind of the record of a message of a publish request in the record store. */
+const MESSAGE_RECORD_KIND = "message";
+
+/** The kind of the record of a group event in the record store. */
+const GROUP_EVENT_KIND = "group-event";
 
 /** The characters of a base64url text: letters, digits, `_` and `-`, without padding. */
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
@@ -152,6 +190,130 @@ export async function storeApplicationMessage(
     return failure("invalid", "The group identifier and the message identifier of a message must not be empty and must not hold the character /.");
   }
   return records.write(RECORD_KIND, `${groupId}/${messageId}`, message);
+}
+
+/**
+ * Removes the record of one application message.
+ *
+ * The record has the kind `application-message` and the identifier
+ * `<groupId>/<messageId>`. A record that is not there is removed as well: the
+ * function succeeds when no record of the identifier exists. A group
+ * identifier or a message identifier that is empty or holds the character `/`
+ * names no record and gives `failure("invalid", ...)`.
+ */
+export async function removeApplicationMessage(
+  records: RecordStore,
+  groupId: string,
+  messageId: string,
+): Promise<Outcome<void>> {
+  if (!isName(groupId) || !isName(messageId)) {
+    return failure("invalid", "The group identifier and the message identifier of a message must not be empty and must not hold the character /.");
+  }
+  return records.remove(RECORD_KIND, `${groupId}/${messageId}`);
+}
+
+/**
+ * Gives a record store that drops the copies of a message when the last
+ * pending event of that message leaves the queue.
+ *
+ * The store does what the given store does, and its `remove` does one thing
+ * more for a record of the kind `pending-event`: it reads the pending event,
+ * removes it, and then looks whether another pending event of the same group
+ * and the same message is still in the queue. When none is left, it calls
+ * `removeApplicationMessage` for the message and removes the record of the
+ * kind `message` and the record of the kind `group-event` of the event.
+ *
+ * The check and the removals run in the turn of the group
+ * (`withGroupLock`), so that they cannot fall between the writes of the
+ * pending events of a message that is being accepted. A caller must not
+ * remove a pending event through this store while it holds the turn of the
+ * same group.
+ *
+ * `remove` gives the outcome of the removal of the pending event, and a
+ * failure of the check or of the removal of a copy is the failure of the
+ * call: the pending event is gone and a copy of its message is still in the
+ * data directory. A pending event whose record is not there, or is not a
+ * pending event, removes no copy. An event that is not a message event, a
+ * commit or a welcome, has no copy of a message and removes nothing.
+ */
+export function droppingMessageCopies(records: RecordStore): RecordStore {
+  return {
+    read(kind: string, id: string): Promise<Outcome<string>> {
+      return records.read(kind, id);
+    },
+
+    write(kind: string, id: string, value: string): Promise<Outcome<void>> {
+      return records.write(kind, id, value);
+    },
+
+    list(kind: string): Promise<Outcome<string[]>> {
+      return records.list(kind);
+    },
+
+    async remove(kind: string, id: string): Promise<Outcome<void>> {
+      if (kind !== PENDING_EVENT_KIND) return records.remove(kind, id);
+      const event = await pendingEventOfId(records, id);
+      const removed = await records.remove(kind, id);
+      if (!removed.ok || !event.ok) return removed;
+      return withGroupLock(event.value.groupId, () => dropCopiesWhenLast(records, event.value));
+    },
+  };
+}
+
+/**
+ * Removes the copies of the message of a pending event that left the queue,
+ * when no pending event of that message is in the queue any more.
+ */
+async function dropCopiesWhenLast(records: RecordStore, event: PendingEvent): Promise<Outcome<void>> {
+  const listed = await records.list(PENDING_EVENT_KIND);
+  if (!listed.ok) return listed;
+  for (const id of listed.value) {
+    const other = await pendingEventOfId(records, id);
+    if (!other.ok) {
+      // A record that is not a pending event and a record that went between the list and the read hold no event.
+      if (other.kind === "failure" && (other.reason === "not_found" || other.reason === "invalid")) continue;
+      return other;
+    }
+    if (other.value.groupId === event.groupId && other.value.messageId === event.messageId) return success(undefined);
+  }
+
+  // The log of the group events holds the text of the message: without its record there is nothing to remove.
+  const logged = await records.read(GROUP_EVENT_KIND, `${event.groupId}/${event.number}`);
+  if (!logged.ok) {
+    if (logged.kind === "failure" && logged.reason === "not_found") return success(undefined);
+    return logged;
+  }
+  if (!isMessageEvent(logged.value)) return success(undefined);
+
+  const application = await removeApplicationMessage(records, event.groupId, event.messageId);
+  if (!application.ok) return application;
+  const message = await records.remove(MESSAGE_RECORD_KIND, `${event.groupId}/${event.messageId}`);
+  if (!message.ok) return message;
+  return records.remove(GROUP_EVENT_KIND, `${event.groupId}/${event.number}`);
+}
+
+/** Reads the pending event of the identifier of its record, or a failure when the identifier names no pending event. */
+function pendingEventOfId(records: RecordStore, id: string): Promise<Outcome<PendingEvent>> {
+  const parts = id.split("/");
+  const account = parts[0] ?? "";
+  const member = parts[1] ?? "";
+  const group = parts[2] ?? "";
+  const number = parts[3] ?? "";
+  if (parts.length !== 4 || !/^\d+$/.test(number)) {
+    return Promise.resolve(failure("invalid", "The identifier of a pending event is the account, the member, the group and the number."));
+  }
+  return pendingEventOf(records, account, member, group, Number(number));
+}
+
+/** Tells whether the text of a record of the kind `group-event` is the record of a message event. */
+function isMessageEvent(value: string): boolean {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return false;
+  }
+  return isRecord(parsed) && parsed.kind === "message";
 }
 
 /**
