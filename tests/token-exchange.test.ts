@@ -1267,7 +1267,7 @@ describe("the token exchange", () => {
         expect(outcome.ok).toBe(false);
         if (outcome.kind !== "failure") throw new Error("The start is not a failure.");
         expect(outcome.reason).toBe("invalid");
-        expect(outcome.message).toBe("The public origin of the gateway must not be an issuer of the token exchange.");
+        expect(outcome.message).toBe("Missing or invalid settings: PUBLIC_ORIGIN. The public origin of the gateway must not be an issuer of the token exchange.");
       } finally {
         environment.cleanup();
         webApp.cleanup();

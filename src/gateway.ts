@@ -842,7 +842,7 @@ async function createExchange(
   if (config.tokenExchangeIssuers.length === 0) return success({ key: null, issuers: [], jobs: [] });
   if (origin === "") return failure("invalid", "Missing or invalid settings: PUBLIC_ORIGIN.");
   if (config.tokenExchangeIssuers.some((entry) => entry.issuer === origin)) {
-    return failure("invalid", "The public origin of the gateway must not be an issuer of the token exchange.");
+    return failure("invalid", "Missing or invalid settings: PUBLIC_ORIGIN. The public origin of the gateway must not be an issuer of the token exchange.");
   }
 
   const key = await createGatewayKey(origin);
