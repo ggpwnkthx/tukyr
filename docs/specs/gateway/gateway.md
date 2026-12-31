@@ -208,7 +208,7 @@ The request has this wire format:
 - The body is a JSON object with exactly the keys `id_token`, `binding_proof` and optionally `device_id` and `purpose`.
 - A `device_id` that is absent or null asks for a token of a service.
 - The key `purpose` is absent for a connection token.
-  Its only value is `device_registration`, which asks for a registration token and needs a `device_id`.
+  Its only value is `device_registration`, which asks for a registration token and needs a `device_id` that holds no `/`.
 
 The binding proof is a JSON Web Token with the type `dpop+jwt` that the bound key signs.
 Its header carries the public key of the bound key, whose key thumbprint is the key thumbprint of the bound key.
@@ -264,7 +264,7 @@ The gateway then mints a registration token:
 Only the path `POST /v1/devices` accepts a registration token, with a proof of possession as usual, and only for the `device_id` of its claim.
 A session and every other route refuse it, because its scope does not contain the configured scope.
 After the registration the client makes the normal exchange and gets its connection token.
-Another value of `purpose`, or the purpose `device_registration` without a `device_id`, is an invalid exchange request.
+Another value of `purpose`, or the purpose `device_registration` without a `device_id` or with a `device_id` that holds a `/`, is an invalid exchange request.
 
 The setting `token_types` of a listed issuer is the allowlist of the type `typ` of the access token at the exchange.
 Its default is `["at+jwt"]`.
@@ -279,7 +279,7 @@ Table 3: The refusals of the exchange
 | Status | Title | Reason |
 | --- | --- | --- |
 | 404 | `Not Found` | `TOKEN_EXCHANGE_ISSUERS` is absent, so the path is an unknown path (GTW-33). |
-| 400 | `Invalid exchange request` | The body is not a JSON object with exactly the keys `id_token` and `binding_proof` and optionally `device_id` and `purpose`, or `purpose` holds another value than `device_registration`, or `purpose` is `device_registration` and the body has no `device_id`. |
+| 400 | `Invalid exchange request` | The body is not a JSON object with exactly the keys `id_token` and `binding_proof` and optionally `device_id` and `purpose`, or `purpose` holds another value than `device_registration`, or `purpose` is `device_registration` and the body has no `device_id` or its `device_id` holds a `/`. |
 | 401 | `Invalid access token` | The access token is absent or fails a check against the listed issuer, or the token pair expires while the gateway handles the request. The detail of that last reason is `The token pair has expired.` |
 | 401 | `Invalid ID token` | The ID token fails a check against the listed issuer, or its type is not `dpop+id_token`. |
 | 401 | `Unbound token` | The ID token has no `cnf` claim, or its `cnf` claim holds neither a `jwk` nor a `jkt`. |
@@ -395,7 +395,7 @@ Table 3: The refusals of the exchange
 - **GTW-73** If `TOKEN_EXCHANGE_ISSUERS` is set and `PUBLIC_ORIGIN` is absent, the gateway must refuse to start and print the name `PUBLIC_ORIGIN`.
 - **GTW-74** If `TOKEN_EXCHANGE_ISSUERS` lists the `PUBLIC_ORIGIN` of the gateway as an issuer, the gateway must refuse to start.
 - **GTW-75** The issuer of a minted token must be the `PUBLIC_ORIGIN` of the gateway.
-- **GTW-76** The gateway must answer an exchange request with status 400 and the title `Invalid exchange request` if `purpose` holds another value than `device_registration`, or if `purpose` is `device_registration` and the body has no `device_id`.
+- **GTW-76** The gateway must answer an exchange request with status 400 and the title `Invalid exchange request` if `purpose` holds another value than `device_registration`, or if `purpose` is `device_registration` and the body has no `device_id` or its `device_id` holds a `/`.
 - **GTW-77** For an exchange request with `purpose` `device_registration`, the gateway must not require that the `device_id` is registered to the account of the pair.
 - **GTW-78** For an exchange request with `purpose` `device_registration`, the gateway must mint a registration token whose scope is exactly `device_registration` and never contains the configured scope.
 - **GTW-79** The registration token must carry the claim `device_id` with the device identifier of the request and the `cnf.jkt` claim of the key thumbprint of the signature key.
@@ -480,7 +480,7 @@ Table 3: The refusals of the exchange
 | GTW-73 | Start the gateway with `TOKEN_EXCHANGE_ISSUERS` and without `PUBLIC_ORIGIN`. Make sure that the gateway does not start and the output names the setting `PUBLIC_ORIGIN`. |
 | GTW-74 | Start the gateway with `PUBLIC_ORIGIN=https://gateway.example` and a `TOKEN_EXCHANGE_ISSUERS` whose issuer is `https://gateway.example`. Make sure that the gateway does not start. |
 | GTW-75 | Make an exchange and decode the minted token. Make sure that its `iss` claim is the `PUBLIC_ORIGIN` of the gateway. |
-| GTW-76 | Send an exchange request with `purpose` `other`. Make sure that the answer has status 400 and the title `Invalid exchange request`. Repeat with `purpose` `device_registration` and no `device_id`. |
+| GTW-76 | Send an exchange request with `purpose` `other`. Make sure that the answer has status 400 and the title `Invalid exchange request`. Repeat with `purpose` `device_registration` and no `device_id`, and with `purpose` `device_registration` and a `device_id` that holds a `/`. Make sure that each answer has status 400 and the title `Invalid exchange request`. |
 | GTW-77 | Send an exchange request for account `a1` with `device_id` `d9`, which is not registered, and `purpose` `device_registration`. Make sure that the answer has status 200. |
 | GTW-78 | Make an exchange with `purpose` `device_registration`. Decode the registration token. Make sure that its `scope` claim is exactly `device_registration`. |
 | GTW-79 | Make an exchange with `purpose` `device_registration` for `device_id` `d9` and a signature key. Decode the registration token. Make sure that its `device_id` claim is `d9` and that its `cnf.jkt` claim is the key thumbprint of the public key of the signature key. |
