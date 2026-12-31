@@ -38,6 +38,26 @@ export interface Config {
   dataDir: string;
   port: number;
   originAllowlist: string[];
+  /**
+   * The origin at which the gateway is reached, for example
+   * `https://gateway.example`, or the empty text when the setting
+   * `PUBLIC_ORIGIN` is absent.
+   *
+   * The gateway listens without TLS of its own, and the modules of the
+   * sessions, of the files of the web app and of the proofs of possession
+   * demand an `https` address: they refuse a session whose request is not
+   * encrypted, they answer 400 to a request of the web app whose URL is
+   * `http`, and a proof of possession is valid for the URL of its request
+   * only. The composition builds the request that a module sees with this
+   * origin, so that a module sees the address that the client used.
+   *
+   * The setting is for a deployment in which a proxy in front of the gateway
+   * ends TLS: the operator is responsible for the encryption in front of the
+   * gateway when it is set, because the gateway cannot check that the
+   * connection to the proxy is encrypted. The gateway reads no forwarded
+   * header (`X-Forwarded-Proto` is not read, SES-3 is deferred).
+   */
+  publicOrigin: string;
   // The token issuer.
   oidcIssuer: string;
   oidcAudience: string;
@@ -232,6 +252,7 @@ export function loadConfig(env: Record<string, string | undefined>): Outcome<Con
   const dataDir = required(env, "DATA_DIR", invalid);
   const port = integer(env, "PORT", DEFAULT_PORT, 0, 65535, invalid);
   const originAllowlist = list(env, "ORIGIN_ALLOWLIST", parseOrigin, invalid);
+  const publicOrigin = optionalOrigin(env, "PUBLIC_ORIGIN", invalid);
   const oidcIssuer = optionalUrl(env, "OIDC_ISSUER", invalid);
   const oidcAudience = text(env, "OIDC_AUDIENCE");
   const oidcScope = text(env, "OIDC_SCOPE");
@@ -369,6 +390,7 @@ export function loadConfig(env: Record<string, string | undefined>): Outcome<Con
     dataDir,
     port,
     originAllowlist,
+    publicOrigin,
     oidcIssuer,
     oidcAudience,
     oidcScope,
@@ -600,6 +622,33 @@ function parseUrl(entry: string): URL | null {
   if (url.protocol !== "https:" && url.protocol !== "http:") return null;
   if (url.username !== "" || url.password !== "") return null;
   return url;
+}
+
+/**
+ * The `https` origin of a text, or `null` if the text is not an `https`
+ * address whose path is `/` and that has no query and no fragment.
+ *
+ * The composition uses this function for the public origin that a caller
+ * passes to `startGateway` as well, so that the option and the setting
+ * `PUBLIC_ORIGIN` are checked by the same rule.
+ */
+export function httpsOrigin(value: string): string | null {
+  const url = parseUrl(value);
+  if (url === null || url.protocol !== "https:") return null;
+  if (url.pathname !== "/" || url.search !== "" || url.hash !== "") return null;
+  return url.origin;
+}
+
+/** An optional setting that is an `https` origin, or the empty text when the setting is absent. */
+function optionalOrigin(env: Record<string, string | undefined>, name: string, invalid: string[]): string {
+  const value = present(env, name);
+  if (value === undefined) return "";
+  const origin = httpsOrigin(value);
+  if (origin === null) {
+    invalid.push(name);
+    return "";
+  }
+  return origin;
 }
 
 /** An origin is the scheme, the host and the port of an `http` or `https` address, without a path. */
