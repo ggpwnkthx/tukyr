@@ -431,6 +431,63 @@ test("MSG-36: an event without a receipt comes again after 30 seconds", async ()
   expect(await receipts.due(now)).toMatchObject({ ok: false, reason: "corrupt" });
 });
 
+test("MSG-47: an event that was sent again is still late", async () => {
+  const record = groupRecord("g1", ["d1"]);
+  const message = await append("g1", "message", 0, "d1", text("message-1"));
+  await queue(record, pendingEvent("g1", message.number));
+
+  // The session of `d1` receives the event, and no receipt arrives.
+  const d1 = session("a1", "d1");
+  expect(value(await deliverPendingEvents(records, confirmations, d1, LIMIT, now))).toBe(1);
+
+  // 29 seconds after the first send, the receipt is not late.
+  now = NOW + 29;
+  expect(value(await receipts.late(now))).toEqual([]);
+
+  // 31 seconds after the first send the delivery runs first and sends the event again: the event is not due any more, and it is still late.
+  now = NOW + 31;
+  expect(value(await deliverPendingEvents(records, confirmations, d1, LIMIT, now))).toBe(1);
+  expect(value(await receipts.due(now))).toEqual([]);
+  expect(value(await receipts.late(now))).toEqual(["a1/d1/g1/1"]);
+
+  // The record of the entry keeps the time of the first send beside the time of the last send.
+  expect(JSON.parse(value(await records.read("event-receipt", "a1/d1/g1/1")))).toEqual({ sentAt: NOW + 31, firstSentAt: NOW, receiptAt: null });
+
+  // A later send does not change the time of the first send: the event stays late, whatever the number of its sends.
+  now = NOW + 62;
+  expect(value(await deliverPendingEvents(records, confirmations, d1, LIMIT, now))).toBe(1);
+  now = NOW + 91;
+  expect(value(await receipts.due(now))).toEqual([]);
+  expect(value(await receipts.late(now))).toEqual(["a1/d1/g1/1"]);
+
+  // A record without the time of the first send, which was written before that time was kept, counts its last send as its first send.
+  const other = groupRecord("g2", ["d1"]);
+  const second = await append("g2", "message", 0, "d1", text("message-2"));
+  await queue(other, pendingEvent("g2", second.number));
+  expect((await records.write("event-receipt", "a1/d1/g2/1", JSON.stringify({ sentAt: NOW + 91, receiptAt: null }))).ok).toBe(true);
+  expect(value(await receipts.late(NOW + 120))).toEqual(["a1/d1/g1/1"]);
+  expect(value(await receipts.late(NOW + 122))).toEqual(["a1/d1/g1/1", "a1/d1/g2/1"]);
+
+  // An event that expired is not late, although it is still in the queue, and the entry of an event that is gone is removed.
+  const third = groupRecord("g3", ["d1"]);
+  const expired = await append("g3", "message", 0, "d1", text("message-3"));
+  await queue(third, { ...pendingEvent("g3", expired.number), expiresAt: NOW + 100 });
+  expect((await records.write("event-receipt", "a1/d1/g3/1", JSON.stringify({ sentAt: NOW, receiptAt: null }))).ok).toBe(true);
+  expect((await records.write("event-receipt", "a1/d1/g4/1", JSON.stringify({ sentAt: NOW, receiptAt: null }))).ok).toBe(true);
+  expect(value(await receipts.late(NOW + 122))).toEqual(["a1/d1/g1/1", "a1/d1/g2/1"]);
+  expect(await records.read("event-receipt", "a1/d1/g3/1")).toMatchObject({ ok: true });
+  expect(await records.read("event-receipt", "a1/d1/g4/1")).toMatchObject({ ok: false, reason: "not_found" });
+
+  // The receipt of the member ends the lateness of its event.
+  expect(await table.handle(d1, { type: "receipt", group_id: "g1", number: 1 })).toMatchObject({ ok: true });
+  expect(value(await receipts.late(NOW + 122))).toEqual(["a1/d1/g2/1"]);
+
+  // The log refuses a time that is not a number of seconds, and a record that is not an entry.
+  expect(await receipts.late(Number.POSITIVE_INFINITY)).toMatchObject({ ok: false, reason: "invalid" });
+  expect((await records.write("event-receipt", "a1/d1/g2/9", "not-an-entry")).ok).toBe(true);
+  expect(await receipts.late(NOW + 122)).toMatchObject({ ok: false, reason: "corrupt" });
+});
+
 test("MSG-30: an expired event is not due", async () => {
   const record = groupRecord("g1", ["d1"]);
   const message = await append("g1", "message", 0, "d1", text("message-1"));

@@ -87,7 +87,7 @@
  * A member with an open session receives the message on its session and gets
  * a message alert only when a receipt is late: the receipt log of
  * `src/messaging/delivery.ts` holds a send for a pending message of the member
- * and no receipt, and 30 seconds passed since that send.
+ * and no receipt, and 30 seconds passed since the first send of that message.
  *
  * The lateness of the newest pending message alone is not enough. When
  * messages arrive more often than every 30 seconds to a session that hangs,
@@ -96,11 +96,11 @@
  * group and the topic as soon as any pending message of that group and topic
  * is late.
  *
- * The receipt log counts the 30 seconds from the last send of an event: an
- * event that the delivery sent again is not late until 30 seconds passed
- * since that send. A caller that sends the pending events of the sessions
- * again calls `requestLateAlerts` before it sends them again, so that the
- * events whose receipt is late are read before their 30 seconds start again.
+ * The receipt log counts the 30 seconds of the alert from the first send of
+ * an event, which a later send does not change: an event that the delivery
+ * sent again is still late. The alert does not depend on the order of the
+ * periodic work: a delivery that runs before `requestLateAlerts` or before
+ * the alert of a new message does not take the lateness of an event away.
  *
  * The module starts no timer. The periodic work calls `requestLateAlerts`,
  * which reads the late events of the receipt log and requests one alert for
@@ -279,7 +279,7 @@ const running = new WeakMap<RecordStore, Map<string, Promise<void>>>();
  *
  * A member with an open session gets an alert only when a receipt is late:
  * when any pending message of that member in the group and on the topic is
- * late, which the receipt log tells 30 seconds after the last send of that
+ * late, which the receipt log tells 30 seconds after the first send of that
  * message. The alert then names the newest pending message of the group and
  * the topic, whatever message is late.
  *
@@ -403,7 +403,7 @@ export async function requestOfflineAlerts(
  * the number of the requests that it sent through an adapter.
  *
  * The function reads the identifiers of the late events from
- * `openReceiptLog(records).due(clock.now())` and requests one alert for each
+ * `openReceiptLog(records).late(clock.now())` and requests one alert for each
  * device, group and topic that has a late message. The alert names the newest
  * pending message of that device, group and topic, whatever message of them
  * is late, and it carries the display text of that message.
@@ -420,10 +420,10 @@ export async function requestOfflineAlerts(
  * takes the clock of the gateway and a function that reads the record of a
  * group, like `createAlertPublisher`.
  *
- * The receipt log counts the 30 seconds from the last send of an event, so
- * the periodic work calls this function before it sends the pending events of
- * the sessions again: a send starts the 30 seconds of an event again, and an
- * event that was sent again right before this call is not late.
+ * The receipt log counts the 30 seconds from the first send of an event,
+ * which a later send does not change: an event that the delivery sent again
+ * is still late, so the periodic work may call this function and the delivery
+ * in any order.
  *
  * The function removes no record of a request: the periodic work calls
  * `removeStaleAlertRequests` for that.
@@ -442,8 +442,8 @@ export async function requestLateAlerts(
   readGroup: (id: string) => Promise<Outcome<GroupRecord>>,
 ): Promise<Outcome<number>> {
   const now = clock.now();
-  const due = await openReceiptLog(records).due(now);
-  if (!due.ok) return due;
+  const late = await openReceiptLog(records).late(now);
+  if (!late.ok) return late;
 
   const call: LateCall = {
     records,
@@ -458,7 +458,7 @@ export async function requestLateAlerts(
     revoked: new Map(),
     served: new Set(),
   };
-  const outcomes = await Promise.all(due.value.map((id) => lateAlert(call, id)));
+  const outcomes = await Promise.all(late.value.map((id) => lateAlert(call, id)));
   return settle(outcomes);
 }
 
@@ -899,9 +899,9 @@ async function messageNumbers(records: RecordStore, groupId: string): Promise<Ou
 
 /** The identifiers of the pending events whose receipt is late at a time. */
 async function lateEvents(records: RecordStore, now: number): Promise<Outcome<Set<string>>> {
-  const due = await openReceiptLog(records).due(now);
-  if (!due.ok) return due;
-  return success(new Set(due.value));
+  const late = await openReceiptLog(records).late(now);
+  if (!late.ok) return late;
+  return success(new Set(late.value));
 }
 
 /** Reads the record of a group, and gives `null` when the store holds no group of that identifier. */

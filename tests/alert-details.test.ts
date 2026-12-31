@@ -664,6 +664,34 @@ test("MSG-47: a late receipt gets a message alert", async () => {
   expect(await alertRecords()).toEqual(["a1/d1/m1", "a1/d1/m2"]);
 });
 
+test("MSG-47: the alert comes when the delivery runs first", async () => {
+  const group = await createGroup(GROUP_ID, ["d1"]);
+  await save(clientDevice("a1", "d1"));
+  const d1 = open("a1", "d1");
+  const message = messageRecord("m1", 1, { displayText: "order-marker" });
+
+  // The member receives the message on its session, and no receipt arrives.
+  await publishMessage(message, group);
+  expect(d1.sent).toHaveLength(1);
+  expect(service.requests).toHaveLength(0);
+
+  // 31 seconds later the delivery runs first and sends the event again, and then the periodic work runs: the receipt is
+  // late, and one alert goes out.
+  now = NOW + 31;
+  await deliver();
+  expect(d1.sent).toHaveLength(2);
+  expect(value(await requestLateAlerts(records, devices, adapters, revocations, clock, readGroup))).toBe(1);
+  expect(jsonOf(requestAt(0).payload)).toEqual({ text: "order-marker", message_id: "m1", topic: "alerts", sequence: 1 });
+
+  // Both run again: the event is still late, and the message gets no second alert.
+  now = NOW + 62;
+  await deliver();
+  expect(d1.sent).toHaveLength(3);
+  expect(value(await requestLateAlerts(records, devices, adapters, revocations, clock, readGroup))).toBe(0);
+  expect(service.requests).toHaveLength(1);
+  expect(await alertRecords()).toEqual(["a1/d1/m1"]);
+});
+
 test("a session that hangs gets its alert for the newest message when an older message is late", async () => {
   const group = await createGroup(GROUP_ID, ["d1", "d2"]);
   await save(clientDevice("a1", "d1"));
