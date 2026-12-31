@@ -24,12 +24,21 @@
  * ## The barrier
  *
  * A commit or a welcome is a barrier: the delivery sends it to a member only
- * when the member has confirmed every earlier event of the group (GRP-29). It
- * asks the `ConfirmationLog` with `ready` for the group, the member of the
- * session and the number of the barrier. A barrier that is not ready, and
- * every event of its group after it, stays in the queue; the events of the
- * other groups are sent. A message event is no barrier and needs no
- * confirmation.
+ * when the member has confirmed every earlier event of the group that it still
+ * has to confirm (GRP-29). An earlier event that the member still has to
+ * confirm is an earlier event that is still pending for that member: an event
+ * that was never sent to it, because the member joined the group later, and an
+ * event whose message expired and left the queue hold no barrier. The delivery
+ * asks the `ConfirmationLog` with `confirmed` for the group, the member of the
+ * session and the number of each earlier event that is still in the queue of
+ * the member. A barrier that is not ready, and every event of its group after
+ * it, stays in the queue; the events of the other groups are sent. A message
+ * event is no barrier and needs no confirmation.
+ *
+ * The rule is in the delivery and not in `ready` of the `ConfirmationLog`,
+ * which stays what it is: `ready` tells whether the member confirmed every
+ * event that the log of the group holds below a number, and the log cannot
+ * tell which of those events the member was ever sent.
  *
  * The delivery does not confirm an event: the confirmation of an event is the
  * receipt of the member, which `receiptHandler` records.
@@ -195,11 +204,15 @@ export function eventFrame(event: PendingEvent, kind: string, epoch: number, sen
  * and sends one `event` frame for each event whose group event the log holds.
  * The groups follow each other in the order of their identifiers.
  *
- * A commit or a welcome is sent only when `log.ready` tells that the member
- * confirmed every earlier event of its group. A barrier that is not ready
- * holds the events of its group that follow it, and no event of another
- * group. A pending event whose record is gone from the log of its group holds
- * the events of its group that follow it in the same way.
+ * A commit or a welcome is sent only when the member confirmed every earlier
+ * event of its group that is still pending for it: the delivery asks
+ * `log.confirmed` for each earlier event of the group in the queue of the
+ * member. An earlier event that is not in the queue of the member, because the
+ * member was never sent it or because its message expired, does not hold the
+ * barrier. A barrier that is not ready holds the events of its group that
+ * follow it, and no event of another group. A pending event whose record is
+ * gone from the log of its group holds the events of its group that follow it
+ * in the same way.
  *
  * The function sends at most `limit` frames, and never more than 32. It
  * sends no frame to a session that is not `open`, and it stops when the
@@ -272,9 +285,9 @@ export async function deliverPendingEvents(
       // The log holds no event for this pending event: it and the later events of the group stay in the queue.
       if (record === undefined) break;
       if (BARRIER_KINDS.has(record.kind)) {
-        const ready = await log.ready(group, session.member, event.number);
+        const ready = await barrierReady(log, session.member, event, events);
         if (!ready.ok) return ready;
-        // The member has not confirmed every earlier event of the group: the barrier and the later events of the group stay in the queue.
+        // The member has not confirmed every earlier event of the group that it still has to confirm: the barrier and the later events of the group stay in the queue.
         if (!ready.value) break;
       }
       if (logged !== null && now !== undefined) {
@@ -300,6 +313,28 @@ export async function deliverPendingEvents(
   }
   if (now !== undefined) served.add(session);
   return success(sent);
+}
+
+/**
+ * Tells whether the member of a session may receive a barrier, which is a
+ * commit or a welcome.
+ *
+ * The member may receive the barrier when it confirmed every earlier event of
+ * the group that is still pending for it: each event of the group whose number
+ * is below the number of the barrier and that is in `events`, the pending
+ * events of the member, is asked of the `ConfirmationLog` with `confirmed`. An
+ * earlier event that is not in the queue of the member, because the member was
+ * never sent it or because its message expired, holds nothing.
+ */
+async function barrierReady(log: ConfirmationLog, member: string, barrier: PendingEvent, events: PendingEvent[]): Promise<Outcome<boolean>> {
+  for (const earlier of events) {
+    if (earlier.groupId !== barrier.groupId) continue;
+    if (earlier.number >= barrier.number) break;
+    const confirmed = await log.confirmed(barrier.groupId, member, earlier.number);
+    if (!confirmed.ok) return confirmed;
+    if (!confirmed.value) return success(false);
+  }
+  return success(true);
 }
 
 /**

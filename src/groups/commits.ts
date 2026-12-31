@@ -42,6 +42,27 @@
  * checked against the list of each account of the group and, for a service
  * group, of its service.
  *
+ * ## The welcome of an add proposal
+ *
+ * A commit that adds a member comes with a welcome message for each new
+ * member. An add proposal may carry the key `welcome`, the base64url text of
+ * the welcome message for the member that the proposal adds. The key is
+ * optional: an add proposal without it stays valid, and a commit whose add
+ * proposals carry no welcome is accepted as before. When the key is present,
+ * its value must be a text of the characters of base64url that is not empty;
+ * any other value, `null` included, is a malformed welcome and makes the
+ * `commit` frame malformed, which gives the reason `protocol`. The gateway
+ * reads no byte of the welcome and forwards it as it is. A `welcome` key of a
+ * remove or update proposal is not read.
+ *
+ * When the gateway accepts a commit, it numbers the commit as one group event
+ * of the kind `commit`, and then one group event of the kind `welcome` for
+ * each add proposal that carries a welcome, in the order of the proposals.
+ * Each welcome event has the new epoch of the group, the committer as sender
+ * and the text of the welcome as payload, and the queue holds one pending
+ * event of it for the new member of its proposal only. A rejected commit
+ * numbers no welcome.
+ *
  * ## The leaf of a member
  *
  * The gateway keeps no ratchet tree, so it knows a leaf by the name under
@@ -111,22 +132,42 @@
  *
  * `commitHandler` gives the `FrameTable` its handler of the type `commit`.
  * The handler binds the store of the groups, the pool of the key packages
- * and, when the caller gives it, the log of the group events. It reads the
- * group of the frame, checks the commit with `checkCommit` and accepts it
- * with `acceptCommit`. A commit for a known group is answered with a
- * `commit_result` frame: the new epoch of an accepted commit, or the epoch of
- * the group and the code of the check that failed. A commit for an unknown
- * group and a malformed frame give a failure, which the table turns into an
- * `error` frame, and so does a commit whose acceptance fails after the
- * checks.
+ * and, when the caller gives it, the log of the group events and the record
+ * store of the queue. It reads the group of the frame, checks the commit with
+ * `checkCommit` and accepts it with `acceptCommit`. A commit for a known group
+ * is answered with a `commit_result` frame: the new epoch of an accepted
+ * commit, or the epoch of the group and the code of the check that failed. A
+ * commit for an unknown group and a malformed frame give a failure, which the
+ * table turns into an `error` frame, and so does a commit whose acceptance
+ * fails after the checks.
  *
  * An accepted commit is an event of its group: when the handler has a log, it
  * appends a `commit` event with the new epoch, the member of the session as
  * sender and the payload of the frame, which it forwards without reading it.
- * The record of the group is written before the event, so a log that cannot
- * write the event gives the failure of the store, while the group stays at
- * its new epoch. A handler without a log accepts a commit that no member
- * receives, so the wiring of the gateway binds the log.
+ * It then appends one `welcome` event for each add proposal that carries a
+ * welcome. When the handler has the record store, it writes the pending events
+ * of the events that the log numbered: one pending event of the commit for
+ * each member that the group had before the commit, the committer and a
+ * member that the commit removes included, and one pending event of each
+ * welcome for the new member of its add proposal only. A member that the
+ * commit adds gets no pending event of the commit, and a welcome gets no
+ * pending event of another member.
+ *
+ * The record of the group is written before the events, and the events are
+ * numbered before their pending events are written, so that a pending event
+ * never names an event that the log does not hold. A commit that was accepted
+ * is accepted: when the log cannot number an event, or when the queue cannot
+ * write a pending event, the handler answers `commit_result` with the new
+ * epoch all the same, because the group is at its new epoch and the committer
+ * must not read a rejection in that answer. The events that were numbered
+ * stay, the pending events that were written stay, and a member whose pending
+ * event could not be written is not sent that event. The handler writes the
+ * failure to the log of the gateway with `logEvent`, as the event
+ * `group_event_not_queued`, so that the missing events are not silent.
+ *
+ * A handler without a log accepts a commit that no member receives, and a
+ * handler without the record store numbers the events and writes no pending
+ * event, so the wiring of the gateway binds the log and the record store.
  *
  * The commits of one group take the turn of the group (`withGroupLock` of
  * `src/groups/groups.ts`), so that the first valid commit of an epoch wins, a
@@ -137,17 +178,23 @@
  * a key package that the committer has taken.
  */
 
-import { failure, success, type Outcome } from "../result.ts";
+import { logEvent } from "../logger.ts";
+import { addPendingGroupEvent, pendingGroupEvent } from "../messaging/queue.ts";
+import { failure, success, type Failure, type Outcome, type Unknown } from "../result.ts";
 import type { FrameHandler } from "../session/frames.ts";
 import type { Session } from "../session/handshake.ts";
-import type { EventLog } from "./events.ts";
+import type { RecordStore } from "../store/records.ts";
+import type { EventLog, GroupEvent } from "./events.ts";
 import { isGroupMember, withGroupLock, type GroupRecord, type GroupStore } from "./groups.ts";
 import type { KeyPackage, KeyPackagePool } from "./keypackages.ts";
+import { dropCopiesWhenLast } from "./messages.ts";
 
 export interface CommitProposal {
   kind: string;
   leaf: string;
   keyPackage: string | null;
+  /** The base64url text of the welcome message of an add proposal, when the proposal carries one. */
+  welcome?: string;
 }
 
 /** The member of the session of a service: the word `service:`, a colon and the account of its token. */
@@ -159,6 +206,9 @@ const PROPOSAL_KINDS: ReadonlySet<string> = new Set(["add", "remove", "update"])
 /** The kinds of groups (Table 1 of the specification of groups). */
 const GROUP_KINDS: ReadonlySet<string> = new Set(["device", "service", "conversation"]);
 
+/** The characters of a base64url text: letters, digits, `_` and `-`, without padding. */
+const BASE64URL = /^[A-Za-z0-9_-]+$/;
+
 /** A proposal of a commit after the frame is read. */
 interface ReadProposal {
   kind: string;
@@ -167,6 +217,8 @@ interface ReadProposal {
   keyPackage: string | null;
   /** The account of the key package of an add proposal, when the proposal names it. */
   account: string | null;
+  /** The base64url text of the welcome of an add proposal, and `null` for a proposal without one. */
+  welcome: string | null;
 }
 
 /** A `commit` frame after its keys are read. */
@@ -183,7 +235,8 @@ interface CommitFrame {
  *
  * The function reads the group of the frame from `groups` and the taken list
  * of the committer from `pool` at the time of the call. It gives the
- * proposals of a valid commit in the order of the frame, or the failure of
+ * proposals of a valid commit in the order of the frame, with the welcome of
+ * each add proposal that carries one, or the failure of
  * the first check that failed: a commit for a group that is broken gives
  * `failure("conflict", "The group is broken.")`, whatever its epoch is. It
  * verifies no signature, because the gateway holds no ratchet tree, and it
@@ -242,7 +295,11 @@ export async function checkCommit(
     }
     // An update proposal holds the new leaf of the committer, and the
     // gateway has nothing to check in it.
-    proposals.push({ kind: proposal.kind, leaf: proposal.leaf, keyPackage: proposal.keyPackage });
+    proposals.push(
+      proposal.welcome === null
+        ? { kind: proposal.kind, leaf: proposal.leaf, keyPackage: proposal.keyPackage }
+        : { kind: proposal.kind, leaf: proposal.leaf, keyPackage: proposal.keyPackage, welcome: proposal.welcome },
+    );
   }
   return success(proposals);
 }
@@ -313,11 +370,12 @@ export async function acceptCommit(
  * Gives the `FrameTable` its handler of the type `commit`.
  *
  * The handler binds the store of the groups, the pool of the key packages
- * and, when the caller gives it, the log of the group events. It reads the
- * group of the `group_id` of the frame, and a commit for a group that does
- * not exist gives the failure of the store, which the table turns into an
- * `error` frame. It then checks the commit with `checkCommit` and accepts it
- * with `acceptCommit`, and the answer is a `commit_result` frame:
+ * and, when the caller gives it, the log of the group events and the record
+ * store of the queue. It reads the group of the `group_id` of the frame, and a
+ * commit for a group that does not exist gives the failure of the store, which
+ * the table turns into an `error` frame. It then checks the commit with
+ * `checkCommit` and accepts it with `acceptCommit`, and the answer is a
+ * `commit_result` frame:
  *
  * | Outcome | `commit_result` frame |
  * | --- | --- |
@@ -326,14 +384,21 @@ export async function acceptCommit(
  * | the frame is malformed, or the acceptance failed | a failure, which becomes an `error` frame |
  *
  * A commit for a broken group is a check that failed: its answer carries the
- * code `conflict`. An accepted commit is appended to the log as a `commit`
- * event before the answer, and a log that cannot write the event gives the
- * failure of the store, which becomes an `error` frame.
+ * code `conflict`.
+ *
+ * An accepted commit is appended to the log as a `commit` event, and each add
+ * proposal that carries a welcome is appended as a `welcome` event after it.
+ * When the handler has the record store, one pending event of the commit is
+ * written for each member that the group had before the commit, and one
+ * pending event of each welcome for the new member of its proposal only. The
+ * answer of an accepted commit is the `commit_result` frame with the new epoch
+ * whatever the log and the queue do after the acceptance: a commit that was
+ * accepted is not answered as a rejected commit.
  *
  * The commits of one group take the turn of the group: the second commit of
  * an epoch reads the record that the first one wrote.
  */
-export function commitHandler(groups: GroupStore, pool: KeyPackagePool, log?: EventLog): FrameHandler {
+export function commitHandler(groups: GroupStore, pool: KeyPackagePool, log?: EventLog, records?: RecordStore): FrameHandler {
   return (session: Session, frame: object): Promise<Outcome<object>> => {
     const fields = isRecord(frame) ? frame : {};
     const groupId = typeof fields.group_id === "string" ? fields.group_id : "";
@@ -351,14 +416,105 @@ export function commitHandler(groups: GroupStore, pool: KeyPackagePool, log?: Ev
 
       const accepted = await acceptCommit(groups, pool, known.value, checked.value);
       if (!accepted.ok) return accepted;
-      if (log !== undefined) {
-        const payload = typeof fields.payload === "string" ? fields.payload : "";
-        const event = await log.append(accepted.value.id, "commit", accepted.value.epoch, session.member, payload);
-        if (!event.ok) return event;
-      }
-      return success({ type: "commit_result", group_id: accepted.value.id, epoch: accepted.value.epoch });
+
+      // The commit is accepted: the record of the group is at its new epoch, and the answer says so whatever becomes of its events.
+      const answer = { type: "commit_result", group_id: accepted.value.id, epoch: accepted.value.epoch };
+      if (log === undefined) return success(answer);
+
+      const payload = typeof fields.payload === "string" ? fields.payload : "";
+      const numbered = await numberEvents(log, accepted.value, session.member, payload, checked.value);
+      if (records !== undefined) await queueEvents(records, known.value, numbered);
+      return success(answer);
     });
   };
+}
+
+/** The events of an accepted commit that the log numbered, in the order of their numbers. */
+interface NumberedEvents {
+  /** The event of the commit, and `null` when the log could not number it. */
+  commit: GroupEvent | null;
+  /** The event of each welcome that the log numbered, with the member that the welcome is for. */
+  welcomes: { member: string; event: GroupEvent }[];
+}
+
+/**
+ * Numbers the events of an accepted commit: the commit first, then one welcome
+ * for each add proposal that carries one, in the order of the proposals.
+ *
+ * The function gives the events that the log numbered. A log that cannot
+ * number an event ends the numbering: the commit is accepted, so the events
+ * that were numbered before the failure keep their number and are given.
+ */
+async function numberEvents(
+  log: EventLog,
+  record: GroupRecord,
+  sender: string,
+  payload: string,
+  proposals: CommitProposal[],
+): Promise<NumberedEvents> {
+  const numbered: NumberedEvents = { commit: null, welcomes: [] };
+  const commit = await log.append(record.id, "commit", record.epoch, sender, payload);
+  if (!commit.ok) {
+    report("log", record.id, null, "commit", commit);
+    return numbered;
+  }
+  numbered.commit = commit.value;
+
+  for (const proposal of proposals) {
+    if (proposal.kind !== "add" || proposal.welcome === undefined) continue;
+    const welcome = await log.append(record.id, "welcome", record.epoch, sender, proposal.welcome);
+    if (!welcome.ok) {
+      report("log", record.id, null, "welcome", welcome);
+      break;
+    }
+    numbered.welcomes.push({ member: proposal.leaf, event: welcome.value });
+  }
+  return numbered;
+}
+
+/**
+ * Writes the pending events of the events of an accepted commit: one event of
+ * the commit for each member that `before` holds, the record of the group as it
+ * was before the commit, and one event of each welcome for its new member.
+ *
+ * A queue that cannot write a pending event does not change the answer of the
+ * handler: the commit is accepted, and the events that were written stay. The
+ * failure is written to the log of the gateway.
+ */
+async function queueEvents(records: RecordStore, before: GroupRecord, numbered: NumberedEvents): Promise<void> {
+  if (numbered.commit !== null) await queueEvent(records, before, numbered.commit);
+  for (const welcome of numbered.welcomes) await queueEvent(records, before, welcome.event, welcome.member);
+}
+
+/**
+ * Writes the pending events of one event of an accepted commit, for each member
+ * of `before` or for one `member` only.
+ *
+ * An event that no member waits for leaves the data directory at once, as a
+ * message that gets no pending event does.
+ */
+async function queueEvent(records: RecordStore, before: GroupRecord, event: GroupEvent, member?: string): Promise<void> {
+  const kind = event.kind === "welcome" ? "welcome" : "commit";
+  const added = await addPendingGroupEvent(records, before, { groupId: event.groupId, number: event.number, kind }, member);
+  if (!added.ok) {
+    report("queue", event.groupId, event.number, kind, added);
+    return;
+  }
+  if (added.value !== 0) return;
+  const dropped = await dropCopiesWhenLast(records, pendingGroupEvent("", "", event.groupId, event.number, kind));
+  if (!dropped.ok) report("drop", event.groupId, event.number, kind, dropped);
+}
+
+/**
+ * Writes the failure of the log or of the queue after an accepted commit to
+ * the log of the gateway.
+ *
+ * The line holds the step that failed, the group, the number of the event when
+ * it has one, the kind of the event and the reason of the failure. It holds no
+ * text of a commit and no text of a welcome.
+ */
+function report(step: string, groupId: string, number: number | null, kind: string, outcome: Failure | Unknown): void {
+  logEvent("error", "group_event_not_queued", { step, groupId, number, kind, reason: outcome.kind === "failure" ? outcome.reason : outcome.cause });
 }
 
 /** The markings of each key package that run at this moment, by the identifier of the key package. */
@@ -466,26 +622,37 @@ function readCommitFrame(frame: object): Outcome<CommitFrame> {
   return success({ groupId, epoch, sender, proposals: read });
 }
 
-/** Reads a proposal of a commit, or gives `null` if it is not a proposal. */
+/**
+ * Reads a proposal of a commit, or gives `null` if it is not a proposal.
+ *
+ * An add proposal may carry the key `welcome`, whose value must be a base64url
+ * text that is not empty: a key with any other value makes the proposal not a
+ * proposal, and the frame malformed.
+ */
 function readProposal(value: unknown): ReadProposal | null {
   if (!isRecord(value)) return null;
-  const { kind, leaf, key_package: keyPackage, account } = value;
+  const { kind, leaf, key_package: keyPackage, account, welcome } = value;
   if (typeof kind !== "string" || !PROPOSAL_KINDS.has(kind)) return null;
   if (typeof leaf !== "string" || !isName(leaf)) return null;
 
   if (kind === "add") {
     if (typeof keyPackage !== "string" || !isName(keyPackage)) return null;
+    // The welcome of an add proposal is optional: a proposal without the key
+    // adds its member without a welcome message. A key that is present must
+    // hold a base64url text, so `null` is a malformed welcome.
+    if (welcome !== undefined && (typeof welcome !== "string" || !BASE64URL.test(welcome))) return null;
     // The account of a key package is optional: a proposal without it is
     // checked against the lists of the accounts of the group.
-    if (account === undefined || account === null) return { kind, leaf, keyPackage, account: null };
+    if (account === undefined || account === null) return { kind, leaf, keyPackage, account: null, welcome: welcome ?? null };
     if (typeof account !== "string" || !isName(account)) return null;
-    return { kind, leaf, keyPackage, account };
+    return { kind, leaf, keyPackage, account, welcome: welcome ?? null };
   }
 
   // A remove proposal names a leaf and an update proposal holds a leaf: no
-  // other proposal carries a key package.
+  // other proposal carries a key package, and no other proposal carries a
+  // welcome, whose key is not read here.
   if (keyPackage !== null) return null;
-  return { kind, leaf, keyPackage: null, account: null };
+  return { kind, leaf, keyPackage: null, account: null, welcome: null };
 }
 
 /**

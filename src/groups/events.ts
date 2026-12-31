@@ -36,7 +36,8 @@
  * confirmation is one record of the `RecordStore` with the kind
  * `group-confirmation` and the identifier `<group>/<member>/<number>`, whose
  * value is the number as text. `confirm` records a number that a member
- * confirmed, and `ready` tells whether the member confirmed every event of
+ * confirmed, `confirmed` tells whether the member confirmed the event of one
+ * number, and `ready` tells whether the member confirmed every event of
  * the group whose number is below the number of the barrier.
  *
  * The log keeps no copy of an event and reads no event: a confirmation is a
@@ -44,7 +45,7 @@
  * event of the group, so it holds no barrier. The log cannot tell which events
  * a member was sent: a member that joined a group after an event has not
  * confirmed it and does not confirm it later, so a caller asks `ready` for the
- * events that the member received.
+ * events that the member received, or `confirmed` for each of them.
  *
  * ## The `group_sync` frame
  *
@@ -77,6 +78,7 @@ export interface EventLog {
 
 export interface ConfirmationLog {
   confirm(group: string, member: string, number: number): Promise<Outcome<void>>;
+  confirmed(group: string, member: string, number: number): Promise<Outcome<boolean>>;
   ready(group: string, member: string, number: number): Promise<Outcome<boolean>>;
 }
 
@@ -128,16 +130,27 @@ export function openEventLog(records: RecordStore): EventLog {
  * The log keeps no confirmation in memory: every method reads the records of
  * the record store, so a restart of the gateway keeps the confirmations.
  *
- * `confirm` records the number that a member confirmed. `ready` tells whether
- * the member confirmed every event of the group whose number is below the
- * given number: it is `true` for the number 1 and for a group without an
- * earlier event, and it does not depend on the event of the number itself.
+ * `confirm` records the number that a member confirmed. `confirmed` tells
+ * whether the member confirmed the event of the given number: it is `false`
+ * for an event that the member did not confirm, whatever the reason is, and it
+ * reads no event of the group. `ready` tells whether the member confirmed
+ * every event of the group whose number is below the given number: it is
+ * `true` for the number 1 and for a group without an earlier event, and it
+ * does not depend on the event of the number itself.
  */
 export function openConfirmationLog(records: RecordStore): ConfirmationLog {
   return {
     confirm(group: string, member: string, number: number): Promise<Outcome<void>> {
       if (!isName(group) || !isName(member) || !isNumber(number)) return Promise.resolve(invalidConfirmation());
       return records.write(CONFIRMATION_RECORD_KIND, confirmationKey(group, member, number), String(number));
+    },
+
+    async confirmed(group: string, member: string, number: number): Promise<Outcome<boolean>> {
+      if (!isName(group) || !isName(member) || !isNumber(number)) return invalidConfirmation();
+      const record = await records.read(CONFIRMATION_RECORD_KIND, confirmationKey(group, member, number));
+      if (record.ok) return success(true);
+      if (record.kind === "failure" && record.reason === "not_found") return success(false);
+      return record;
     },
 
     async ready(group: string, member: string, number: number): Promise<Outcome<boolean>> {
