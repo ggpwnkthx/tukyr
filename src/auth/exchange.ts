@@ -60,7 +60,11 @@
  *    expires or after the longest lifetime of a token, whichever comes first.
  *    A connection token carries the configured scope. A registration token
  *    carries the scope `device_registration` alone and the claim `device_id`,
- *    and it expires after 60 seconds at the most.
+ *    and it expires after 60 seconds at the most. The clock is read once for
+ *    that expiry, for the `expires_in` of the answer and for the minting, so
+ *    that no tick of the clock falls between them. A pair that expires between
+ *    its check and the minting is refused like an access token that is not
+ *    valid for the exchange: the pair has expired.
  *
  * ## The answers
  *
@@ -72,7 +76,7 @@
  * | Status | Title | Reason |
  * | --- | --- | --- |
  * | 400 | `Invalid exchange request` | the body is not a JSON object with exactly the keys `id_token` and `binding_proof` and optionally `device_id` and `purpose`, or its `purpose` is not `device_registration` beside a `device_id` that names a device |
- * | 401 | `Invalid access token` | the access token is absent, is not carried after the scheme `DPoP`, or is not valid for the exchange |
+ * | 401 | `Invalid access token` | the access token is absent, is not carried after the scheme `DPoP`, or is not valid for the exchange, or the pair expires before the gateway mints its token |
  * | 401 | `Invalid ID token` | the ID token is not valid for the issuer of the access token |
  * | 401 | `Unbound token` | the ID token has no `cnf` claim |
  * | 401 | `Unsupported binding key` | the `cnf` claim holds no key that the gateway accepts |
@@ -178,6 +182,7 @@ const MESSAGES = {
   request: "The body of the request is not a JSON object with exactly the keys id_token and binding_proof and optionally device_id and purpose, and the purpose device_registration needs a device_id that names a device.",
   no_access_token: "The request carries no access token after the scheme DPoP.",
   own_token: "A connection token of the gateway is not a token of an issuer of the exchange.",
+  pair_expired: "The token pair has expired.",
   revoked: "The account of the token pair is revoked.",
   device: "The device is not a client device of the account of the token pair.",
   service: "No rule of the publish policy names the service of the account of the token pair.",
@@ -247,10 +252,16 @@ export function tokenExchangeRoute(router: Router, parts: ExchangeParts): void {
       if (!member.ok) return memberRefusal(member, deviceId);
     }
 
+    // One read of the clock decides the expiry, gives the `expires_in` of the
+    // answer and is the time of the minting: a clock that ticks during the
+    // request cannot make the gateway sign a token whose expiry is not later
+    // than the time of its signature.
     const now = clock.now();
     const expiry = registration
       ? registrationExpiry(expiresAt, now, config.tokenMaxLifetimeSeconds)
       : mintedExpiry(expiresAt, now, config.tokenMaxLifetimeSeconds);
+    // The pair was valid when it was checked, and it may have expired since.
+    if (!(expiry > now)) return refused("access_token", failure("pair_expired", MESSAGES.pair_expired));
     const minted = await own.mint(
       {
         subject: account,
@@ -261,7 +272,7 @@ export function tokenExchangeRoute(router: Router, parts: ExchangeParts): void {
         // A connection token names no device.
         ...(registration && deviceId !== null ? { deviceId } : {}),
       },
-      clock,
+      { now: (): number => now },
     );
     if (!minted.ok) return internal(minted);
 
