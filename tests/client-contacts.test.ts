@@ -393,8 +393,12 @@ test("IDN-36: a pinned key changes only after a link or a confirmation", async (
   expect(expectValue(await a1.book.pin("a2", k2, "invited"))).toEqual(invited("a2", k2));
   expect(expectValue(await a1.book.pin("a2", k2, "invited"))).toEqual(invited("a2", k2));
 
-  // A new invite link replaces the pinned key and makes the contact `invited` again.
-  expect(expectValue(await a1.book.pin("a2", k4, "invited"))).toEqual(invited("a2", k4));
+  // A new invite link alone replaces nothing: it is refused, and the pinned key stays.
+  expectFailure(await a1.book.pin("a2", k4, "invited"), "changed_key");
+  expect(await contactOf(a1.book, "a2")).toEqual(invited("a2", k2));
+
+  // After the confirmation of the person the key of the link is the pinned key and the contact is `invited` again.
+  expect(expectValue(await a1.book.pin("a2", k4, "replaced"))).toEqual(invited("a2", k4));
   expect(await contactOf(a1.book, "a2")).toEqual(invited("a2", k4));
 
   // A leaf of a key that was pinned before is refused and changes nothing of the pinned key.
@@ -575,6 +579,7 @@ test("IDN-44: a key of small order is no key of a contact", async () => {
   for (const key of keys) {
     expectFailure(await a1.book.pin("a2", key, "invited"), "certificate");
     expectFailure(await a1.book.pin("a2", key, "introduced"), "certificate");
+    expectFailure(await a1.book.pin("a2", key, "replaced"), "certificate");
     expect(expectValue(await a1.book.read("a2"))).toBeNull();
   }
 
@@ -623,4 +628,62 @@ test("IDN-44: a key of small order is no key of a contact", async () => {
   // No refused member changed the contact, and the leaf of `a2` with its own certificate still passes.
   expect(await contactOf(a1.book, "a2")).toEqual(invited("a2", a2.identity.identityKey));
   expect(expectValue(await checkMember(a1.book, a2.identity.certificate, await signatureKeyOf(a2.identity))).account).toBe("a2");
+});
+
+test("IDN-43: a link replaces a pinned key only after a confirmation", async () => {
+  const a1 = await client("a1", "d1");
+  const a2 = await client("a2", "d2");
+  // `a2` loses its device: a client with an empty storage has another identity key.
+  const lost = await client("a2", "d2");
+  const third = await client("a2", "d2");
+  const oldKey = a2.identity.identityKey;
+  const newKey = lost.identity.identityKey;
+  const thirdKey = third.identity.identityKey;
+  expect(newKey).not.toBe(oldKey);
+
+  // The first link pins the key of `a2`.
+  expect(expectValue(await a1.book.pin("a2", oldKey, "invited"))).toEqual(invited("a2", oldKey));
+
+  // A link with another key is refused, and nothing is stored.
+  const refused = expectFailure(await a1.book.pin("a2", newKey, "invited"), "changed_key");
+  expect(refused.message).toBe("The identity key of the contact changed.");
+  expect(await contactOf(a1.book, "a2")).toEqual(invited("a2", oldKey));
+
+  // The leaf of the new key is refused and makes the contact `changed`. A link with the presented key or
+  // with a third key is refused as well, and the contact stays as it is.
+  expectFailure(await checkMember(a1.book, lost.identity.certificate, await signatureKeyOf(lost.identity)), "changed_key");
+  const changed = { account: "a2", identityKey: oldKey, state: "changed", presentedKey: newKey };
+  expect(await contactOf(a1.book, "a2")).toEqual(changed);
+  expectFailure(await a1.book.pin("a2", newKey, "invited"), "changed_key");
+  expectFailure(await a1.book.pin("a2", thirdKey, "invited"), "changed_key");
+  expect(await contactOf(a1.book, "a2")).toEqual(changed);
+
+  // A link with the pinned key of a contact in the state `changed` makes it `invited` again.
+  expect(expectValue(await a1.book.pin("a2", oldKey, "invited"))).toEqual(invited("a2", oldKey));
+
+  // The person confirms the key of the link: it replaces the pinned key, the state is `invited` and no
+  // key is presented. The leaf of the new key passes, and a link with the old key is refused.
+  expect(expectValue(await a1.book.pin("a2", newKey, "replaced"))).toEqual(invited("a2", newKey));
+  expect(await contactOf(a1.book, "a2")).toEqual(invited("a2", newKey));
+  expect(expectValue(await checkMember(a1.book, lost.identity.certificate, await signatureKeyOf(lost.identity)))).toEqual(
+    invited("a2", newKey),
+  );
+  expectFailure(await a1.book.pin("a2", oldKey, "invited"), "changed_key");
+  expect(await contactOf(a1.book, "a2")).toEqual(invited("a2", newKey));
+
+  // The confirmation replaces the key of a contact in every state, and it ends the state `changed`.
+  expect(expectValue(await a1.book.verify("a2", newKey))).toEqual({ account: "a2", identityKey: newKey, state: "verified", presentedKey: null });
+  expect(expectValue(await a1.book.pin("a2", thirdKey, "replaced"))).toEqual(invited("a2", thirdKey));
+  expectValue(await a1.book.present("a2", oldKey));
+  expect(expectValue(await a1.book.pin("a2", newKey, "replaced"))).toEqual(invited("a2", newKey));
+
+  // The stored contact is the replaced one: a second start of the book reads it.
+  const restarted = openContactBook(openSealedStore(a1.store, a1.key));
+  expect(await contactOf(restarted, "a2")).toEqual(invited("a2", newKey));
+
+  // No state but `invited`, `introduced` and `replaced` is a pin.
+  for (const state of ["verified", "changed", "Invited", "Replaced", "replaced ", "introduced ", ""]) {
+    expectFailure(await a1.book.pin("a2", thirdKey, state), "state");
+    expect(await contactOf(a1.book, "a2")).toEqual(invited("a2", newKey));
+  }
 });

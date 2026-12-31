@@ -17,12 +17,15 @@
  * The name under which a contact is stored is `contact/` and the account.
  * The name of a key is not encrypted (see `store.ts`).
  *
- * Only `pin` creates a contact, and only `pin` with the state `invited`
- * replaces a pinned key, because a new invite link is the decision of the
- * person. `verify` names the identity key whose safety number the person
- * compared: the contact becomes `verified` with that key as its pinned key.
- * `present` never replaces a pinned key, and `pin` with the state `introduced`
- * replaces nothing and lowers no state.
+ * Only `pin` creates a contact. A pinned key is replaced only by `verify` and
+ * by `pin` with the state `replaced`, which is the confirmation of the person
+ * that the key of a new invite link is the new key of the contact. `pin` with
+ * the state `invited` keeps the pinned key and gives the failure
+ * `changed_key` for another key, so a link alone replaces nothing. `verify`
+ * names the identity key whose safety number the person compared: the contact
+ * becomes `verified` with that key as its pinned key. `present` never replaces
+ * a pinned key, and `pin` with the state `introduced` replaces nothing and
+ * lowers no state.
  *
  * ## The check of a member
  *
@@ -76,10 +79,13 @@ export interface ContactBook {
   /**
    * Pins an identity key for an account. This is the only way to create a contact.
    *
-   * The state `invited` replaces an earlier key, and keeps the state
-   * `verified` of a contact whose pinned key is that key. The state
-   * `introduced` keeps an earlier contact as it is. Every other state is
-   * refused.
+   * The state `invited` keeps the pinned key of an earlier contact: the same
+   * key keeps the state `verified` and makes a contact in the state `changed`
+   * `invited` again, and another key gives the failure `changed_key` without
+   * storing anything. The state `replaced` is the confirmation of the person:
+   * it replaces the pinned key and stores the state `invited` with no
+   * presented key. The state `introduced` keeps an earlier contact as it is.
+   * Every other state is refused.
    *
    * An identity key that is not the canonical base64url of the 32 bytes of a
    * public key is no key: the failure `certificate` is given and nothing is
@@ -130,6 +136,7 @@ const encoder = new TextEncoder();
 
 const INVITED = "invited";
 const INTRODUCED = "introduced";
+const REPLACED = "replaced";
 const VERIFIED = "verified";
 const CHANGED = "changed";
 
@@ -184,7 +191,7 @@ export function openContactBook(store: SealedStore): ContactBook {
 
     pin(account: string, identityKey: string, state: string): Promise<Outcome<Contact>> {
       return enqueue(async () => {
-        if (state !== INVITED && state !== INTRODUCED) return refused("state");
+        if (state !== INVITED && state !== INTRODUCED && state !== REPLACED) return refused("state");
         if (!isPublicKey(identityKey)) return refused("certificate");
         const existing = await load(account);
         if (!existing.ok) return existing;
@@ -192,10 +199,15 @@ export function openContactBook(store: SealedStore): ContactBook {
         // An introduction gives a key to an account that has none. An account
         // that has a pinned key keeps it and keeps its state.
         if (state === INTRODUCED && contact !== null) return success(contact);
+        // The person confirmed that the key of the link is the new key.
+        if (state === REPLACED) return save({ account, identityKey, state: INVITED, presentedKey: null });
         // A link with the key that the persons already compared changes nothing.
-        if (state === INVITED && contact !== null && contact.state === VERIFIED && contact.identityKey === identityKey) {
+        if (contact !== null && contact.state === VERIFIED && contact.identityKey === identityKey) {
           return success(contact);
         }
+        // A link with another key than the pinned key is refused. Only the
+        // person can replace a pinned key.
+        if (contact !== null && contact.identityKey !== identityKey) return refused("changed_key");
         return save({ account, identityKey, state, presentedKey: null });
       });
     },
