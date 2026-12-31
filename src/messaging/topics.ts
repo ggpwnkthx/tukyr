@@ -16,10 +16,16 @@
  *
  * `messageExpiry` gives the expiry time of a message from the settings of its
  * topic and the time to live of its sender.
+ *
+ * The largest lifetime of a topic is `maxTtlSeconds`, and the lifetime of a
+ * message on a topic without settings is `defaultTtlSeconds`: the settings
+ * `MESSAGE_MAX_TTL_SECONDS` and `MESSAGE_DEFAULT_TTL_SECONDS` of the
+ * configuration, which default to 7 days and 24 hours (MSG-22, MSG-23).
  */
 
 import type { verifyOperatorRequest } from "../auth/operator.ts";
 import type { TokenCheck } from "../auth/tokens.ts";
+import { DEFAULT_MESSAGE_DEFAULT_TTL_SECONDS, DEFAULT_MESSAGE_MAX_TTL_SECONDS } from "../config.ts";
 import { problem } from "../http/answers.ts";
 import type { Router } from "../http/router.ts";
 import { failure, success, type Failure, type Outcome } from "../result.ts";
@@ -38,12 +44,6 @@ export interface TopicStore {
 
 /** The kind of the record of topic settings in the record store. */
 const RECORD_KIND = "topic-setting";
-
-/** The lifetime of a message on a topic without settings: 24 hours (MSG-23). */
-const DEFAULT_TTL_SECONDS = 86400;
-
-/** The largest lifetime of a topic: 7 days (MSG-22). */
-const MAX_TTL_SECONDS = 604800;
 
 /** The smallest lifetime of a topic: one second. */
 const MIN_TTL_SECONDS = 1;
@@ -67,7 +67,7 @@ function recordId(account: string, topic: string): string {
 }
 
 /** The settings of the text of a record, or `null` if the text is not such a record. */
-function parseSettings(value: string): TopicSettings | null {
+function parseSettings(value: string, maxTtlSeconds: number): TopicSettings | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(value);
@@ -76,14 +76,14 @@ function parseSettings(value: string): TopicSettings | null {
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
   const { account, topic, ttlSeconds } = parsed as Record<string, unknown>;
-  if (typeof account !== "string" || typeof topic !== "string" || !isLifetime(ttlSeconds)) return null;
+  if (typeof account !== "string" || typeof topic !== "string" || !isLifetime(ttlSeconds, maxTtlSeconds)) return null;
   if (account === "" || topic === "") return null;
   return { account, topic, ttlSeconds };
 }
 
-/** Tells whether a value is a lifetime that the gateway keeps: a whole number of seconds from 1 to 7 days. */
-function isLifetime(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= MIN_TTL_SECONDS && value <= MAX_TTL_SECONDS;
+/** Tells whether a value is a lifetime that the gateway keeps: a whole number of seconds from 1 to `maxTtlSeconds`. */
+function isLifetime(value: unknown, maxTtlSeconds: number): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= MIN_TTL_SECONDS && value <= maxTtlSeconds;
 }
 
 function invalidNames(): Failure {
@@ -96,13 +96,19 @@ function invalidNames(): Failure {
  * The settings are written before `set` answers, so a restart of the gateway
  * keeps them. `get` gives the failure `not_found` if the account has no
  * settings for the topic.
+ *
+ * The largest lifetime that the store keeps is `maxTtlSeconds`, which is 7
+ * days when the caller passes none.
  */
-export function openTopicStore(records: RecordStore): TopicStore {
+export function openTopicStore(
+  records: RecordStore,
+  maxTtlSeconds: number = DEFAULT_MESSAGE_MAX_TTL_SECONDS,
+): TopicStore {
   return {
     async set(settings: TopicSettings): Promise<Outcome<void>> {
       if (settings.account === "" || settings.topic === "") return invalidNames();
-      if (!isLifetime(settings.ttlSeconds)) {
-        return failure("invalid", "The lifetime of a topic is a whole number of seconds from 1 to 604800.");
+      if (!isLifetime(settings.ttlSeconds, maxTtlSeconds)) {
+        return failure("invalid", `The lifetime of a topic is a whole number of seconds from 1 to ${maxTtlSeconds}.`);
       }
       return records.write(RECORD_KIND, recordId(settings.account, settings.topic), JSON.stringify(settings));
     },
@@ -116,7 +122,7 @@ export function openTopicStore(records: RecordStore): TopicStore {
         }
         return read;
       }
-      const settings = parseSettings(read.value);
+      const settings = parseSettings(read.value, maxTtlSeconds);
       if (settings === null || settings.account !== account || settings.topic !== topic) {
         return failure("corrupt", "A topic-setting record of the data directory is not a topic-setting record.");
       }
@@ -140,12 +146,16 @@ export function openTopicStore(records: RecordStore): TopicStore {
  * A request without its credential gets status 401 and changes and reads
  * nothing. `operator` is the check of the operator credential bound to its
  * configuration, its clock and its list of used nonces.
+ *
+ * The largest lifetime that the route accepts is `maxTtlSeconds`, which is 7
+ * days when the caller passes none.
  */
 export function topicRoutes(
   router: Router,
   store: TopicStore,
   check: TokenCheck,
   operator: typeof verifyOperatorRequest,
+  maxTtlSeconds: number = DEFAULT_MESSAGE_MAX_TTL_SECONDS,
 ): void {
   const verify = operatorCheck(operator);
 
@@ -156,7 +166,7 @@ export function topicRoutes(
     if (!(await verify(request, body)).ok) {
       return problem(401, "Unauthorized", "The request has no valid operator credential.");
     }
-    const lifetime = parseLifetime(body);
+    const lifetime = parseLifetime(body, maxTtlSeconds);
     if (!lifetime.ok) {
       return lifetime.kind === "failure" && lifetime.reason !== "invalid"
         ? problem(400, "Invalid lifetime", lifetime.message)
@@ -190,13 +200,19 @@ export function topicRoutes(
  * Gives the expiry time of a message that the gateway accepts at the time
  * `now` (MSG-23, MSG-24).
  *
- * The lifetime of the message is the lifetime of its topic, or 86400 seconds
- * for a topic without settings, or the time to live of the sender if that is
- * shorter. The expiry time is never before `now`: a time to live that is not
- * positive gives `now`.
+ * The lifetime of the message is the lifetime of its topic, or
+ * `defaultTtlSeconds` for a topic without settings, or the time to live of
+ * the sender if that is shorter. The expiry time is never before `now`: a
+ * time to live that is not positive gives `now`. `defaultTtlSeconds` is 24
+ * hours when the caller passes none.
  */
-export function messageExpiry(settings: TopicSettings | null, ttlSeconds: number | null, now: number): number {
-  const lifetime = settings === null ? DEFAULT_TTL_SECONDS : settings.ttlSeconds;
+export function messageExpiry(
+  settings: TopicSettings | null,
+  ttlSeconds: number | null,
+  now: number,
+  defaultTtlSeconds: number = DEFAULT_MESSAGE_DEFAULT_TTL_SECONDS,
+): number {
+  const lifetime = settings === null ? defaultTtlSeconds : settings.ttlSeconds;
   const shorter = ttlSeconds === null ? lifetime : Math.min(lifetime, ttlSeconds);
   // A value that is not a number is no time to live, and a negative one has ended.
   return now + (Number.isNaN(shorter) ? 0 : Math.max(0, shorter));
@@ -206,11 +222,11 @@ export function messageExpiry(settings: TopicSettings | null, ttlSeconds: number
  * Reads the lifetime from the text of the body of a request.
  *
  * The body is a JSON object with the key `ttl_seconds`. A body that is not
- * such an object gives the failure `invalid`, a lifetime above 604800 seconds
+ * such an object gives the failure `invalid`, a lifetime above `maxTtlSeconds`
  * gives the failure `too_long`, and a lifetime below 1 second gives the
  * failure `too_short`.
  */
-function parseLifetime(text: string): Outcome<number> {
+function parseLifetime(text: string, maxTtlSeconds: number): Outcome<number> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -220,9 +236,19 @@ function parseLifetime(text: string): Outcome<number> {
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return invalidBody();
   const { ttl_seconds: ttlSeconds } = parsed as Record<string, unknown>;
   if (typeof ttlSeconds !== "number" || !Number.isSafeInteger(ttlSeconds)) return invalidBody();
-  if (ttlSeconds > MAX_TTL_SECONDS) return failure("too_long", "The lifetime of a topic is at most 7 days.");
+  if (ttlSeconds > maxTtlSeconds) return failure("too_long", `The lifetime of a topic is at most ${largestLifetime(maxTtlSeconds)}.`);
   if (ttlSeconds < MIN_TTL_SECONDS) return failure("too_short", "The lifetime of a topic is at least 1 second.");
   return success(ttlSeconds);
+}
+
+/**
+ * The largest lifetime as a problem document names it: in days when it is a
+ * whole number of days, and in seconds otherwise.
+ */
+function largestLifetime(maxTtlSeconds: number): string {
+  if (maxTtlSeconds % 86400 !== 0) return `${maxTtlSeconds} seconds`;
+  const days = maxTtlSeconds / 86400;
+  return days === 1 ? "1 day" : `${days} days`;
 }
 
 function invalidBody(): Failure {

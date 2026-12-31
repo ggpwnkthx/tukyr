@@ -56,20 +56,7 @@
 
 import { failure, success, unknown, type Failure, type Outcome, type Unknown } from "../result.ts";
 import type { Session } from "./handshake.ts";
-
-/**
- * The limits of a session.
- *
- * This is the shape of `SessionLimits` of `src/session/limits.ts`
- * (M1-S2-T03). That module is not a dependency of this card, so the shape is
- * declared here: a later merge replaces it with an import of that module.
- */
-interface SessionLimits {
-  maxSessionsPerAccount: number;
-  framesPerMinute: number;
-  maxFrameBytes: number;
-  maxUnsentBytes: number;
-}
+import type { SessionLimits } from "./limits.ts";
 
 /** A frame of a session after its parse. */
 type Frame = { type: string; fields: Record<string, unknown> };

@@ -44,8 +44,9 @@
  *
  * A request with no activity on its connection for 10 seconds ends (PSH-45).
  * The 10 seconds cover the time until the answer: the adapter aborts the
- * request when the endpoint sends no answer headers for 10 seconds, and it
- * gives the result `unknown` with no reason.
+ * request when the endpoint sends no answer headers for the seconds of
+ * `WEBPUSH_INACTIVITY_SECONDS`, and it gives the result `unknown` with no
+ * reason.
  *
  * The status of an answer counts as soon as it is there. The adapter needs the
  * status and the headers of an answer only, so it releases the body of every
@@ -62,13 +63,15 @@
  * give a failure and send no request.
  *
  * The module writes no line to a log, so it writes no private key and no
- * subscription to a log. It reads the VAPID settings of the configuration, and
- * no other setting, no file and no record of the data directory.
+ * subscription to a log. It reads the VAPID settings and the limits of the
+ * configuration, and no other setting, no file and no record of the data
+ * directory: the payload bytes, the seconds of inactivity and the lifetime of
+ * the VAPID header.
  */
 
 import type { webcrypto } from "node:crypto";
 import type { Clock } from "../clock.ts";
-import type { Config } from "../config.ts";
+import { DEFAULT_WEBPUSH_MAX_PAYLOAD_BYTES, type Config } from "../config.ts";
 import { failure, success, type Outcome } from "../result.ts";
 import type { DeviceRecord } from "../store/devices.ts";
 import { checkEndpointBeforeSend, type DnsLookup } from "./endpoint.ts";
@@ -76,9 +79,6 @@ import type { PushOptions, PushResult, PushSender } from "./fallback.ts";
 import type { PushPayload } from "./payload.ts";
 import { classifyAnswer } from "./results.ts";
 import { parseSubscription, type WebPushSubscription } from "./subscription.ts";
-
-/** The most bytes of a payload before the encryption: one record of 4096 bytes without its overhead. */
-const MAX_PLAINTEXT_BYTES = 3993;
 
 /** The size of the record of the `aes128gcm` encoding, in bytes. */
 const RECORD_SIZE = 4096;
@@ -91,12 +91,6 @@ const KEY_ID_BYTES = 65;
 
 /** The fewest bytes of the `auth` secret of a subscription. */
 const AUTH_BYTES = 16;
-
-/** The seconds without an answer after which a request ends. */
-const INACTIVITY_SECONDS = 10;
-
-/** The seconds for which the VAPID header of a request is valid: half of the day that RFC 8292 allows. */
-const VAPID_LIFETIME_SECONDS = 12 * 60 * 60;
 
 /** The topic that Web Push accepts as the collapse identifier. */
 const TOPIC = /^[A-Za-z0-9_-]{1,32}$/;
@@ -119,19 +113,23 @@ const encoder = new TextEncoder();
  * the ECDH secret of the ephemeral key pair and the `p256dh` key of the
  * subscription, and from the `auth` secret of the subscription.
  *
- * A payload above 3993 bytes before the encryption gives
- * `failure("too_large", "The payload is larger than 3993 bytes.")`, and keys
- * that are no `p256dh` key of 65 bytes or no `auth` secret of at least 16
+ * A payload above `maxBytes` before the encryption gives
+ * `failure("too_large", "The payload is larger than <maxBytes> bytes.")`, and
+ * keys that are no `p256dh` key of 65 bytes or no `auth` secret of at least 16
  * bytes give `failure("invalid", "The keys of the subscription are not valid.")`.
  * The ephemeral key pair is generated for each call and is never stored.
+ *
+ * `maxBytes` is the setting `WEBPUSH_MAX_PAYLOAD_BYTES` of the configuration,
+ * which defaults to 3993 bytes: one record of 4096 bytes without its overhead.
  */
 export async function encryptPayload(
   payload: PushPayload,
   subscription: WebPushSubscription,
+  maxBytes: number = DEFAULT_WEBPUSH_MAX_PAYLOAD_BYTES,
 ): Promise<Outcome<Uint8Array>> {
   const plaintext = encoder.encode(JSON.stringify(payload));
-  if (plaintext.byteLength > MAX_PLAINTEXT_BYTES) {
-    return failure("too_large", "The payload is larger than 3993 bytes.");
+  if (plaintext.byteLength > maxBytes) {
+    return failure("too_large", `The payload is larger than ${maxBytes} bytes.`);
   }
 
   const userPublic = decodeBase64url(subscription.keys.p256dh);
@@ -229,10 +227,10 @@ export async function vapidHeader(
  *
  * The adapter checks the endpoint of the subscription of the device again
  * before each attempt and sends one request to it. The VAPID header of a
- * request is valid for 12 hours from the time of the clock. An answer gives
- * the result of `classifyAnswer` with the seconds of its `Retry-After`
- * header, and a request that ends without an answer gives the result
- * `unknown`.
+ * request is valid for `config.vapidLifetimeSeconds` from the time of the
+ * clock, which is 12 hours by default. An answer gives the result of
+ * `classifyAnswer` with the seconds of its `Retry-After` header, and a
+ * request that ends without an answer gives the result `unknown`.
  *
  * `fetchFn` sends the request, so that a test sends it to a test push service
  * instead of the endpoint. `lookup` resolves the host of the endpoint, so that
@@ -260,7 +258,7 @@ export function createWebPushAdapter(
       const checked = await checkEndpointBeforeSend(subscription, config.webpushEndpointAllowlist, lookup);
       if (!checked.ok) return success(noAnswer());
 
-      const body = await encryptPayload(payload, subscription);
+      const body = await encryptPayload(payload, subscription, config.webpushMaxPayloadBytes);
       if (!body.ok) return body;
 
       const key = await privateKey();
@@ -273,7 +271,7 @@ export function createWebPushAdapter(
         origin,
         config.vapidPublicKey,
         key.value,
-        clock.now() + VAPID_LIFETIME_SECONDS,
+        clock.now() + config.vapidLifetimeSeconds,
       );
       if (!authorization.ok) return authorization;
 
@@ -286,7 +284,7 @@ export function createWebPushAdapter(
       });
       if (options.topic !== null && TOPIC.test(options.topic)) headers.set("topic", options.topic);
 
-      const answer = await request(fetchFn, subscription.endpoint, headers, body.value);
+      const answer = await request(fetchFn, subscription.endpoint, headers, body.value, config.webpushInactivitySeconds);
       if (answer === null) return success(noAnswer());
       return success(classifyAnswer(answer.status, retryAfterOf(answer.headers.get("retry-after"), clock)));
     },
@@ -313,8 +311,8 @@ interface Answer {
  * Sends one request and gives the status and the headers of the answer of the
  * provider, or `null` when the request ends without an answer.
  *
- * The request ends when the endpoint sends no answer for 10 seconds. The
- * status of an answer counts as soon as it is there: the body of the answer is
+ * The request ends when the endpoint sends no answer for `inactivitySeconds`.
+ * The status of an answer counts as soon as it is there: the body of the answer is
  * cancelled at once and is never read, so that a body that breaks off or that
  * never ends cannot fail a request whose answer has a status, and a cancel
  * that fails does not fail the request either.
@@ -324,9 +322,10 @@ async function request(
   url: string,
   headers: Headers,
   body: Uint8Array,
+  inactivitySeconds: number,
 ): Promise<Answer | null> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), INACTIVITY_SECONDS * 1000);
+  const timer = setTimeout(() => controller.abort(), inactivitySeconds * 1000);
   try {
     const answer = await fetchFn(url, {
       method: "POST",

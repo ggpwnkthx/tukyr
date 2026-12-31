@@ -299,7 +299,14 @@
 
 import type { TokenCheck, TokenClaims } from "../auth/tokens.ts";
 import type { Clock } from "../clock.ts";
-import type { PublishPolicy } from "../config.ts";
+import {
+  DEFAULT_IDEMPOTENCY_KEY_LIFETIME_SECONDS,
+  DEFAULT_MAX_DISPLAY_TEXT_CHARACTERS,
+  DEFAULT_MESSAGE_DEFAULT_TTL_SECONDS,
+  DEFAULT_MAX_IDEMPOTENCY_KEY_CHARACTERS,
+  DEFAULT_PUBLISH_REQUESTS_PER_MINUTE,
+  type PublishPolicy,
+} from "../config.ts";
 import { openEventLog } from "../groups/events.ts";
 import { withGroupLock, type GroupRecord, type GroupStore } from "../groups/groups.ts";
 import { dropCopiesWhenLast, storeApplicationMessage } from "../groups/messages.ts";
@@ -350,12 +357,38 @@ export interface MessageRecord {
 }
 
 /**
+ * The limits of a publish request that the configuration sets.
+ *
+ * A wiring passes them in `PublishStores.limits`; a store without limits gets
+ * the numbers of the specifications.
+ */
+export interface PublishLimits {
+  /** The characters of a display text (PSH-21). */
+  maxDisplayTextCharacters: number;
+  /** The characters of an idempotency key. */
+  maxIdempotencyKeyCharacters: number;
+  /** The seconds a key is kept after its first use: one hour (MSG-19). */
+  idempotencyKeyLifetimeSeconds: number;
+  /** The seconds a message lives on a topic without settings: 24 hours (MSG-23). */
+  messageDefaultTtlSeconds: number;
+}
+
+/** The limits of the specification: 128 characters, one hour and 24 hours. */
+export const DEFAULT_PUBLISH_LIMITS: PublishLimits = Object.freeze({
+  maxDisplayTextCharacters: DEFAULT_MAX_DISPLAY_TEXT_CHARACTERS,
+  maxIdempotencyKeyCharacters: DEFAULT_MAX_IDEMPOTENCY_KEY_CHARACTERS,
+  idempotencyKeyLifetimeSeconds: DEFAULT_IDEMPOTENCY_KEY_LIFETIME_SECONDS,
+  messageDefaultTtlSeconds: DEFAULT_MESSAGE_DEFAULT_TTL_SECONDS,
+});
+
+/**
  * The stores, the largest message and the clock that the acceptance of a
  * publish request reads.
  *
  * Every member is required: a wiring that forgets the store of the
  * revocations, the grants, the idempotency keys, the limiter or the largest
- * message does not compile.
+ * message does not compile. Only `limits` is optional: without it the limits
+ * of the specification apply.
  */
 export interface PublishStores {
   policy: PublishPolicy;
@@ -377,6 +410,15 @@ export interface PublishStores {
    * `src/groups/messages.ts` for the `publish` frame.
    */
   maxChars: number;
+  /**
+   * The limits of the texts of a request, of the lifetime of an idempotency
+   * key and of the lifetime of a message on a topic without settings, which
+   * default to the numbers of the specifications.
+   *
+   * The lifetime here is the lifetime that the lookup of a key reads. The
+   * store of the idempotency keys takes the same number for its sweep.
+   */
+  limits?: PublishLimits;
 }
 
 /** The path of the publish request. */
@@ -417,7 +459,7 @@ const keyTurns = new Map<string, Promise<void>>();
 /** The time of the last removal of the keys whose lifetime is over, for each store of idempotency keys. */
 const lastSweeps = new WeakMap<IdempotencyStore, number>();
 
-/** The largest number of characters of a recipient, a display text and an idempotency key. */
+/** The largest number of characters of a recipient. */
 const MAX_TEXT_LENGTH = 128;
 
 /** A topic: 1 to 128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`. */
@@ -457,14 +499,18 @@ const BASE64URL = /^[A-Za-z0-9_-]+$/;
  * `acceptPublishRequest`. A device record holds the identifiers of the key
  * packages of a device and not their signature keys, so the member of a token
  * cannot be found with the device store alone.
+ *
+ * The `limits` are the limits of the display text and of the idempotency key,
+ * which default to 128 characters.
  */
 export async function checkPublishRequest(
   request: Request,
   claims: TokenClaims,
   devices: DeviceStore,
   groups: GroupStore,
+  limits: PublishLimits = DEFAULT_PUBLISH_LIMITS,
 ): Promise<Outcome<PublishRequest>> {
-  return readRequest(request);
+  return readRequest(request, limits);
 }
 
 /**
@@ -843,6 +889,7 @@ async function acceptChecked(
   options: AcceptOptions,
 ): Promise<Outcome<AcceptedPublish>> {
   const who = qualifiedSender(member, account);
+  const limits = stores.limits ?? DEFAULT_PUBLISH_LIMITS;
 
   // The limit is asked before the policy and before any store is read: every request of a sender is counted.
   const taken = stores.limiter.take(who, stores.clock.now());
@@ -876,7 +923,7 @@ async function acceptChecked(
     } else {
       const record = parseIdempotencyRecord(found.value);
       if (record === null) return corruptKey();
-      if (!keyExpired(record.at, now)) {
+      if (!keyExpired(record.at, now, limits.idempotencyKeyLifetimeSeconds)) {
         if (record.digest !== digest) return failure("conflict", "The idempotency key belongs to another message.");
         return success({ messageId: record.messageId, sequence: record.sequence, groupId, record: null });
       }
@@ -939,8 +986,13 @@ async function sweepKeys(keys: IdempotencyStore, now: number): Promise<void> {
   await keys.sweep(now);
 }
 
-/** The answer of the route to the outcome of `acceptCheckedPublishRequest`. */
-function publishOutcome(outcome: Outcome<PublishedMessage>): Response {
+/**
+ * The answer of the route to the outcome of `acceptCheckedPublishRequest`.
+ *
+ * The answer to a sender that exceeds its rate limit names `requestsPerMinute`,
+ * the limit of the limiter of the route.
+ */
+function publishOutcome(outcome: Outcome<PublishedMessage>, requestsPerMinute: number): Response {
   if (outcome.ok) return publishAnswer(202, outcome.value.messageId, outcome.value.sequence);
   if (outcome.kind === "failure") {
     switch (outcome.reason) {
@@ -957,7 +1009,7 @@ function publishOutcome(outcome: Outcome<PublishedMessage>): Response {
       case "too_large":
         return problem(413, "Content Too Large", outcome.message);
       case "rate_limited":
-        return problem(429, "Too many requests", "The sender exceeds 120 publish requests per minute.");
+        return problem(429, "Too many requests", `The sender exceeds ${requestsPerMinute} publish requests per minute.`);
       default:
         break;
     }
@@ -1016,17 +1068,26 @@ export interface PublishServices {
  *
  * A method of the services that throws gives the route no answer, and the
  * server of `createServer` answers the request with status 500.
+ *
+ * `requestsPerMinute` is the limit of the limiter of the route, which the
+ * answer with status 429 names: the setting `PUBLISH_REQUESTS_PER_MINUTE` of
+ * the configuration, which defaults to 120.
  */
-export function publishRoutes(router: Router, check: TokenCheck, services: PublishServices): void {
+export function publishRoutes(
+  router: Router,
+  check: TokenCheck,
+  services: PublishServices,
+  requestsPerMinute: number = DEFAULT_PUBLISH_REQUESTS_PER_MINUTE,
+): void {
   router.add("POST", PATH, async (request: Request): Promise<Response> => {
     const claims = await check(request);
     if (!claims.ok) return problem(401, "Unauthorized", "The connection token is absent or not valid.");
 
     const checked = await services.check(request, claims.value);
-    if (!checked.ok) return publishOutcome(checked);
+    if (!checked.ok) return publishOutcome(checked, requestsPerMinute);
 
     const accepted = await services.accept(checked.value, claims.value.subject);
-    if (!accepted.ok) return publishOutcome(accepted);
+    if (!accepted.ok) return publishOutcome(accepted, requestsPerMinute);
 
     // The message is accepted: the alerts start now, and the answer does not wait for them.
     startAlerts(() => services.alerts(accepted.value));
@@ -1081,7 +1142,7 @@ export function publishRequestServices(
 
   return {
     async check(request: Request, claims: TokenClaims): Promise<Outcome<PublishRequest>> {
-      const checked = await checkPublishRequest(request, claims, stores.devices, stores.groups);
+      const checked = await checkPublishRequest(request, claims, stores.devices, stores.groups, stores.limits ?? DEFAULT_PUBLISH_LIMITS);
       if (checked.ok) claimsOf.set(checked.value, claims);
       return checked;
     },
@@ -1093,6 +1154,7 @@ export function publishRequestServices(
       }
       const member = await publishSender(claims, stores.devices, stores.records);
       if (!member.ok) return member;
+      const limits = stores.limits ?? DEFAULT_PUBLISH_LIMITS;
 
       const accepted = await acceptChecked(request, member.value, claims.subject, stores, {});
       if (!accepted.ok) return accepted;
@@ -1112,7 +1174,7 @@ export function publishRequestServices(
         groupId: accepted.value.groupId,
         topic: request.topic,
         sequence: accepted.value.sequence,
-        expiresAt: messageExpiry(settings.value, request.ttlSeconds, stores.clock.now()),
+        expiresAt: messageExpiry(settings.value, request.ttlSeconds, stores.clock.now(), limits.messageDefaultTtlSeconds),
         message: request.message,
       });
     },
@@ -1151,7 +1213,7 @@ export function publishFrameHandler(
   return async (session: Session, frame: object): Promise<Outcome<object>> => {
     const fields = ownFields(frame);
     const requestId = typeof fields.request_id === "string" ? fields.request_id : "";
-    const read = readPublishFrame(fields);
+    const read = readPublishFrame(fields, stores.limits ?? DEFAULT_PUBLISH_LIMITS);
     if (!read.ok) return rejected(requestId, read);
 
     // The sender is the member of the session, and the epoch of the frame is checked inside the turn of the group.
@@ -1195,13 +1257,13 @@ interface PublishFrame {
  * not empty. The other keys are read with the rules of the body of a publish
  * request.
  */
-function readPublishFrame(fields: Record<string, unknown>): Outcome<PublishFrame> {
+function readPublishFrame(fields: Record<string, unknown>, limits: PublishLimits): Outcome<PublishFrame> {
   if (typeof fields.request_id !== "string") return malformedFrame();
   const { group_id: groupId, epoch } = fields;
   if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 0) return malformedFrame();
   if (groupId !== undefined && (typeof groupId !== "string" || groupId === "")) return malformedFrame();
 
-  const request = publishRequestOf(fields);
+  const request = publishRequestOf(fields, limits);
   if (!request.ok) return request;
   return success({ request: request.value, groupId, epoch });
 }
@@ -1325,7 +1387,7 @@ async function acceptInGroup(
   if (!settings.ok) return settings;
 
   const now = stores.clock.now();
-  const expiresAt = messageExpiry(settings.value, request.ttlSeconds, now);
+  const expiresAt = messageExpiry(settings.value, request.ttlSeconds, now, (stores.limits ?? DEFAULT_PUBLISH_LIMITS).messageDefaultTtlSeconds);
   const message: MessageRecord = {
     id: messageId(now),
     sender,
@@ -1375,7 +1437,7 @@ async function acceptInGroup(
 }
 
 /** Reads the body of a request and checks it. */
-async function readRequest(request: Request): Promise<Outcome<PublishRequest>> {
+async function readRequest(request: Request, limits: PublishLimits): Promise<Outcome<PublishRequest>> {
   let text: string;
   try {
     text = await request.text();
@@ -1389,14 +1451,14 @@ async function readRequest(request: Request): Promise<Outcome<PublishRequest>> {
     return malformed();
   }
   if (!isRecord(parsed)) return malformed();
-  return publishRequestOf(parsed);
+  return publishRequestOf(parsed, limits);
 }
 
 /**
  * Checks the fields of the body of a publish request, or of a `publish`
  * frame, whose keys are the own properties of the given object.
  */
-function publishRequestOf(fields: Record<string, unknown>): Outcome<PublishRequest> {
+function publishRequestOf(fields: Record<string, unknown>, limits: PublishLimits): Outcome<PublishRequest> {
   const { recipient, channel, topic, message, ttl_seconds: ttlSeconds, display_text: displayText, idempotency_key: idempotencyKey } = fields;
   if (typeof recipient !== "string" || typeof channel !== "string" || typeof topic !== "string" || typeof message !== "string") {
     return malformed();
@@ -1406,9 +1468,9 @@ function publishRequestOf(fields: Record<string, unknown>): Outcome<PublishReque
 
   const ttl = readTtl(ttlSeconds);
   if (!ttl.ok) return ttl;
-  const display = readDisplayText(displayText);
+  const display = readDisplayText(displayText, limits.maxDisplayTextCharacters);
   if (!display.ok) return display;
-  const key = readIdempotencyKey(idempotencyKey);
+  const key = readIdempotencyKey(idempotencyKey, limits.maxIdempotencyKeyCharacters);
   if (!key.ok) return key;
 
   return success({
@@ -1431,19 +1493,19 @@ function readTtl(value: unknown): Outcome<number | null> {
   return success(value);
 }
 
-/** The display text of the body: a text of at most 128 characters, or `null` when the body holds none. */
-function readDisplayText(value: unknown): Outcome<string | null> {
+/** The display text of the body: a text of at most `maxCharacters` characters, or `null` when the body holds none. */
+function readDisplayText(value: unknown, maxCharacters: number): Outcome<string | null> {
   if (value === undefined || value === null) return success(null);
-  if (typeof value !== "string" || value.length > MAX_TEXT_LENGTH) {
+  if (typeof value !== "string" || value.length > maxCharacters) {
     return failure("bad_request", "The display text is not valid.");
   }
   return success(value);
 }
 
-/** The idempotency key of the body: 1 to 128 printable characters, or the empty text when the body holds none. */
-function readIdempotencyKey(value: unknown): Outcome<string> {
+/** The idempotency key of the body: 1 to `maxCharacters` printable characters, or the empty text when the body holds none. */
+function readIdempotencyKey(value: unknown, maxCharacters: number): Outcome<string> {
   if (value === undefined || value === null || value === "") return success("");
-  if (typeof value !== "string" || !isPrintable(value) || value.length > MAX_TEXT_LENGTH) {
+  if (typeof value !== "string" || !isPrintable(value) || value.length > maxCharacters) {
     return failure("bad_request", "The idempotency key is not valid.");
   }
   return success(value);

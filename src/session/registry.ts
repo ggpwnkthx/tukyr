@@ -86,7 +86,7 @@ import { failure, success, unknown, type Failure, type Outcome, type Unknown } f
 import type { DeviceStore } from "../store/devices.ts";
 import type { RevocationStore } from "../store/revocations.ts";
 import { acceptSession, authenticateSession, tokenClaimsOf, type Session } from "./handshake.ts";
-import { checkFrameRate, DEFAULT_SESSION_LIMITS } from "./limits.ts";
+import { checkFrameRate, sessionLimitsOf } from "./limits.ts";
 
 export interface SessionRegistry {
   add(session: Session): void;
@@ -254,7 +254,9 @@ export function replaceToken(registry: SessionRegistry, session: Session, claims
  * Adds the route `GET /v1/connect` to a router.
  *
  * The handler calls `acceptSession`, and the route reads the frames of the
- * sessions that it accepted with `readSessionFrame`.
+ * sessions that it accepted with `readSessionFrame`. The limits of the
+ * sessions are the settings of the configuration: the frames of a minute and
+ * the open sessions of an account.
  */
 export function sessionRoutes(
   router: Router,
@@ -287,6 +289,7 @@ export function sessionRoutes(
 
   /** Reads one frame of a session of the route. */
   async function read(session: Session, text: string): Promise<Outcome<Session>> {
+    const limits = sessionLimitsOf(config);
     try {
       const frame = frameOf(text);
       const waiting = session.state === "waiting";
@@ -295,7 +298,7 @@ export function sessionRoutes(
         // A session without known claims has no valid token.
         const claims = tokens.get(session);
         if (claims === undefined || clock.now() >= claims.expiresAt) return refuseExpired(session);
-        const rate = checkFrameRate(session, DEFAULT_SESSION_LIMITS, clock, kindOf(frame));
+        const rate = checkFrameRate(session, limits, clock, kindOf(frame));
         if (!rate.ok) {
           // The session closed with code 4429.
           forget(registry, session);
@@ -310,7 +313,7 @@ export function sessionRoutes(
         return outcome;
       }
       // The account of a new session is known only now, after the check of its token.
-      if (waiting && countOpenSessions(registry, session.account) >= DEFAULT_SESSION_LIMITS.maxSessionsPerAccount) {
+      if (waiting && countOpenSessions(registry, session.account) >= limits.maxSessionsPerAccount) {
         session.close(CLOSE_RATE_LIMIT);
         return failure("rate_limit", "The account of the session has too many open sessions.");
       }

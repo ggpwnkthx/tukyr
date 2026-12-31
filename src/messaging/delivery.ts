@@ -47,8 +47,10 @@
  *
  * At most 32 events without a receipt are in flight on one session (MSG-33).
  * `limit` is the number of events that a call may send: a call sends at most
- * `limit` frames, and never more than 32 whatever `limit` is. The next event
- * stays in the queue.
+ * `limit` frames, and never more than the `maxEventsInFlight` of its `limits`
+ * whatever `limit` is. The next event stays in the queue. The `limits` are the
+ * settings `MAX_EVENTS_IN_FLIGHT` and `EVENT_RESEND_SECONDS` of the
+ * configuration, which default to 32 events and 30 seconds.
  *
  * ## The receipts
  *
@@ -130,6 +132,7 @@
  */
 
 import type { Clock } from "../clock.ts";
+import { DEFAULT_EVENT_RESEND_SECONDS, DEFAULT_MAX_EVENTS_IN_FLIGHT } from "../config.ts";
 import { openEventLog, type ConfirmationLog, type GroupEvent } from "../groups/events.ts";
 import { failure, success, type Outcome } from "../result.ts";
 import type { FrameHandler } from "../session/frames.ts";
@@ -137,11 +140,24 @@ import type { Session } from "../session/handshake.ts";
 import type { RecordStore } from "../store/records.ts";
 import { pendingEventOf, pendingEventsOf, removePendingEvent, type PendingEvent } from "./queue.ts";
 
-/** The largest number of events without a receipt that are in flight on one session (MSG-33). */
-const MAX_EVENTS_IN_FLIGHT = 32;
+/**
+ * The limits of the delivery of the pending events of a session.
+ *
+ * Both numbers are settings of the configuration: a call that passes no
+ * limits gets the numbers of the specifications.
+ */
+export interface DeliveryLimits {
+  /** The largest number of events without a receipt that are in flight on one session (MSG-33). */
+  maxEventsInFlight: number;
+  /** The seconds after the last send of an event in which its receipt must arrive (MSG-36). */
+  resendSeconds: number;
+}
 
-/** The seconds after the last send of an event in which its receipt must arrive (MSG-36). */
-const RESEND_SECONDS = 30;
+/** The limits of the specification: 32 events in flight and 30 seconds for a receipt. */
+export const DEFAULT_DELIVERY_LIMITS: DeliveryLimits = Object.freeze({
+  maxEventsInFlight: DEFAULT_MAX_EVENTS_IN_FLIGHT,
+  resendSeconds: DEFAULT_EVENT_RESEND_SECONDS,
+});
 
 /** The kind of the record of the send and the receipt of a pending event in the record store. */
 const RECEIPT_RECORD_KIND = "event-receipt";
@@ -208,6 +224,9 @@ export function eventFrame(event: PendingEvent, kind: string, epoch: number, sen
  * Sends the pending events of the member of a session on that session and
  * gives the number of sent frames.
  *
+ * The `limits` are the limits of the delivery: 32 events in flight and 30
+ * seconds for a receipt when the caller passes none.
+ *
  * The function reads the pending events of the account and the member of the
  * `session` with `pendingEventsOf`, sorts them by group and by event number,
  * and sends one `event` frame for each event whose group event the log holds.
@@ -223,7 +242,8 @@ export function eventFrame(event: PendingEvent, kind: string, epoch: number, sen
  * gone from the log of its group holds the events of its group that follow it
  * in the same way.
  *
- * The function sends at most `limit` frames, and never more than 32. It
+ * The function sends at most `limit` frames, and never more than the
+ * `maxEventsInFlight` of `limits`. It
  * sends no frame to a session that is not `open`, and it stops when the
  * session is no longer `open`. A `limit` that is not a whole number that is
  * not negative gives `failure("invalid", ...)`.
@@ -249,9 +269,10 @@ export async function deliverPendingEvents(
   session: Session,
   limit: number,
   now?: number,
+  limits: DeliveryLimits = DEFAULT_DELIVERY_LIMITS,
 ): Promise<Outcome<number>> {
   if (session.state !== "open") return success(0);
-  const allowed = inFlightLimit(limit);
+  const allowed = inFlightLimit(limit, limits.maxEventsInFlight);
   if (!allowed.ok) return allowed;
   if (now !== undefined && !Number.isFinite(now)) {
     return failure("invalid", "The time of the delivery must be a number of seconds.");
@@ -305,17 +326,17 @@ export async function deliverPendingEvents(
           // The receipt of the member is in the log: the event stays in the queue until the expiry removes it.
           if (entry.receiptAt !== null) continue;
           // The receipt is not late: the event is in flight and is not sent again.
-          if (!isDue(entry, now)) continue;
+          if (!isDue(entry, now, limits.resendSeconds)) continue;
         } else {
-          // 32 events without a receipt are in flight: this event and the later events of the group stay in the queue.
-          if (inFlight >= MAX_EVENTS_IN_FLIGHT) break;
+          // The events without a receipt are in flight: this event and the later events of the group stay in the queue.
+          if (inFlight >= limits.maxEventsInFlight) break;
           inFlight += 1;
         }
       }
       session.send(eventFrame(event, record.kind, record.epoch, record.sender, record.payload));
       sent += 1;
       if (now !== undefined) {
-        const recorded = await openReceiptLog(records).sent(eventKey(event), now);
+        const recorded = await openReceiptLog(records, limits.resendSeconds).sent(eventKey(event), now);
         if (!recorded.ok) return recorded;
       }
     }
@@ -361,12 +382,13 @@ async function barrierReady(log: ConfirmationLog, member: string, barrier: Pendi
  * its first send. `receipt` records the time of its first receipt and keeps
  * the times of the sends. `due` gives the identifiers of the events whose
  * receipt is late for a second send: the event is still in the queue, the log
- * holds a send and no receipt for it, and 30 seconds passed since the last
- * send (MSG-36). `late` gives the identifiers of the events whose receipt is
+ * holds a send and no receipt for it, and `resendSeconds` passed since the
+ * last send (MSG-36). `late` gives the identifiers of the events whose receipt is
  * late for an alert: the event is still in the queue and did not expire, the
- * log holds a send and no receipt for it, and 30 seconds passed since the
- * first send (MSG-47). An event whose receipt arrived is never due or late
- * again.
+ * log holds a send and no receipt for it, and `resendSeconds` passed
+ * since the first send (MSG-47). An event whose receipt arrived is never due or
+ * late again. `resendSeconds` is the setting `EVENT_RESEND_SECONDS` of the
+ * configuration, which defaults to 30 seconds.
  *
  * The record of an entry holds the time of the first send only when it is not
  * the time of the last send: a record without it, which is the record of an
@@ -384,7 +406,10 @@ async function barrierReady(log: ConfirmationLog, member: string, barrier: Pendi
  * `failure("corrupt", ...)`. A pending event record that is not a pending
  * event gives `failure("corrupt", ...)` as well.
  */
-export function openReceiptLog(records: RecordStore): ReceiptLog {
+export function openReceiptLog(
+  records: RecordStore,
+  resendSeconds: number = DEFAULT_EVENT_RESEND_SECONDS,
+): ReceiptLog {
   return {
     async sent(eventId: string, at: number): Promise<Outcome<void>> {
       const valid = checkTime(eventId, at);
@@ -409,11 +434,11 @@ export function openReceiptLog(records: RecordStore): ReceiptLog {
     },
 
     due(now: number): Promise<Outcome<string[]>> {
-      return listed(records, now, (entry) => isDue(entry, now));
+      return listed(records, now, (entry) => isDue(entry, now, resendSeconds));
     },
 
     late(now: number): Promise<Outcome<string[]>> {
-      return listed(records, now, (entry, event) => isLate(entry, now) && event.expiresAt >= now);
+      return listed(records, now, (entry, event) => isLate(entry, now, resendSeconds) && event.expiresAt >= now);
     },
   };
 }
@@ -513,12 +538,12 @@ export function receiptHandler(records: RecordStore, log: ConfirmationLog, clock
   };
 }
 
-/** The number of frames that a call may send. */
-function inFlightLimit(limit: number): Outcome<number> {
+/** The number of frames that a call may send: its own limit, and never more than the events that may be in flight. */
+function inFlightLimit(limit: number, maxEventsInFlight: number): Outcome<number> {
   if (!Number.isSafeInteger(limit) || limit < 0) {
     return failure("invalid", "The limit of the events in flight must be a whole number that is not negative.");
   }
-  return success(Math.min(limit, MAX_EVENTS_IN_FLIGHT));
+  return success(Math.min(limit, maxEventsInFlight));
 }
 
 /** Orders the events by group and by event number. */
@@ -614,14 +639,14 @@ function isInFlight(entry: ReceiptEntry): boolean {
   return entry.sentAt !== null && entry.receiptAt === null;
 }
 
-/** Tells whether the receipt of an event is late for a second send at a time: 30 seconds passed since its last send (MSG-36). */
-function isDue(entry: ReceiptEntry, now: number): boolean {
-  return entry.sentAt !== null && entry.receiptAt === null && now - entry.sentAt >= RESEND_SECONDS;
+/** Tells whether the receipt of an event is late for a second send at a time: `resendSeconds` passed since its last send (MSG-36). */
+function isDue(entry: ReceiptEntry, now: number, resendSeconds: number): boolean {
+  return entry.sentAt !== null && entry.receiptAt === null && now - entry.sentAt >= resendSeconds;
 }
 
-/** Tells whether the receipt of an event is late for an alert at a time: 30 seconds passed since its first send (MSG-47). */
-function isLate(entry: ReceiptEntry, now: number): boolean {
-  return entry.firstSentAt !== null && entry.receiptAt === null && now - entry.firstSentAt >= RESEND_SECONDS;
+/** Tells whether the receipt of an event is late for an alert at a time: `resendSeconds` passed since its first send (MSG-47). */
+function isLate(entry: ReceiptEntry, now: number, resendSeconds: number): boolean {
+  return entry.firstSentAt !== null && entry.receiptAt === null && now - entry.firstSentAt >= resendSeconds;
 }
 
 /** The entry of a record of the receipt log, or `null` if the record is not an entry. */

@@ -8,9 +8,10 @@
  * the extension is not in the answer of the handshake (SES-4).
  *
  * `authenticateSession` reads a frame of a session. The first frame of a
- * session must be an `authenticate` frame, and it must arrive in
- * `AUTHENTICATE_TIMEOUT_SECONDS` (SES-5, SES-6, SES-7). The function checks
- * the connection token with `verifyToken`, then the proof of possession of
+ * session must be an `authenticate` frame, and it must arrive in the seconds
+ * of the setting `AUTHENTICATE_TIMEOUT_SECONDS` (SES-5, SES-6, SES-7). The
+ * function checks the connection token with `verifyToken`, then the proof of
+ * possession of
  * the frame with `verifyProof`, and binds the session to the account of the
  * token and to the device of the frame, which the device store must know as a
  * device of that account. A frame without a device identifier binds the
@@ -59,11 +60,12 @@
  * The module starts no timer and counts no frame. A session that sends no
  * frame at all stays `waiting` until its caller closes it.
  *
- * A session closes with code 1013 when its unsent data exceeds
- * `maxUnsentBytes`: the data that the session handed to a socket that reports
- * its `bufferedAmount` and that the socket did not send yet, or the frames
- * that wait for a socket (SES-39). The close of a session tells the module of
- * the limits to forget the counter of frames of that session.
+ * A session closes with code 1013 when its unsent data exceeds the
+ * `SESSION_MAX_UNSENT_BYTES` of the configuration it was accepted with: the
+ * data that the session handed to a socket that reports its `bufferedAmount`
+ * and that the socket did not send yet, or the frames that wait for a socket
+ * (SES-39). The close of a session tells the module of the limits to forget
+ * the counter of frames of that session.
  */
 
 import { verifyProof } from "../auth/dpop.ts";
@@ -73,7 +75,7 @@ import type { Clock } from "../clock.ts";
 import type { Config, PublishPolicy } from "../config.ts";
 import { failure, success, type Failure, type Outcome, type Unknown } from "../result.ts";
 import type { DeviceStore } from "../store/devices.ts";
-import { DEFAULT_SESSION_LIMITS, forgetSession } from "./limits.ts";
+import { forgetSession } from "./limits.ts";
 
 export type SessionState = "waiting" | "open" | "closed";
 
@@ -87,7 +89,8 @@ export type SessionState = "waiting" | "open" | "closed";
  * closed session stays closed: a later `send` and a later `close` do nothing.
  *
  * `send` closes the session with code 1013 when the unsent data of the
- * session exceeds 1 MiB after the frame.
+ * session exceeds its limit after the frame: 1 MiB, unless the configuration
+ * of `acceptSession` sets another number of bytes.
  */
 export interface Session {
   id: string;
@@ -113,12 +116,6 @@ export interface SessionSocket {
 
 /** The path of the upgrade request of a session. */
 const CONNECT_PATH = "/v1/connect";
-
-/** The seconds in which the first frame of a session must arrive (SES-6). */
-const AUTHENTICATE_TIMEOUT_SECONDS = 5;
-
-/** The seconds between two heartbeat frames, which the `authenticated` frame carries. */
-const HEARTBEAT_INTERVAL_SECONDS = 30;
 
 /** The code of a close for a check that cannot tell whether it succeeded. */
 const CLOSE_INTERNAL = 1011;
@@ -157,6 +154,8 @@ interface SessionRecord {
   claims: TokenClaims | null;
   /** The code of the close, once the session is closed. */
   closeCode: number | null;
+  /** The bytes of unsent data above which the session closes, of the configuration (SES-39). */
+  maxUnsentBytes: number;
 }
 
 /**
@@ -211,6 +210,7 @@ export async function acceptSession(request: Request, config: Config, clock: Clo
     pendingBytes: 0,
     claims: null,
     closeCode: null,
+    maxUnsentBytes: config.sessionMaxUnsentBytes,
   };
   const session: Session = {
     id: crypto.randomUUID(),
@@ -227,7 +227,7 @@ export async function acceptSession(request: Request, config: Config, clock: Clo
       } else {
         record.socket.send(text);
       }
-      if (unsentBytes(record) > DEFAULT_SESSION_LIMITS.maxUnsentBytes) session.close(CLOSE_SLOW);
+      if (unsentBytes(record) > record.maxUnsentBytes) session.close(CLOSE_SLOW);
     },
 
     close(code: number): void {
@@ -250,8 +250,9 @@ export async function acceptSession(request: Request, config: Config, clock: Clo
  *
  * The frames that the session sent while it had no socket are sent on the
  * socket in their order. A session that is closed already closes its socket
- * at once with the code of its close. A session whose unsent data exceeds
- * 1 MiB after the frames closes with code 1013.
+ * at once with the code of its close. A session whose unsent data exceeds its
+ * limit after the frames closes with code 1013: that limit is the
+ * `SESSION_MAX_UNSENT_BYTES` of the configuration that `acceptSession` took.
  *
  * @throws if the session was not created by `acceptSession`.
  */
@@ -268,7 +269,7 @@ export function attachSocket(session: Session, socket: SessionSocket): void {
   for (const text of record.pending) socket.send(text);
   record.pending = [];
   record.pendingBytes = 0;
-  if (unsentBytes(record) > DEFAULT_SESSION_LIMITS.maxUnsentBytes) session.close(CLOSE_SLOW);
+  if (unsentBytes(record) > record.maxUnsentBytes) session.close(CLOSE_SLOW);
 }
 
 /**
@@ -288,7 +289,8 @@ export function tokenClaimsOf(session: Session): TokenClaims | null {
  * Authenticates a session with a frame.
  *
  * The frame of a session in the state `waiting` is its first frame: it must
- * be an `authenticate` frame that arrives in `AUTHENTICATE_TIMEOUT_SECONDS`.
+ * be an `authenticate` frame that arrives in the seconds of
+ * `config.authenticateTimeoutSeconds`.
  * The frame carries the connection token in `token`, the proof of possession
  * in `proof` and the device in `device_id`; a frame without `device_id` is the
  * frame of a service.
@@ -315,7 +317,7 @@ export async function authenticateSession(
     // A session that acceptSession did not create has no time of acceptance:
     // its first frame is in time.
     const acceptedAt = records.get(session)?.acceptedAt ?? clock.now();
-    if (clock.now() - acceptedAt > AUTHENTICATE_TIMEOUT_SECONDS) {
+    if (clock.now() - acceptedAt > config.authenticateTimeoutSeconds) {
       return refused(session, failure("timeout", "The authenticate frame did not arrive in time."), CLOSE_TIMEOUT);
     }
     if (!isAuthenticate) {
@@ -360,7 +362,7 @@ export async function authenticateSession(
   if (record !== undefined) record.claims = verified.value;
   session.send({
     type: "authenticated",
-    heartbeat_interval: HEARTBEAT_INTERVAL_SECONDS,
+    heartbeat_interval: config.heartbeatIntervalSeconds,
     session_id: session.id,
     account,
     device_id: deviceId,

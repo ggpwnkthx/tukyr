@@ -35,12 +35,6 @@ export interface Heartbeat {
   stop(): void;
 }
 
-/** The seconds between two heartbeat frames (SES-40). */
-const HEARTBEAT_INTERVAL_SECONDS = 30;
-
-/** The seconds in which a session must answer a heartbeat (SES-41). */
-const HEARTBEAT_TIMEOUT_SECONDS = 45;
-
 /** The milliseconds between two ticks of the timer of the runtime. */
 const TICK_MILLISECONDS = 1000;
 
@@ -55,6 +49,10 @@ interface Beat {
   sentAt: number;
   /** The timer of the runtime, or `null` once the heartbeat is stopped. */
   timer: ReturnType<typeof setInterval> | null;
+  /** The seconds between two heartbeat frames, of the configuration (SES-40). */
+  intervalSeconds: number;
+  /** The seconds in which the session must answer a heartbeat, of the configuration (SES-41). */
+  timeoutSeconds: number;
 }
 
 /** The heartbeat of each session that has one. */
@@ -68,16 +66,22 @@ const beats = new WeakMap<Session, Beat>();
  * keeps one heartbeat: the earlier one is stopped.
  *
  * The configuration is a parameter of the signature of the card M1-S2-T04.
- * It holds no setting of the heartbeat, so the function reads nothing from
- * it: the interval and the timeout are the constants of the specification.
+ * The interval and the timeout are the settings `HEARTBEAT_INTERVAL_SECONDS`
+ * and `HEARTBEAT_TIMEOUT_SECONDS` of the configuration, which default to the
+ * 30 and 45 seconds of the specification.
  */
 export function startHeartbeat(session: Session, clock: Clock, config: Config): Heartbeat {
-  void config;
   const earlier = beats.get(session);
   if (earlier !== undefined) stopBeat(session, earlier);
 
   const startedAt = clock.now();
-  const beat: Beat = { answeredAt: startedAt, sentAt: startedAt, timer: null };
+  const beat: Beat = {
+    answeredAt: startedAt,
+    sentAt: startedAt,
+    timer: null,
+    intervalSeconds: config.heartbeatIntervalSeconds,
+    timeoutSeconds: config.heartbeatTimeoutSeconds,
+  };
   const heartbeat: Heartbeat = {
     stop(): void {
       stopBeat(session, beat);
@@ -130,12 +134,12 @@ function tick(session: Session, clock: Clock, beat: Beat): void {
   }
 
   const now = clock.now();
-  if (now - beat.answeredAt > HEARTBEAT_TIMEOUT_SECONDS) {
+  if (now - beat.answeredAt > beat.timeoutSeconds) {
     stopBeat(session, beat);
     session.close(CLOSE_NO_ANSWER);
     return;
   }
-  if (now - beat.sentAt >= HEARTBEAT_INTERVAL_SECONDS) {
+  if (now - beat.sentAt >= beat.intervalSeconds) {
     beat.sentAt = now;
     session.send({ type: "heartbeat" });
   }

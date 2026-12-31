@@ -119,6 +119,13 @@
  * answer of the store of the revocations, ends the function before it sends
  * anything.
  *
+ * ## The limits
+ *
+ * Two limits of the configuration reach the fallback: the seconds after the
+ * last send of an event at which its receipt is late, and the characters of a
+ * display text. They are the optional `limits` of the request functions, which
+ * default to the 30 seconds and 128 characters of the specifications.
+ *
  * ## What the module reads and writes
  *
  * The module reads the devices of the accounts of the group, the pending
@@ -130,6 +137,7 @@
  */
 
 import { systemClock, type Clock } from "../clock.ts";
+import { DEFAULT_EVENT_RESEND_SECONDS, DEFAULT_MAX_DISPLAY_TEXT_CHARACTERS } from "../config.ts";
 import { openEventLog } from "../groups/events.ts";
 import type { GroupRecord } from "../groups/groups.ts";
 import { logEvent } from "../logger.ts";
@@ -162,6 +170,25 @@ export interface PushResult {
 export interface PushSender {
   send(device: DeviceRecord, payload: PushPayload, options: PushOptions): Promise<Outcome<PushResult>>;
 }
+
+/**
+ * The limits of the configuration that the fallback reads.
+ *
+ * A request function that gets no limits takes the numbers of the
+ * specifications.
+ */
+export interface AlertLimits {
+  /** The seconds after the last send of an event in which its receipt must arrive (MSG-47). */
+  resendSeconds: number;
+  /** The characters of a display text (PSH-21). */
+  maxDisplayTextCharacters: number;
+}
+
+/** The limits of the specification: 30 seconds for a receipt and 128 characters. */
+export const DEFAULT_ALERT_LIMITS: AlertLimits = Object.freeze({
+  resendSeconds: DEFAULT_EVENT_RESEND_SECONDS,
+  maxDisplayTextCharacters: DEFAULT_MAX_DISPLAY_TEXT_CHARACTERS,
+});
 
 /** The kind of the record of a request of a push notification in the record store. */
 const ALERT_REQUEST_RECORD_KIND = "alert-request";
@@ -252,6 +279,8 @@ interface LateCall {
   revoked: Map<string, Promise<Outcome<boolean>>>;
   /** The devices, groups and topics for which the call requested an alert. */
   served: Set<string>;
+  /** The limits of the call. */
+  limits: AlertLimits;
 }
 
 /** The requests of one alert that run at this moment, by record store and by identifier of the request. */
@@ -289,6 +318,9 @@ const running = new WeakMap<RecordStore, Map<string, Promise<void>>>();
  *
  * A message whose group is not the `group` gives
  * `failure("invalid", "The message is not a message of the group.")`.
+ *
+ * The `limits` are the seconds of a late receipt and the characters of a
+ * display text, which default to 30 seconds and 128 characters.
  */
 export async function requestMessageAlerts(
   records: RecordStore,
@@ -299,6 +331,7 @@ export async function requestMessageAlerts(
   clock: Clock,
   message: MessageRecord,
   group: GroupRecord,
+  limits: AlertLimits = DEFAULT_ALERT_LIMITS,
 ): Promise<Outcome<number>> {
   if (message.groupId !== group.id) return mismatch();
 
@@ -332,12 +365,12 @@ export async function requestMessageAlerts(
   // The receipt log is read once, and only when a member has an open session.
   let late: Set<string> | null = null;
   if (allowed.some(({ member, device }) => registry.ofDevice(device.account, member).length > 0)) {
-    const due = await lateEvents(records, now);
+    const due = await lateEvents(records, now, limits.resendSeconds);
     if (!due.ok) return due;
     late = due.value;
   }
 
-  const outcomes = await Promise.all(allowed.map((entry) => messageAlert(records, adapters, entry, group.id, message.topic, numbers.value, late, now)));
+  const outcomes = await Promise.all(allowed.map((entry) => messageAlert(records, adapters, entry, group.id, message.topic, numbers.value, late, now, limits)));
   return settle(outcomes);
 }
 
@@ -371,6 +404,9 @@ export async function requestMessageAlerts(
  *
  * A message whose group is not the `group` gives
  * `failure("invalid", "The message is not a message of the group.")`.
+ *
+ * The `limits` are the seconds of a late receipt and the characters of a
+ * display text, which default to 30 seconds and 128 characters.
  */
 export async function requestOfflineAlerts(
   records: RecordStore,
@@ -381,6 +417,7 @@ export async function requestOfflineAlerts(
   message: MessageRecord,
   group: GroupRecord,
   clock?: Clock,
+  limits: AlertLimits = DEFAULT_ALERT_LIMITS,
 ): Promise<Outcome<number>> {
   if (message.groupId !== group.id) return mismatch();
 
@@ -394,7 +431,7 @@ export async function requestOfflineAlerts(
   const members = new Set(group.members);
   const now = (clock ?? systemClock()).now();
   const outside = listed.value.filter((device) => !members.has(device.deviceId));
-  const outcomes = await Promise.all(outside.map((device) => offlineAlert(records, adapters, device, message, group.id, now)));
+  const outcomes = await Promise.all(outside.map((device) => offlineAlert(records, adapters, device, message, group.id, now, limits)));
   return settle(outcomes);
 }
 
@@ -432,6 +469,9 @@ export async function requestOfflineAlerts(
  * no other: the function serves every late event and then gives the first
  * failure, or the number of the alerts that it sent through an adapter. A
  * failure of the receipt log ends the function before it sends anything.
+ *
+ * The `limits` are the seconds of a late receipt and the characters of a
+ * display text, which default to 30 seconds and 128 characters.
  */
 export async function requestLateAlerts(
   records: RecordStore,
@@ -440,9 +480,10 @@ export async function requestLateAlerts(
   revocations: RevocationStore,
   clock: Clock,
   readGroup: (id: string) => Promise<Outcome<GroupRecord>>,
+  limits: AlertLimits = DEFAULT_ALERT_LIMITS,
 ): Promise<Outcome<number>> {
   const now = clock.now();
-  const late = await openReceiptLog(records).late(now);
+  const late = await openReceiptLog(records, limits.resendSeconds).late(now);
   if (!late.ok) return late;
 
   const call: LateCall = {
@@ -457,6 +498,7 @@ export async function requestLateAlerts(
     members: new Map(),
     revoked: new Map(),
     served: new Set(),
+    limits,
   };
   const outcomes = await Promise.all(late.value.map((id) => lateAlert(call, id)));
   return settle(outcomes);
@@ -512,6 +554,9 @@ export async function removeStaleAlertRequests(records: RecordStore, clock: Cloc
  * The hook gives no result and never rejects: a failure of a request function,
  * and a store or a function that throws, are written to the log with
  * `logEvent`. The alerts that were requested before a failure stay recorded.
+ *
+ * The `limits` are the seconds of a late receipt and the characters of a
+ * display text, which default to 30 seconds and 128 characters.
  */
 export function createAlertPublisher(
   records: RecordStore,
@@ -521,6 +566,7 @@ export function createAlertPublisher(
   revocations: RevocationStore,
   clock: Clock,
   readGroup: (id: string) => Promise<Outcome<GroupRecord>>,
+  limits: AlertLimits = DEFAULT_ALERT_LIMITS,
 ): (message: MessageRecord) => Promise<void> {
   return async (message: MessageRecord): Promise<void> => {
     try {
@@ -528,8 +574,8 @@ export function createAlertPublisher(
       if (!group.ok) return;
 
       const [messageAlerts, offlineAlerts] = await Promise.all([
-        requestMessageAlerts(records, registry, devices, adapters, revocations, clock, message, group.value),
-        requestOfflineAlerts(records, registry, devices, adapters, revocations, message, group.value, clock),
+        requestMessageAlerts(records, registry, devices, adapters, revocations, clock, message, group.value, limits),
+        requestOfflineAlerts(records, registry, devices, adapters, revocations, message, group.value, clock, limits),
       ]);
       report(message, MESSAGE_ALERT, messageAlerts);
       report(message, OFFLINE_ALERT, offlineAlerts);
@@ -562,6 +608,7 @@ async function messageAlert(
   numbers: Set<number>,
   late: Set<string> | null,
   now: number,
+  limits: AlertLimits,
 ): Promise<Outcome<boolean>> {
   try {
     const waiting = await waitingEvents(records, device.account, member, groupId, topic, now);
@@ -587,7 +634,7 @@ async function messageAlert(
         topic: newest.topic,
       },
     };
-    return await requestAlert(records, adapters, alert, now);
+    return await requestAlert(records, adapters, alert, now, limits.maxDisplayTextCharacters);
   } catch {
     return unknown(THREW);
   }
@@ -601,6 +648,7 @@ async function offlineAlert(
   message: MessageRecord,
   groupId: string,
   now: number,
+  limits: AlertLimits,
 ): Promise<Outcome<boolean>> {
   try {
     const alert: Alert = {
@@ -616,7 +664,7 @@ async function offlineAlert(
         topic: null,
       },
     };
-    return await requestAlert(records, adapters, alert, now);
+    return await requestAlert(records, adapters, alert, now, limits.maxDisplayTextCharacters);
   } catch {
     return unknown(THREW);
   }
@@ -639,7 +687,7 @@ async function lateAlert(call: LateCall, id: string): Promise<Outcome<boolean>> 
     if (parts.length !== 4 || account === undefined || member === undefined || groupId === undefined || number === undefined) return success(false);
     if (!/^\d+$/.test(number) || member.startsWith(SERVICE_MEMBER)) return success(false);
 
-    const { records, devices, adapters, revocations, readGroup, now } = call;
+    const { records, devices, adapters, revocations, readGroup, now, limits } = call;
     const pending = await pendingEventOf(records, account, member, groupId, Number(number));
     if (!pending.ok) {
       // A receipt, the expiry or the removal of the device took the event out of the queue after the receipt log listed it.
@@ -690,7 +738,7 @@ async function lateAlert(call: LateCall, id: string): Promise<Outcome<boolean>> 
         topic: newest.topic,
       },
     };
-    return await requestAlert(records, adapters, alert, now);
+    return await requestAlert(records, adapters, alert, now, limits.maxDisplayTextCharacters);
   } catch {
     return unknown(THREW);
   }
@@ -711,12 +759,16 @@ async function lateAlert(call: LateCall, id: string): Promise<Outcome<boolean>> 
  * expired is not sent. `removeStaleAlertRequests` removes the record of a
  * request in the same turn, so a record that it removed can never lead to a
  * second alert.
+ *
+ * The payload takes a display text of at most `maxDisplayTextCharacters`
+ * characters.
  */
 async function requestAlert(
   records: RecordStore,
   adapters: Map<string, PushSender>,
   alert: Alert,
   requestedAt: number,
+  maxDisplayTextCharacters: number,
 ): Promise<Outcome<boolean>> {
   const { device } = alert;
   // A device without a token gets no push notification (PSH-14).
@@ -735,7 +787,7 @@ async function requestAlert(
     // The message is gone or expired: nothing waits, and the request gets no record.
     if (stored.value === null || stored.value.expiresAt < requestedAt) return success(false);
 
-    const result = await send(adapter, device, payloadOf(alert, stored.value.displayText), alert.options);
+    const result = await send(adapter, device, payloadOf(alert, stored.value.displayText, maxDisplayTextCharacters), alert.options);
     const request: AlertRequest = {
       account: device.account,
       deviceId: device.deviceId,
@@ -804,9 +856,9 @@ async function send(
 }
 
 /** The payload of an alert: a message alert with the display text of its message, or an offline alert. */
-function payloadOf(alert: Alert, displayText: string | null): PushPayload {
+function payloadOf(alert: Alert, displayText: string | null, maxDisplayTextCharacters: number): PushPayload {
   if (alert.topic === null || alert.sequence === null) return offlineAlertPayload();
-  return messageAlertPayload(alert.messageId, alert.topic, alert.sequence, displayText);
+  return messageAlertPayload(alert.messageId, alert.topic, alert.sequence, displayText, maxDisplayTextCharacters);
 }
 
 /**
@@ -897,9 +949,9 @@ async function messageNumbers(records: RecordStore, groupId: string): Promise<Ou
   return success(numbers);
 }
 
-/** The identifiers of the pending events whose receipt is late at a time. */
-async function lateEvents(records: RecordStore, now: number): Promise<Outcome<Set<string>>> {
-  const late = await openReceiptLog(records).late(now);
+/** The identifiers of the pending events whose receipt is late at a time, after `resendSeconds` without a receipt. */
+async function lateEvents(records: RecordStore, now: number, resendSeconds: number): Promise<Outcome<Set<string>>> {
+  const late = await openReceiptLog(records, resendSeconds).late(now);
   if (!late.ok) return late;
   return success(new Set(late.value));
 }

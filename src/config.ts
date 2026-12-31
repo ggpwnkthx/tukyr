@@ -7,6 +7,11 @@
  *
  * A property of `Config` has the name of its setting in lower camel case,
  * so `DATA_DIR` becomes `dataDir`.
+ *
+ * Every limit of the gateway is an optional setting whose name holds its unit
+ * (design rule 4). The default of a limit is the number of its specification,
+ * and a module that gets no configuration takes the default of this module
+ * when its caller passes no value.
  */
 
 import { createECDH } from "node:crypto";
@@ -57,10 +62,124 @@ export interface Config {
   vapidPrivateKey: string;
   webpushEndpointAllowlist: string[];
   pushAdapters: string[];
+  // The limits of the gateway (design rule 4).
+  httpBodyLimitBytes: number;
+  sessionMaxSessionsPerAccount: number;
+  sessionFramesPerMinute: number;
+  sessionMaxFrameBytes: number;
+  sessionMaxUnsentBytes: number;
+  authenticateTimeoutSeconds: number;
+  heartbeatIntervalSeconds: number;
+  heartbeatTimeoutSeconds: number;
+  issuerKeysRefreshIntervalSeconds: number;
+  maxAvailableKeyPackages: number;
+  maxApplicationMessageChars: number;
+  maxEventsInFlight: number;
+  eventResendSeconds: number;
+  publishRequestsPerMinute: number;
+  idempotencyKeyLifetimeSeconds: number;
+  messageDefaultTtlSeconds: number;
+  messageMaxTtlSeconds: number;
+  maxDisplayTextCharacters: number;
+  maxIdempotencyKeyCharacters: number;
+  pushRetryDelaysSeconds: number[];
+  webpushMaxPayloadBytes: number;
+  webpushInactivitySeconds: number;
+  vapidLifetimeSeconds: number;
 }
 
 const DEFAULT_PORT = 8080;
 const DEFAULT_TOKEN_MAX_LIFETIME_SECONDS = 3600;
+
+/*
+ * The defaults of the limits. A module that takes a limit through a parameter
+ * imports its default from here, so that the number of a limit is in one place.
+ */
+
+/** The largest body the gateway accepts: 128 KiB (GTW-35). */
+export const DEFAULT_HTTP_BODY_LIMIT_BYTES = 128 * 1024;
+
+/** The open sessions of one account (SES-33). */
+export const DEFAULT_SESSION_MAX_SESSIONS_PER_ACCOUNT = 10;
+
+/** The frames that a session sends in a minute (SES-37). */
+export const DEFAULT_SESSION_FRAMES_PER_MINUTE = 120;
+
+/** The bytes of a frame of a session: 64 KiB (SES-34). */
+export const DEFAULT_SESSION_MAX_FRAME_BYTES = 65_536;
+
+/** The bytes of the unsent data of a session: 1 MiB (SES-39). */
+export const DEFAULT_SESSION_MAX_UNSENT_BYTES = 1_048_576;
+
+/** The seconds in which the first frame of a session must arrive (SES-6). */
+export const DEFAULT_AUTHENTICATE_TIMEOUT_SECONDS = 5;
+
+/** The seconds between two heartbeat frames (SES-40). */
+export const DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 30;
+
+/** The seconds in which a session must answer a heartbeat (SES-41). */
+export const DEFAULT_HEARTBEAT_TIMEOUT_SECONDS = 45;
+
+/** The seconds after which the keys of the token issuer are read again (SES-16). */
+export const DEFAULT_ISSUER_KEYS_REFRESH_INTERVAL_SECONDS = 3600;
+
+/** The key packages in the state `available` that a device holds (GRP-4). */
+export const DEFAULT_MAX_AVAILABLE_KEY_PACKAGES = 5;
+
+/**
+ * The characters of the base64url text of an application message: 36 KiB of
+ * bytes, because base64url text has four characters for three bytes.
+ */
+export const DEFAULT_MAX_APPLICATION_MESSAGE_CHARS = 49_152;
+
+/** The events without a receipt that are in flight on one session (MSG-33). */
+export const DEFAULT_MAX_EVENTS_IN_FLIGHT = 32;
+
+/** The seconds after the last send of an event in which its receipt must arrive (MSG-36, MSG-47). */
+export const DEFAULT_EVENT_RESEND_SECONDS = 30;
+
+/** The publish requests that a sender sends in a minute (MSG-39). */
+export const DEFAULT_PUBLISH_REQUESTS_PER_MINUTE = 120;
+
+/** The seconds a key is kept after its first use: one hour (MSG-19). */
+export const DEFAULT_IDEMPOTENCY_KEY_LIFETIME_SECONDS = 3600;
+
+/** The lifetime of a message on a topic without settings: 24 hours (MSG-23). */
+export const DEFAULT_MESSAGE_DEFAULT_TTL_SECONDS = 86_400;
+
+/** The largest lifetime of a topic: 7 days (MSG-22). */
+export const DEFAULT_MESSAGE_MAX_TTL_SECONDS = 604_800;
+
+/** The characters of a display text (PSH-21). */
+export const DEFAULT_MAX_DISPLAY_TEXT_CHARACTERS = 128;
+
+/** The characters of an idempotency key. */
+export const DEFAULT_MAX_IDEMPOTENCY_KEY_CHARACTERS = 128;
+
+/** The delays of the retries of a push notification (PSH-27, PSH-28). */
+export const DEFAULT_PUSH_RETRY_DELAYS_SECONDS: readonly number[] = Object.freeze([1, 2, 4, 8, 16]);
+
+/** The bytes of a Web Push payload before the encryption (PSH-42). */
+export const DEFAULT_WEBPUSH_MAX_PAYLOAD_BYTES = 3993;
+
+/** The seconds without an answer after which a Web Push request ends (PSH-45). */
+export const DEFAULT_WEBPUSH_INACTIVITY_SECONDS = 10;
+
+/**
+ * The seconds for which the VAPID header of a request is valid: half of the
+ * day that RFC 8292 allows.
+ */
+export const DEFAULT_VAPID_LIFETIME_SECONDS = 12 * 60 * 60;
+
+/**
+ * The most bytes of a Web Push payload before the encryption: one record of
+ * 4096 bytes without its overhead. The adapter encrypts one record, so a
+ * larger payload could not be decrypted.
+ */
+const WEBPUSH_MAX_PAYLOAD_BYTES = 3993;
+
+/** The seconds that RFC 8292 allows for the validity of a VAPID header. */
+const VAPID_LIFETIME_SECONDS = 24 * 60 * 60;
 const DEFAULT_OIDC_ALGORITHMS = ["ES256"];
 
 /**
@@ -138,6 +257,64 @@ export function loadConfig(env: Record<string, string | undefined>): Outcome<Con
   const vapidPrivateKeyFile = text(env, "VAPID_PRIVATE_KEY_FILE");
   const webpushEndpointAllowlist = list(env, "WEBPUSH_ENDPOINT_ALLOWLIST", parseHostPattern, invalid);
   const pushAdapters = list(env, "PUSH_ADAPTERS", parsePushPlatform, invalid, DEFAULT_PUSH_ADAPTERS);
+  const httpBodyLimitBytes = integer(env, "HTTP_BODY_LIMIT_BYTES", DEFAULT_HTTP_BODY_LIMIT_BYTES, 1, Number.MAX_SAFE_INTEGER, invalid);
+  const sessionMaxSessionsPerAccount = integer(
+    env,
+    "SESSION_MAX_SESSIONS_PER_ACCOUNT",
+    DEFAULT_SESSION_MAX_SESSIONS_PER_ACCOUNT,
+    1,
+    Number.MAX_SAFE_INTEGER,
+    invalid,
+  );
+  const sessionFramesPerMinute = integer(env, "SESSION_FRAMES_PER_MINUTE", DEFAULT_SESSION_FRAMES_PER_MINUTE, 1, Number.MAX_SAFE_INTEGER, invalid);
+  const sessionMaxFrameBytes = integer(env, "SESSION_MAX_FRAME_BYTES", DEFAULT_SESSION_MAX_FRAME_BYTES, 1, Number.MAX_SAFE_INTEGER, invalid);
+  const sessionMaxUnsentBytes = integer(env, "SESSION_MAX_UNSENT_BYTES", DEFAULT_SESSION_MAX_UNSENT_BYTES, 1, Number.MAX_SAFE_INTEGER, invalid);
+  const authenticateTimeoutSeconds = integer(env, "AUTHENTICATE_TIMEOUT_SECONDS", DEFAULT_AUTHENTICATE_TIMEOUT_SECONDS, 1, Number.MAX_SAFE_INTEGER, invalid);
+  const heartbeatIntervalSeconds = integer(env, "HEARTBEAT_INTERVAL_SECONDS", DEFAULT_HEARTBEAT_INTERVAL_SECONDS, 1, Number.MAX_SAFE_INTEGER, invalid);
+  const heartbeatTimeoutSeconds = integer(env, "HEARTBEAT_TIMEOUT_SECONDS", DEFAULT_HEARTBEAT_TIMEOUT_SECONDS, 1, Number.MAX_SAFE_INTEGER, invalid);
+  const issuerKeysRefreshIntervalSeconds = integer(
+    env,
+    "ISSUER_KEYS_REFRESH_INTERVAL_SECONDS",
+    DEFAULT_ISSUER_KEYS_REFRESH_INTERVAL_SECONDS,
+    1,
+    Number.MAX_SAFE_INTEGER,
+    invalid,
+  );
+  const maxAvailableKeyPackages = integer(env, "MAX_AVAILABLE_KEY_PACKAGES", DEFAULT_MAX_AVAILABLE_KEY_PACKAGES, 1, Number.MAX_SAFE_INTEGER, invalid);
+  const maxApplicationMessageChars = integer(env, "MAX_APPLICATION_MESSAGE_CHARS", DEFAULT_MAX_APPLICATION_MESSAGE_CHARS, 1, Number.MAX_SAFE_INTEGER, invalid);
+  const maxEventsInFlight = integer(env, "MAX_EVENTS_IN_FLIGHT", DEFAULT_MAX_EVENTS_IN_FLIGHT, 1, Number.MAX_SAFE_INTEGER, invalid);
+  const eventResendSeconds = integer(env, "EVENT_RESEND_SECONDS", DEFAULT_EVENT_RESEND_SECONDS, 1, Number.MAX_SAFE_INTEGER, invalid);
+  const publishRequestsPerMinute = integer(env, "PUBLISH_REQUESTS_PER_MINUTE", DEFAULT_PUBLISH_REQUESTS_PER_MINUTE, 1, Number.MAX_SAFE_INTEGER, invalid);
+  const idempotencyKeyLifetimeSeconds = integer(
+    env,
+    "IDEMPOTENCY_KEY_LIFETIME_SECONDS",
+    DEFAULT_IDEMPOTENCY_KEY_LIFETIME_SECONDS,
+    1,
+    Number.MAX_SAFE_INTEGER,
+    invalid,
+  );
+  const messageDefaultTtlSeconds = integer(env, "MESSAGE_DEFAULT_TTL_SECONDS", DEFAULT_MESSAGE_DEFAULT_TTL_SECONDS, 1, Number.MAX_SAFE_INTEGER, invalid);
+  const messageMaxTtlSeconds = integer(env, "MESSAGE_MAX_TTL_SECONDS", DEFAULT_MESSAGE_MAX_TTL_SECONDS, 1, Number.MAX_SAFE_INTEGER, invalid);
+  const maxDisplayTextCharacters = integer(env, "MAX_DISPLAY_TEXT_CHARACTERS", DEFAULT_MAX_DISPLAY_TEXT_CHARACTERS, 1, Number.MAX_SAFE_INTEGER, invalid);
+  const maxIdempotencyKeyCharacters = integer(
+    env,
+    "MAX_IDEMPOTENCY_KEY_CHARACTERS",
+    DEFAULT_MAX_IDEMPOTENCY_KEY_CHARACTERS,
+    1,
+    Number.MAX_SAFE_INTEGER,
+    invalid,
+  );
+  const pushRetryDelaysSeconds = integers(
+    env,
+    "PUSH_RETRY_DELAYS_SECONDS",
+    DEFAULT_PUSH_RETRY_DELAYS_SECONDS,
+    1,
+    Number.MAX_SAFE_INTEGER,
+    invalid,
+  );
+  const webpushMaxPayloadBytes = integer(env, "WEBPUSH_MAX_PAYLOAD_BYTES", DEFAULT_WEBPUSH_MAX_PAYLOAD_BYTES, 1, WEBPUSH_MAX_PAYLOAD_BYTES, invalid);
+  const webpushInactivitySeconds = integer(env, "WEBPUSH_INACTIVITY_SECONDS", DEFAULT_WEBPUSH_INACTIVITY_SECONDS, 1, Number.MAX_SAFE_INTEGER, invalid);
+  const vapidLifetimeSeconds = integer(env, "VAPID_LIFETIME_SECONDS", DEFAULT_VAPID_LIFETIME_SECONDS, 1, VAPID_LIFETIME_SECONDS, invalid);
 
   // A secret file that cannot be read makes its setting invalid, and a secret
   // file with a wrong mode stops the start with the failure of the mode.
@@ -213,6 +390,29 @@ export function loadConfig(env: Record<string, string | undefined>): Outcome<Con
     vapidPrivateKey,
     webpushEndpointAllowlist,
     pushAdapters,
+    httpBodyLimitBytes,
+    sessionMaxSessionsPerAccount,
+    sessionFramesPerMinute,
+    sessionMaxFrameBytes,
+    sessionMaxUnsentBytes,
+    authenticateTimeoutSeconds,
+    heartbeatIntervalSeconds,
+    heartbeatTimeoutSeconds,
+    issuerKeysRefreshIntervalSeconds,
+    maxAvailableKeyPackages,
+    maxApplicationMessageChars,
+    maxEventsInFlight,
+    eventResendSeconds,
+    publishRequestsPerMinute,
+    idempotencyKeyLifetimeSeconds,
+    messageDefaultTtlSeconds,
+    messageMaxTtlSeconds,
+    maxDisplayTextCharacters,
+    maxIdempotencyKeyCharacters,
+    pushRetryDelaysSeconds,
+    webpushMaxPayloadBytes,
+    webpushInactivitySeconds,
+    vapidLifetimeSeconds,
   });
 }
 
@@ -298,6 +498,40 @@ function integer(
   if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
     invalid.push(name);
     return fallback;
+  }
+  return parsed;
+}
+
+/**
+ * A setting that is a comma separated list of whole numbers, each from `min`
+ * to `max`. A list with no number is not valid.
+ */
+function integers(
+  env: Record<string, string | undefined>,
+  name: string,
+  fallback: readonly number[],
+  min: number,
+  max: number,
+  invalid: string[],
+): number[] {
+  const value = present(env, name);
+  if (value === undefined) return [...fallback];
+  const entries = value
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== "");
+  const parsed: number[] = [];
+  for (const entry of entries) {
+    const item = WHOLE_NUMBER.test(entry) ? Number(entry) : Number.NaN;
+    if (!Number.isSafeInteger(item) || item < min || item > max) {
+      invalid.push(name);
+      return [...fallback];
+    }
+    parsed.push(item);
+  }
+  if (parsed.length === 0) {
+    invalid.push(name);
+    return [...fallback];
   }
   return parsed;
 }

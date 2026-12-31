@@ -70,6 +70,7 @@
  */
 
 import type { TokenCheck } from "../auth/tokens.ts";
+import { DEFAULT_MAX_AVAILABLE_KEY_PACKAGES } from "../config.ts";
 import { problem } from "../http/answers.ts";
 import type { Router } from "../http/router.ts";
 import { failure, success, type Outcome } from "../result.ts";
@@ -103,9 +104,6 @@ const PROTOCOL_VERSION = "mls10";
 
 /** The cipher suite of an accepted key package. */
 const CIPHER_SUITE = "0x0001";
-
-/** The largest number of key packages in the state `available` that a device holds. */
-const MAX_AVAILABLE_KEY_PACKAGES = 5;
 
 /** The bytes of a raw Ed25519 public key. */
 const SIGNATURE_KEY_BYTES = 32;
@@ -218,12 +216,17 @@ export function openKeyPackagePool(records: RecordStore): KeyPackagePool {
  * connection token alone, because a credential is a token as a document and
  * comes with no proof of possession. Without the argument the route takes the
  * credential with `check`.
+ *
+ * `maxAvailableKeyPackages` is the largest number of key packages in the
+ * state `available` that a device holds (GRP-4): the setting
+ * `MAX_AVAILABLE_KEY_PACKAGES` of the configuration, which defaults to 5.
  */
 export function serviceKeyPackages(
   router: Router,
   pool: KeyPackagePool,
   check: TokenCheck,
   credentialCheck: TokenCheck = check,
+  maxAvailableKeyPackages: number = DEFAULT_MAX_AVAILABLE_KEY_PACKAGES,
 ): void {
   router.add("POST", "/v1/services/{service}/key-packages", async (request: Request): Promise<Response> => {
     const caller = await check(request);
@@ -257,8 +260,8 @@ export function serviceKeyPackages(
       return problem(500, "Internal Server Error", "The gateway could not read the key packages of the member.");
     }
     const held = available.value.filter((item) => item.deviceId === published.deviceId).length;
-    if (held >= MAX_AVAILABLE_KEY_PACKAGES) {
-      return problem(429, "Too many key packages", "The member has 5 available key packages.");
+    if (held >= maxAvailableKeyPackages) {
+      return problem(429, "Too many key packages", `The member has ${maxAvailableKeyPackages} available key packages.`);
     }
 
     const added = await pool.add({

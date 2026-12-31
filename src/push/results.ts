@@ -8,7 +8,7 @@
  * - `classifyAnswer` maps the status of an answer to a `PushResult` as table 2
  *   of the push specification gives it.
  * - `createRetryPlan` gives the plan of the retries of one push notification:
- *   the delays 1, 2, 4, 8 and 16 seconds.
+ *   the delays 1, 2, 4, 8 and 16 seconds, or the delays that its caller gives.
  * - `sendWithRetries` sends one push notification through a `PushSender` and
  *   retries it, and it removes the device whose provider answers with the
  *   reason `unregistered` (PSH-25).
@@ -97,6 +97,7 @@
  * `sendWithRetries`.
  */
 
+import { DEFAULT_PUSH_RETRY_DELAYS_SECONDS } from "../config.ts";
 import { logEvent } from "../logger.ts";
 import { removePendingEventsOfDevice } from "../messaging/queue.ts";
 import { success, type Outcome } from "../result.ts";
@@ -105,9 +106,6 @@ import type { RecordStore } from "../store/records.ts";
 import type { PushOptions, PushResult, PushSender } from "./fallback.ts";
 import type { PushPayload } from "./payload.ts";
 import { inTurn } from "./turns.ts";
-
-/** The delays of the retries of a push notification, in seconds. */
-const RETRY_DELAYS = [1, 2, 4, 8, 16];
 
 /** The result of an attempt whose sender gave no answer of a provider. */
 const NO_ANSWER: PushResult = Object.freeze({ result: "unknown", reason: null, status: null, retryAfter: null });
@@ -145,9 +143,15 @@ export function classifyAnswer(status: number | null, retryAfter: number | null)
   return { result: reason === null ? "sent" : "rejected", reason, status, retryAfter };
 }
 
-/** Creates the plan of the retries of one push notification: 1, 2, 4, 8 and 16 seconds. */
-export function createRetryPlan(): RetryPlan {
-  return { delays: [...RETRY_DELAYS], attempt: 0 };
+/**
+ * Creates the plan of the retries of one push notification.
+ *
+ * The delays are `delays` seconds: the setting `PUSH_RETRY_DELAYS_SECONDS` of
+ * the configuration, which defaults to 1, 2, 4, 8 and 16 seconds. The number
+ * of the delays is the number of the retries.
+ */
+export function createRetryPlan(delays: readonly number[] = DEFAULT_PUSH_RETRY_DELAYS_SECONDS): RetryPlan {
+  return { delays: [...delays], attempt: 0 };
 }
 
 /**
@@ -225,16 +229,18 @@ export async function sendWithRetries(
  *
  * Every push notification gets a new plan from `createRetryPlan`, so each one
  * starts at the first delay. The result of a push notification is the outcome
- * of `sendWithRetries`.
+ * of `sendWithRetries`. The delays of the plan are `delays` seconds, which
+ * default to 1, 2, 4, 8 and 16 seconds.
  */
 export function withRetries(
   sender: PushSender,
   sleep: (seconds: number) => Promise<void>,
   stores: ResultStores,
+  delays: readonly number[] = DEFAULT_PUSH_RETRY_DELAYS_SECONDS,
 ): PushSender {
   return {
     send(device: DeviceRecord, payload: PushPayload, options: PushOptions): Promise<Outcome<PushResult>> {
-      return sendWithRetries(sender, device, payload, options, createRetryPlan(), sleep, stores);
+      return sendWithRetries(sender, device, payload, options, createRetryPlan(delays), sleep, stores);
     },
   };
 }
