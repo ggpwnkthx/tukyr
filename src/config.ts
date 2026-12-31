@@ -93,9 +93,9 @@ export interface Config {
    */
   oidcSigninScopes: string[];
   /**
-   * The claim of the ID token that holds the hash of the code of the sign-in,
-   * or the empty text when the setting `OIDC_SIGNIN_CODE_HASH_CLAIM` is
-   * absent.
+   * The claim of the proof of possession of the token request that holds the
+   * hash of the code of the sign-in, or the empty text when the setting
+   * `OIDC_SIGNIN_CODE_HASH_CLAIM` is absent.
    */
   oidcSigninCodeHashClaim: string;
   // The policy, the keys and the providers.
@@ -255,7 +255,7 @@ const EXCHANGE_TOKEN_TYPES = new Set(["at+jwt", "JWT"]);
 /** The members of an entry of `TOKEN_EXCHANGE_ISSUERS`. */
 const EXCHANGE_ISSUER_MEMBERS = new Set(["issuer", "audience", "token_types"]);
 
-/** The claim that holds the hash of the code of a sign-in. */
+/** The claim of the proof of the token request that holds the hash of the code of a sign-in. */
 const SIGNIN_CODE_HASH_CLAIM = "c_s256";
 
 /** The scope that turns on the binding of the sign-in that the issuer asserts. */
