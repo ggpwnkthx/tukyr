@@ -40,6 +40,14 @@
  * Every key is named by the base64url of its 32 public key bytes, and a key
  * of small order is no key (see `keys.ts`).
  *
+ * ## The order of the operations
+ *
+ * The operations of every book over one storage run one after the other (see
+ * `inTurn` in `store.ts`): a `present` of one book cannot overwrite the pinned
+ * key that a `pin` of another book wrote at the same moment. Two tabs of a
+ * browser that write one storage are out of scope: each tab has its own
+ * objects, and no turn of this module reaches another tab.
+ *
  * ## The safety number
  *
  * `safetyNumber` gives the 60 digits that two persons compare. The digits of
@@ -58,7 +66,7 @@
 import { failure, success, type Failure, type Outcome } from "../result.ts";
 import { readCertificate } from "./identity.ts";
 import { isPublicKey, publicKeyBytes } from "./keys.ts";
-import type { SealedStore } from "./store.ts";
+import { inTurn, type SealedStore } from "./store.ts";
 
 /** A contact of the client library. */
 export interface Contact {
@@ -155,22 +163,11 @@ const MESSAGES = {
 /**
  * Opens the contact book of a client device on the encrypted storage of the library.
  *
- * The operations of one book run one after the other, so that a `present`
- * cannot overwrite the pinned key that a `pin` wrote at the same moment.
+ * Every operation takes its turn on the storage, so that a `present` of one
+ * book cannot overwrite the pinned key that a `pin` of another book wrote at
+ * the same moment.
  */
 export function openContactBook(store: SealedStore): ContactBook {
-  let pending: Promise<unknown> = Promise.resolve();
-
-  /** Runs an operation after the operations that were started before it. */
-  function enqueue<T>(operation: () => Promise<Outcome<T>>): Promise<Outcome<T>> {
-    const result = pending.then(operation);
-    pending = result.then(
-      () => undefined,
-      () => undefined,
-    );
-    return result;
-  }
-
   async function load(account: string): Promise<Outcome<Contact | null>> {
     const stored = await store.read(nameOf(account));
     if (!stored.ok) return stored;
@@ -186,11 +183,11 @@ export function openContactBook(store: SealedStore): ContactBook {
 
   return {
     read(account: string): Promise<Outcome<Contact | null>> {
-      return enqueue(() => load(account));
+      return inTurn(store, () => load(account));
     },
 
     pin(account: string, identityKey: string, state: string): Promise<Outcome<Contact>> {
-      return enqueue(async () => {
+      return inTurn(store, async () => {
         if (state !== INVITED && state !== INTRODUCED && state !== REPLACED) return refused("state");
         if (!isPublicKey(identityKey)) return refused("certificate");
         const existing = await load(account);
@@ -213,7 +210,7 @@ export function openContactBook(store: SealedStore): ContactBook {
     },
 
     verify(account: string, key: string): Promise<Outcome<Contact>> {
-      return enqueue(async () => {
+      return inTurn(store, async () => {
         const existing = await load(account);
         if (!existing.ok) return existing;
         const contact = existing.value;
@@ -226,7 +223,7 @@ export function openContactBook(store: SealedStore): ContactBook {
     },
 
     present(account: string, key: string): Promise<Outcome<Contact>> {
-      return enqueue(async () => {
+      return inTurn(store, async () => {
         if (!isPublicKey(key)) return refused("certificate");
         const existing = await load(account);
         if (!existing.ok) return existing;
@@ -256,6 +253,11 @@ export function openContactBook(store: SealedStore): ContactBook {
  *   key of the contact. The key of the certificate is recorded as the
  *   presented key of the contact, whose state becomes `changed`.
  *
+ * The identity key of the certificate is presented to the book in one
+ * operation, which records it if it is not the pinned key and gives the
+ * contact with its pinned key. No other operation of a book over the same
+ * storage runs between the read of the contact and the record.
+ *
  * A failure of the storage is the failure of the storage.
  */
 export async function checkMember(book: ContactBook, credential: string, signatureKey: string): Promise<Outcome<Contact>> {
@@ -264,15 +266,10 @@ export async function checkMember(book: ContactBook, credential: string, signatu
   const { account, identityKey } = certificate.value;
   if (certificate.value.signatureKey !== signatureKey) return refused("leaf_key");
 
-  const found = await book.read(account);
+  const found = await book.present(account, identityKey);
   if (!found.ok) return found;
   const contact = found.value;
-  if (contact === null) return refused("unknown_member");
-  if (contact.identityKey !== identityKey) {
-    const presented = await book.present(account, identityKey);
-    if (!presented.ok) return presented;
-    return refused("changed_key");
-  }
+  if (contact.identityKey !== identityKey) return refused("changed_key");
   return success(contact);
 }
 

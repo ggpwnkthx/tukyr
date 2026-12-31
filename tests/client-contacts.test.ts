@@ -54,6 +54,80 @@ function memoryStore(): ClientStore {
   };
 }
 
+/** A storage in the memory of the test that can hold one read. */
+interface HoldingStore extends ClientStore {
+  /** Makes the next read wait, and gives a promise that is fulfilled when that read waits. */
+  hold(): Promise<void>;
+  /** Lets the held read go on. */
+  release(): void;
+}
+
+/**
+ * A storage that holds the next read: the read takes the value that the storage
+ * has when it starts, tells the test that it waits, and gives the value after
+ * the test released it.
+ */
+function holdingStore(): HoldingStore {
+  const values = new Map<string, Uint8Array>();
+  let held = false;
+  let entered: () => void = () => undefined;
+  let released: () => void = () => undefined;
+  return {
+    async read(key: string): Promise<Uint8Array | null> {
+      const value = values.get(key) ?? null;
+      if (held) {
+        held = false;
+        entered();
+        await new Promise<void>((resolve) => {
+          released = resolve;
+        });
+      }
+      return value;
+    },
+    async write(key: string, value: Uint8Array): Promise<void> {
+      values.set(key, value);
+    },
+    async remove(key: string): Promise<void> {
+      values.delete(key);
+    },
+    async list(prefix: string): Promise<string[]> {
+      return [...values.keys()].filter((key) => key.startsWith(prefix));
+    },
+    hold(): Promise<void> {
+      held = true;
+      return new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+    },
+    release(): void {
+      released();
+    },
+  };
+}
+
+/** A client device of the test whose storage can hold one read: its identity and two books over its storage. */
+interface HoldingClient {
+  identity: Identity;
+  /** The book over the first sealed storage of the storage. */
+  first: ContactBook;
+  /** The book over a second sealed storage of the same storage of bytes. */
+  second: ContactBook;
+  store: HoldingStore;
+}
+
+async function holdingClient(account: string, deviceId: string): Promise<HoldingClient> {
+  const store = holdingStore();
+  const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  if ("privateKey" in key) throw new Error("The key of the test is not a secret key.");
+  const identity = expectValue(await loadIdentity(openSealedStore(store, key), account, deviceId));
+  return {
+    identity,
+    first: openContactBook(openSealedStore(store, key)),
+    second: openContactBook(openSealedStore(store, key)),
+    store,
+  };
+}
+
 /** The contact of an account, which the book must hold. */
 async function contactOf(book: ContactBook, account: string): Promise<Contact> {
   const contact = expectValue(await book.read(account));
@@ -686,4 +760,61 @@ test("IDN-43: a link replaces a pinned key only after a confirmation", async () 
     expectFailure(await a1.book.pin("a2", thirdKey, state), "state");
     expect(await contactOf(a1.book, "a2")).toEqual(invited("a2", newKey));
   }
+});
+
+test("IDN-36: two books over one storage do not lose a pin", async () => {
+  // Two books of `a1`: one over a sealed storage, one over a second sealed storage of the same storage of bytes.
+  const a1 = await holdingClient("a1", "d1");
+  const devices = await Promise.all([client("a2", "d1"), client("a2", "d2"), client("a2", "d3")]);
+  const [k0, k1, k2] = devices.map((device) => device.identity.identityKey);
+  if (k0 === undefined || k1 === undefined || k2 === undefined) throw new Error("The test has no three identity keys.");
+  expectValue(await a1.first.pin("a2", k0, "invited"));
+
+  // The first book starts to record the key K2 that `a2` presents, and its read of the contact waits.
+  const held = a1.store.hold();
+  const presenting = a1.first.present("a2", k2);
+  await held;
+
+  // While the first book waits, the second book records K1 and the person confirms K1. The second book
+  // takes its turn after the first book, so the test waits for it as long as it takes its turn at once.
+  const confirming = (async () => {
+    expectValue(await a1.second.present("a2", k1));
+    return expectValue(await a1.second.verify("a2", k1));
+  })();
+  await Promise.race([confirming, Bun.sleep(100)]);
+  a1.store.release();
+  const [presented, confirmed] = await Promise.all([presenting, confirming]);
+
+  // The operation that started first ends first, and the pin of the confirmation is not lost.
+  expect(expectValue(presented)).toEqual({ account: "a2", identityKey: k0, state: "changed", presentedKey: k2 });
+  expect(confirmed).toEqual({ account: "a2", identityKey: k1, state: "verified", presentedKey: null });
+  const verified = { account: "a2", identityKey: k1, state: "verified", presentedKey: null };
+  expect(await contactOf(a1.first, "a2")).toEqual(verified);
+  expect(await contactOf(a1.second, "a2")).toEqual(verified);
+});
+
+test("IDN-34: a check that starts before a replacement ends before it", async () => {
+  const a1 = await holdingClient("a1", "d1");
+  const devices = await Promise.all([client("a2", "d1"), client("a2", "d2"), client("a2", "d3")]);
+  const [pinned, member, third] = devices;
+  if (pinned === undefined || member === undefined || third === undefined) throw new Error("The test has no three devices.");
+  const k0 = pinned.identity.identityKey;
+  const k2 = third.identity.identityKey;
+  expectValue(await a1.first.pin("a2", k0, "invited"));
+
+  // The check of a member with another identity key starts, and its read of the contact waits.
+  const held = a1.store.hold();
+  const checking = checkMember(a1.first, member.identity.certificate, await signatureKeyOf(member.identity));
+  await held;
+
+  // While the check waits, the book replaces the pinned key with the key K2.
+  const replacing = a1.first.pin("a2", k2, "replaced");
+  a1.store.release();
+  const [checked, replaced] = await Promise.all([checking, replacing]);
+
+  // The check that started first ends first: it records the key of the member as the presented key of the
+  // pinned key K0. The replacement that started second ends last: its key is the pinned key.
+  expectFailure(checked, "changed_key");
+  expect(expectValue(replaced)).toEqual(invited("a2", k2));
+  expect(await contactOf(a1.first, "a2")).toEqual(invited("a2", k2));
 });
