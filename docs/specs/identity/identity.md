@@ -177,7 +177,7 @@ The digits of an account come from 5200 rounds of SHA-512 over the version, the 
 - **IDN-36** The client library must replace a pinned key only after a new invite link or a confirmed safety number.
 - **IDN-37** The client library must compute one safety number of 60 digits for the two accounts of a conversation.
 - **IDN-38** The client library must set a contact to `verified` only when the application confirms the safety number.
-- **IDN-40** The client library must not pin the key of an invite link whose account is not the creator at the gateway.
+- **IDN-40** The client library must not pin the key of an invite link if another account created the invite.
 - **IDN-41** The client library must refuse a taken key package whose device certificate names another account than requested.
 
 ## 6. Verification
