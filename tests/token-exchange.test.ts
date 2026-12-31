@@ -600,6 +600,60 @@ describe("the token exchange", () => {
       }
     });
 
+    test("the keys of the listed issuers are read at the same time: two issuers are asked before either has answered", async () => {
+      const first = await createAuthentikIssuer({ now: () => NOW });
+      const second = await createAuthentikIssuer({ now: () => NOW });
+      // The order of the requests to the two listed issuers: the first request to an issuer and the first answer of an issuer.
+      const asked = new Map<string, number>();
+      const answered = new Map<string, number>();
+      let events = 0;
+      const fetchFn = ((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (url.startsWith("https://unreachable.test")) return Promise.reject(new Error("The issuer is unreachable."));
+        const issuer = [first, second].find((candidate) => new URL(url).origin === new URL(candidate.url).origin)?.url;
+        if (issuer === undefined) return fetch(input, init);
+        events += 1;
+        if (!asked.has(issuer)) asked.set(issuer, events);
+        return fetch(input, init).then((response) => {
+          events += 1;
+          if (!answered.has(issuer)) answered.set(issuer, events);
+          return response;
+        });
+      }) as typeof fetch;
+      const h = await harness(
+        {
+          TOKEN_EXCHANGE_ISSUERS: JSON.stringify([
+            { issuer: first.url, audience: "tukyr", token_types: ["JWT"] },
+            { issuer: second.url, audience: "tukyr", token_types: ["JWT"] },
+            { issuer: "https://unreachable.test", audience: "tukyr", token_types: ["JWT"] },
+          ]),
+        },
+        { authentik: first, fetch: fetchFn },
+      );
+      try {
+        // The start asked both issuers, and it asked the second one before the first one had answered.
+        expect([...asked.keys()].sort()).toEqual([first.url, second.url].sort());
+        expect(Math.max(...asked.values())).toBeLessThan(Math.min(...answered.values()));
+
+        // The issuer whose keys cannot be read is logged, and it does not stop the start.
+        const unreadable = h.logs().filter((line) => line.includes('"event":"issuer_keys_unreadable"'));
+        expect(unreadable).toHaveLength(1);
+        expect((await fetch(`${h.base}/readyz`)).status).toBe(200);
+
+        // The keys that the start read are the keys of the pairs of both issuers.
+        await devices(h);
+        const bound = await createBoundKey();
+        const member = await createMemberKey();
+        for (const issuer of [first, second]) {
+          const pair = await issuer.pair("a1", bound.jwk, "refresh");
+          const { token } = await minted(await h.exchange({ pair, bound, member, deviceId: "d1" }));
+          expect(partOf(token, 1).sub).toBe("a1");
+        }
+      } finally {
+        await second.close();
+      }
+    });
+
     test("a pair of the token issuer of the gateway is exchanged with the keys of that issuer", async () => {
       const authentik = await createAuthentikIssuer({ now: () => NOW });
       const h = await harness({
@@ -1271,6 +1325,102 @@ describe("the token exchange", () => {
       } finally {
         environment.cleanup();
         webApp.cleanup();
+      }
+    });
+  });
+
+  describe("no refusal names the subject of the pair (GTW-71)", () => {
+    test("no refusal after the pair is read names the subject of the pair, in its title or in its detail", async () => {
+      const subject = "subject-of-the-pair";
+      const device = "d1";
+      // Every refusal that the exchange gives after it read the pair, each with the gateway that reaches it.
+      const cases: {
+        refusal: string;
+        status: number;
+        title: string;
+        overrides?: Record<string, string | undefined>;
+        prepare?: (h: Harness) => Promise<void>;
+        request: (h: Harness, input: { pair: AuthentikPair; bound: BoundKey; member: MemberKey }) => Promise<Response>;
+      }[] = [
+        {
+          refusal: "a binding proof that is not valid",
+          status: 401,
+          title: "Invalid binding proof",
+          request: (h, input) => h.exchange({ ...input, bindingProof: "not.a.proof" }),
+        },
+        {
+          refusal: "a signature proof that is absent",
+          status: 401,
+          title: "Invalid signature proof",
+          request: (h, input) => h.exchange({ ...input, signatureProof: null }),
+        },
+        {
+          refusal: "the limit of the account",
+          status: 429,
+          title: "Too Many Requests",
+          overrides: { TOKEN_EXCHANGE_REQUESTS_PER_MINUTE: "1" },
+          prepare: async (h) => {
+            await h.register(subject, device, await createMemberKey());
+          },
+          request: async (h, input) => {
+            expect((await h.exchange({ ...input, deviceId: device })).status).toBe(200);
+            return h.exchange({ ...input, deviceId: device });
+          },
+        },
+        {
+          refusal: "a revoked account",
+          status: 403,
+          title: "Account revoked",
+          prepare: async (h) => {
+            expect((await h.operator("POST", `/v1/accounts/${subject}/revocation`)).status).toBe(204);
+          },
+          request: (h, input) => h.exchange({ ...input, deviceId: device }),
+        },
+        {
+          refusal: "a device that is not a client device of the account",
+          status: 403,
+          title: "Device not permitted",
+          request: (h, input) => h.exchange({ ...input, deviceId: "d9" }),
+        },
+        {
+          refusal: "a service that no rule of the publish policy names",
+          status: 403,
+          title: "Service not permitted",
+          request: (h, input) => h.exchange({ ...input, deviceId: null }),
+        },
+        {
+          refusal: "a store that cannot tell whether the account is revoked",
+          status: 500,
+          title: "Internal Server Error",
+          prepare: async (h) => {
+            mkdirSync(join(h.dataDir(), "revocation", subject), { recursive: true });
+          },
+          request: (h, input) => h.exchange({ ...input, deviceId: device }),
+        },
+        {
+          refusal: "a store that cannot tell whether the device is a client device of the account",
+          status: 500,
+          title: "Internal Server Error",
+          prepare: async (h) => {
+            mkdirSync(join(h.dataDir(), "device", `${subject}%2F${device}`), { recursive: true });
+          },
+          request: (h, input) => h.exchange({ ...input, deviceId: device }),
+        },
+      ];
+
+      for (const { refusal, status, title, overrides, prepare, request } of cases) {
+        const h = await harness(overrides ?? {});
+        if (prepare !== undefined) await prepare(h);
+        const input = await memberOf(h, "refresh", subject);
+
+        const response = await request(h, input);
+
+        expect(response.status).toBe(status);
+        const body = record(await response.json());
+        // The refusal tells why the request is refused, and it does not tell who asked.
+        expect(String(body.title), refusal).not.toContain(subject);
+        expect(String(body.detail), refusal).not.toContain(subject);
+        expect(body.title).toBe(title);
       }
     });
   });

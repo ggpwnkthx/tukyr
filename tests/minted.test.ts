@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { createBoundTokenCheck } from "../src/auth/bound.ts";
 import { createIssuerKeys, type IssuerKeys } from "../src/auth/issuer.ts";
 import { createGatewayKey, type GatewayKey, type MintedClaims } from "../src/auth/minted.ts";
@@ -260,6 +260,31 @@ test("every creation of a key of the gateway gives a new key", async () => {
 
   // The client of the keys of an issuer has no key of the gateway of its own.
   expect(keys.own).toBeUndefined();
+});
+
+test("the private key of the gateway is not extractable (GTW-67)", async () => {
+  // The key pair that `createGatewayKey` generates is the only place where its private key can be read, because the module gives no accessor to it.
+  const generateKey = spyOn(crypto.subtle, "generateKey");
+  try {
+    const created = await createGatewayKey(GATEWAY_ISSUER);
+
+    // The key pair is generated for signing and verifying, and its private key cannot be exported.
+    expect(generateKey).toHaveBeenCalledTimes(1);
+    expect(generateKey).toHaveBeenCalledWith("Ed25519", false, ["sign", "verify"]);
+    const result = generateKey.mock.results[0];
+    if (result === undefined || result.type !== "return") throw new Error("The key of the gateway was not generated.");
+    const pair = await result.value;
+    if (!("privateKey" in pair)) throw new Error("The key of the gateway is not a key pair.");
+    expect(pair.privateKey.extractable).toBe(false);
+    await expect(crypto.subtle.exportKey("jwk", pair.privateKey)).rejects.toThrow();
+
+    // The key of the gateway gives the public key of the pair and no other key.
+    const keys = Object.values(created).filter((value): value is CryptoKey => value instanceof CryptoKey);
+    expect(keys.map((key) => key.type)).toEqual(["public"]);
+    expect(keys[0]).toBe(pair.publicKey);
+  } finally {
+    generateKey.mockRestore();
+  }
 });
 
 test("minting refuses an empty claim and an expiry that is not later than now", async () => {

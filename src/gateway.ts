@@ -152,7 +152,7 @@ import { createRegistrationChecks } from "./auth/registration.ts";
 import { createRevokedCheck } from "./auth/revoked.ts";
 import { createTokenCheck, type TokenCheck } from "./auth/tokens.ts";
 import { systemClock, type Clock } from "./clock.ts";
-import { httpsOrigin, loadConfig, type Config } from "./config.ts";
+import { httpsOrigin, loadConfig, type Config, type ExchangeIssuer } from "./config.ts";
 import { commitHandler } from "./groups/commits.ts";
 import { openConfirmationLog, openEventLog, type ConfirmationLog, type EventLog } from "./groups/events.ts";
 import { createGroup, openGroupStore, type GroupStore } from "./groups/groups.ts";
@@ -840,6 +840,12 @@ function createChecks(config: Config, keys: IssuerKeys, clock: Clock, revocation
  * own readiness, so that the path `/readyz` still depends on the token issuer
  * alone. Its keys are read at the start, which is no failure of the start, and
  * its periodic job is the job of the token issuer.
+ *
+ * The keys of the other listed issuers are read at the same time, so that an
+ * issuer that does not answer holds the start for the time of its own request
+ * alone and not for the requests of the issuers before it. The results are
+ * taken in the order of the list: the issuers, the jobs and the log lines of
+ * failed reads keep that order.
  */
 async function createExchange(
   config: Config,
@@ -855,19 +861,27 @@ async function createExchange(
   }
 
   const key = await createGatewayKey(origin);
+  // Every read is started before the first of them is awaited, and no read
+  // rejects: a failed read is a result like a successful one.
+  const reads = await Promise.all(
+    config.tokenExchangeIssuers.map(
+      async (entry): Promise<{ entry: ExchangeIssuer; keys: IssuerKeys; read: Outcome<void>; jobs: PeriodicJob[] }> => {
+        // The token issuer of the gateway keeps the keys and the periodic job that it has.
+        if (entry.issuer === config.oidcIssuer) return { entry, keys, read: success(undefined), jobs: [] };
+        const ownReadiness: Readiness = { alive: true, ready: false, issuerReadable: false };
+        const other = createIssuerKeys(entry.issuer, fetchFn, clock, ownReadiness, config.issuerKeysRefreshIntervalSeconds);
+        const read = await other.refresh();
+        return { entry, keys: other, read, jobs: issuerJob(config, other, read.ok) };
+      },
+    ),
+  );
   const issuers: ExchangeIssuerKeys[] = [];
   const jobs: PeriodicJob[] = [];
-  for (const entry of config.tokenExchangeIssuers) {
-    if (entry.issuer === config.oidcIssuer) {
-      issuers.push({ entry, keys });
-      continue;
-    }
-    const ownReadiness: Readiness = { alive: true, ready: false, issuerReadable: false };
-    const other = createIssuerKeys(entry.issuer, fetchFn, clock, ownReadiness, config.issuerKeysRefreshIntervalSeconds);
-    const read = await other.refresh();
+  for (const { entry, keys: listed, read, jobs: listedJobs } of reads) {
+    // A failed read is no failure of the start.
     if (!read.ok) logEvent("error", "issuer_keys_unreadable", { reason: reasonOf(read) });
-    issuers.push({ entry, keys: other });
-    jobs.push(...issuerJob(config, other, read.ok));
+    issuers.push({ entry, keys: listed });
+    jobs.push(...listedJobs);
   }
   return success({ key, issuers, jobs });
 }

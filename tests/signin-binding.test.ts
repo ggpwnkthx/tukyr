@@ -227,16 +227,23 @@ afterEach(async () => {
  * the test issuer, which signs connection tokens with ES256.
  *
  * `otherIssuers` are the issuers that the exchange lists besides the issuer
- * of the sign-in.
+ * of the sign-in, and `listedFirst` are the issuers that it lists before the
+ * issuer of the sign-in.
  */
 async function openGateway(
   overrides: Record<string, string | undefined> = {},
   otherIssuers: string[] = [],
+  listedFirst: string[] = [],
 ): Promise<TestGateway> {
   const scopes = Object.hasOwn(overrides, "OIDC_SIGNIN_SCOPES") ? overrides.OIDC_SIGNIN_SCOPES ?? "" : BOUND_SCOPES;
   const bound = scopes.split(" ").includes("bound_key");
   const issuer = bound ? await createAuthentikIssuer(clock) : await createTestIssuer(clock);
   const origin = new URL(issuer.url).origin;
+  const entry = (url: string): { issuer: string; audience: string; token_types: string[] } => ({
+    issuer: url,
+    audience: "tukyr",
+    token_types: ["JWT"],
+  });
   const environment = createTestEnv({
     OIDC_ISSUER: issuer.url,
     OIDC_ALGORITHMS: bound ? "RS256" : "ES256",
@@ -244,10 +251,7 @@ async function openGateway(
     OIDC_TOKEN_ENDPOINT: bound ? `${origin}/application/o/token/` : `${issuer.url}/token`,
     OIDC_REDIRECT_URI: CALLBACK,
     TOKEN_EXCHANGE_ISSUERS: bound
-      ? JSON.stringify([
-          { issuer: issuer.url, audience: "tukyr", token_types: ["JWT"] },
-          ...otherIssuers.map((other) => ({ issuer: other, audience: "tukyr", token_types: ["JWT"] })),
-        ])
+      ? JSON.stringify([...listedFirst.map(entry), entry(issuer.url), ...otherIssuers.map(entry)])
       : undefined,
     ...BOUND_SETTINGS,
     ...overrides,
@@ -579,6 +583,25 @@ test("a second bound sign-in reads the keys of the issuer one time", async () =>
   expect(gateway.sessions).toHaveLength(2);
   expect(second.session?.id).not.toBe(first.session?.id);
   expect(gateway.reads).toHaveLength(readsAfterFirst);
+});
+
+test("the bound sign-in uses the entry of OIDC_ISSUER when the exchange lists another issuer first", async () => {
+  const other = await createAuthentikIssuer(clock);
+  const gateway = await openGateway({}, [], [other.url]);
+  try {
+    // The issuer of the sign-in is not the first entry of the list of the exchange.
+    expect(gateway.config.tokenExchangeIssuers.map((entry) => entry.issuer)).toEqual([other.url, gateway.issuer.url]);
+
+    const signin = await signIn(gateway);
+
+    expect(callbackOf(signin).status).toBe(303);
+    expect(gateway.sessions).toHaveLength(1);
+    expect(signin.session?.account).toBe(ACCOUNT);
+    // The pair is checked with the keys of the issuer of the sign-in: the issuer that is listed first is not read.
+    expect(gateway.reads.some((url) => url.startsWith(other.url))).toBe(false);
+  } finally {
+    await other.close();
+  }
 });
 
 test("a nonce that is not the nonce of the sign-in request creates no session", async () => {
