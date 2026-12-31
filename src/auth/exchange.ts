@@ -17,8 +17,12 @@
  *   possession (`dpop+jwt`) that the Ed25519 signature key of the member
  *   signs for this request.
  * - The body is a JSON object with exactly the keys `id_token`,
- *   `binding_proof` and optionally `device_id`. A `device_id` that is absent
- *   or `null` asks for the token of a service.
+ *   `binding_proof` and optionally `device_id` and `purpose`. A `device_id`
+ *   that is absent or `null` asks for the token of a service. A `purpose` that
+ *   is absent asks for a connection token. The `purpose` `device_registration`
+ *   asks for a registration token and needs a `device_id` that names a device;
+ *   every other `purpose`, and the purpose `device_registration` without a
+ *   `device_id`, is an invalid exchange request.
  * - The `binding_proof` is a `dpop+jwt` that the key of the `cnf` claim of
  *   the ID token signs for this request, with the claim `signature_jkt`: the
  *   key thumbprint of the signature key.
@@ -47,12 +51,16 @@
  * 5. the rate limit of the account, which is taken only now so that a caller
  *    without the keys cannot use up the limit of an account, then the
  *    revocation of the account, then the device or the service (`bindMember`,
- *    the rule of a session),
- * 6. the gateway mints the connection token with its own key: the subject is
- *    the account of the pair, the audience and the scope are the configured
- *    ones, the `cnf.jkt` claim is the thumbprint of the signature key, and
- *    the token expires when the pair expires or after the longest lifetime of
- *    a token, whichever comes first.
+ *    the rule of a session). A request for a registration token is not bound
+ *    to a member: its device need not be registered, and the route of the
+ *    registration of a device settles the identifier,
+ * 6. the gateway mints the token with its own key: the subject is the account
+ *    of the pair, the audience is the configured one, the `cnf.jkt` claim is
+ *    the thumbprint of the signature key, and the token expires when the pair
+ *    expires or after the longest lifetime of a token, whichever comes first.
+ *    A connection token carries the configured scope. A registration token
+ *    carries the scope `device_registration` alone and the claim `device_id`,
+ *    and it expires after 60 seconds at the most.
  *
  * ## The answers
  *
@@ -63,7 +71,7 @@
  *
  * | Status | Title | Reason |
  * | --- | --- | --- |
- * | 400 | `Invalid exchange request` | the body is not a JSON object with exactly the keys `id_token` and `binding_proof` and optionally `device_id` |
+ * | 400 | `Invalid exchange request` | the body is not a JSON object with exactly the keys `id_token` and `binding_proof` and optionally `device_id` and `purpose`, or its `purpose` is not `device_registration` beside a `device_id` that names a device |
  * | 401 | `Invalid access token` | the access token is absent, is not carried after the scheme `DPoP`, or is not valid for the exchange |
  * | 401 | `Invalid ID token` | the ID token is not valid for the issuer of the access token |
  * | 401 | `Unbound token` | the ID token has no `cnf` claim |
@@ -96,7 +104,7 @@ import type { DeviceStore } from "../store/devices.ts";
 import type { RevocationStore } from "../store/revocations.ts";
 import { verifyBindingProof } from "./binding.ts";
 import { proofFailure, verifyProof } from "./dpop.ts";
-import type { GatewayKey } from "./minted.ts";
+import { REGISTRATION_SCOPE, type GatewayKey } from "./minted.ts";
 import { unverifiedIssuer, verifyTokenPair, type ExchangeIssuerKeys } from "./pair.ts";
 import type { TokenClaims } from "./tokens.ts";
 
@@ -118,6 +126,8 @@ interface ExchangeBody {
   bindingProof: string;
   /** The device of the request, or `null` for the request of a service. */
   deviceId: string | null;
+  /** `true` if the request asks for a registration token, `false` if it asks for a connection token. */
+  registration: boolean;
 }
 
 /** The path of the token exchange. */
@@ -125,6 +135,12 @@ const EXCHANGE_PATH = "/v1/token";
 
 /** The seconds of the window of the limit of the exchange requests of an account. */
 const WINDOW_SECONDS = 60;
+
+/** The seconds after which a registration token expires at the latest. */
+const REGISTRATION_LIFETIME_SECONDS = 60;
+
+/** The `purpose` of a request that asks for a registration token. */
+const REGISTRATION_PURPOSE = "device_registration";
 
 /**
  * The `Authorization` header of an exchange request: the scheme `DPoP` and
@@ -136,7 +152,7 @@ const WINDOW_SECONDS = 60;
 const AUTHORIZATION = /^DPoP[ \t]+([^\s]+)$/i;
 
 /** The keys of the body of an exchange request. */
-const BODY_KEYS = new Set(["id_token", "binding_proof", "device_id"]);
+const BODY_KEYS = new Set(["id_token", "binding_proof", "device_id", "purpose"]);
 
 /** The status and the title of the answer to each kind of refusal. */
 const REFUSALS = {
@@ -159,7 +175,7 @@ const REFUSALS = {
 type Refusal = keyof typeof REFUSALS;
 
 const MESSAGES = {
-  request: "The body of the request is not a JSON object with exactly the keys id_token and binding_proof and optionally device_id.",
+  request: "The body of the request is not a JSON object with exactly the keys id_token and binding_proof and optionally device_id and purpose, and the purpose device_registration needs a device_id that names a device.",
   no_access_token: "The request carries no access token after the scheme DPoP.",
   own_token: "A connection token of the gateway is not a token of an issuer of the exchange.",
   revoked: "The account of the token pair is revoked.",
@@ -183,7 +199,7 @@ export function tokenExchangeRoute(router: Router, parts: ExchangeParts): void {
   router.add("POST", EXCHANGE_PATH, async (request: Request): Promise<Response> => {
     const body = await readBody(request);
     if (!body.ok) return refused("request", body);
-    const { idToken, bindingProof, deviceId } = body.value;
+    const { idToken, bindingProof, deviceId, registration } = body.value;
 
     const accessToken = readAccessToken(request);
     if (typeof accessToken !== "string") return refused("access_token", accessToken);
@@ -223,13 +239,28 @@ export function tokenExchangeRoute(router: Router, parts: ExchangeParts): void {
     if (!revoked.ok) return internal(revoked);
     if (revoked.value) return refused("revoked", failure("revoked", MESSAGES.revoked));
 
-    const member = await bindMember(account, deviceId, devices, config.publishPolicy);
-    if (!member.ok) return memberRefusal(member, deviceId);
+    // A registration token is for a device that the account does not hold yet,
+    // so its request is bound to no member. Every other request is bound to
+    // the device or the service of the account.
+    if (!registration) {
+      const member = await bindMember(account, deviceId, devices, config.publishPolicy);
+      if (!member.ok) return memberRefusal(member, deviceId);
+    }
 
     const now = clock.now();
-    const expiry = mintedExpiry(expiresAt, now, config.tokenMaxLifetimeSeconds);
+    const expiry = registration
+      ? registrationExpiry(expiresAt, now, config.tokenMaxLifetimeSeconds)
+      : mintedExpiry(expiresAt, now, config.tokenMaxLifetimeSeconds);
     const minted = await own.mint(
-      { subject: account, audience: config.oidcAudience, scope: config.oidcScope, jkt: signatureJkt, expiresAt: expiry },
+      {
+        subject: account,
+        audience: config.oidcAudience,
+        scope: registration ? REGISTRATION_SCOPE : config.oidcScope,
+        jkt: signatureJkt,
+        expiresAt: expiry,
+        // A connection token names no device.
+        ...(registration && deviceId !== null ? { deviceId } : {}),
+      },
       clock,
     );
     if (!minted.ok) return internal(minted);
@@ -245,9 +276,11 @@ export function tokenExchangeRoute(router: Router, parts: ExchangeParts): void {
  * Reads the body of an exchange request.
  *
  * The body must be a JSON object whose keys are `id_token`, `binding_proof`
- * and optionally `device_id`. The ID token and the binding proof must be
- * strings, and `device_id` must be a string that is not empty, or `null`.
- * Everything else is the failure `request`.
+ * and optionally `device_id` and `purpose`. The ID token and the binding
+ * proof must be strings, and `device_id` must be a string that is not empty,
+ * or `null`. The `purpose` is absent or `device_registration`, and that
+ * purpose needs a `device_id` that is a string that is not empty and holds no
+ * `/`. Everything else is the failure `request`.
  */
 async function readBody(request: Request): Promise<Outcome<ExchangeBody>> {
   let parsed: unknown;
@@ -259,11 +292,15 @@ async function readBody(request: Request): Promise<Outcome<ExchangeBody>> {
   if (!isRecord(parsed)) return requestFailure();
   if (Object.keys(parsed).some((name) => !BODY_KEYS.has(name))) return requestFailure();
 
-  const { id_token: idToken, binding_proof: bindingProof, device_id: deviceId } = parsed;
+  const { id_token: idToken, binding_proof: bindingProof, device_id: deviceId, purpose } = parsed;
   if (typeof idToken !== "string" || typeof bindingProof !== "string") return requestFailure();
   if (deviceId !== undefined && deviceId !== null && (typeof deviceId !== "string" || deviceId === "")) return requestFailure();
+  // A `purpose` of `null` is a purpose that the exchange does not know.
+  const registration = purpose === REGISTRATION_PURPOSE;
+  if (purpose !== undefined && !registration) return requestFailure();
+  if (registration && (typeof deviceId !== "string" || deviceId.includes("/"))) return requestFailure();
 
-  return success({ idToken, bindingProof, deviceId: typeof deviceId === "string" ? deviceId : null });
+  return success({ idToken, bindingProof, deviceId: typeof deviceId === "string" ? deviceId : null, registration });
 }
 
 /**
@@ -287,6 +324,15 @@ function readAccessToken(request: Request): string | Failure {
  */
 export function mintedExpiry(pairExpiresAt: number, now: number, maxLifetimeSeconds: number): number {
   return Math.min(pairExpiresAt, now + maxLifetimeSeconds);
+}
+
+/**
+ * The expiry of a registration token in whole seconds since the Unix epoch:
+ * the time at which the pair expires, the time after 60 seconds, or the time
+ * after the longest lifetime of a token, whichever comes first.
+ */
+export function registrationExpiry(pairExpiresAt: number, now: number, maxLifetimeSeconds: number): number {
+  return Math.min(pairExpiresAt, now + REGISTRATION_LIFETIME_SECONDS, now + maxLifetimeSeconds);
 }
 
 /** The answer to a token pair that `verifyTokenPair` refused. */
