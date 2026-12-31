@@ -26,7 +26,8 @@
  * `createBoundKey` makes a key that an issuer may bind, an EC key of the curve
  * P-256 by default and an RSA key on request, and signs a binding proof with
  * it. The proof names the key in its header and carries the claims `htm`,
- * `htu`, `iat`, `jti`, `ath` and `signature_jkt`.
+ * `htu`, `iat`, `jti`, `ath` and `signature_jkt`. A header that names another
+ * algorithm than the algorithm of the key keeps the signature of the key.
  *
  * The key pairs are generated for each issuer and each bound key and never
  * leave the process: the private keys are not extractable, and the fixture
@@ -104,6 +105,13 @@ export interface BoundKeyOptions {
   crv?: "P-256" | "P-384" | "P-521";
   /** The number of bits of the modulus of an RSA key: 2048 by default. */
   modulusLength?: number;
+  /**
+   * The algorithm that the key signs with: the algorithm of its curve for an
+   * EC key, and `RS256` for an RSA key by default. An RSA key signs with its
+   * algorithm only: the Web Crypto API binds a key to the family of its
+   * algorithm, `RSASSA-PKCS1-v1_5` or `RSA-PSS`, and to its hash.
+   */
+  algorithm?: string;
 }
 
 /** A key that an issuer binds to a token pair, and the binding proofs that it signs. */
@@ -149,17 +157,27 @@ const ID_TOKEN_TYPE = "dpop+id_token";
 /** The hosts of the reserved domains of RFC 2606 and RFC 6761, which name no real issuer. */
 const RESERVED_HOSTS = ["example", "test", "invalid", "localhost"];
 
+/** The parameters of a signature algorithm of the Web Crypto API. */
+interface SignatureParameters {
+  /** The name of the algorithm: `ECDSA`, `RSASSA-PKCS1-v1_5` or `RSA-PSS`. */
+  name: string;
+  /** The name of the hash of the algorithm. */
+  hash: string;
+  /** The length of the salt of `RSA-PSS`. */
+  saltLength?: number;
+}
+
 /** The parameters of the signature algorithms that a proof may name, with the type of key that each one fits. */
-const SIGNATURES: Record<string, { kty: "EC" | "RSA"; parameters: webcrypto.Algorithm | webcrypto.RsaPssParams | webcrypto.EcdsaParams }> = {
-  ES256: { kty: "EC", parameters: { name: "ECDSA", hash: "SHA-256" } },
-  ES384: { kty: "EC", parameters: { name: "ECDSA", hash: "SHA-384" } },
-  ES512: { kty: "EC", parameters: { name: "ECDSA", hash: "SHA-512" } },
-  RS256: { kty: "RSA", parameters: { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" } },
-  RS384: { kty: "RSA", parameters: { name: "RSASSA-PKCS1-v1_5", hash: "SHA-384" } },
-  RS512: { kty: "RSA", parameters: { name: "RSASSA-PKCS1-v1_5", hash: "SHA-512" } },
-  PS256: { kty: "RSA", parameters: { name: "RSA-PSS", hash: "SHA-256", saltLength: 32 } },
-  PS384: { kty: "RSA", parameters: { name: "RSA-PSS", hash: "SHA-384", saltLength: 48 } },
-  PS512: { kty: "RSA", parameters: { name: "RSA-PSS", hash: "SHA-512", saltLength: 64 } },
+const SIGNATURES: Record<string, { kty: "EC" | "RSA"; crv: string | null; parameters: SignatureParameters }> = {
+  ES256: { kty: "EC", crv: "P-256", parameters: { name: "ECDSA", hash: "SHA-256" } },
+  ES384: { kty: "EC", crv: "P-384", parameters: { name: "ECDSA", hash: "SHA-384" } },
+  ES512: { kty: "EC", crv: "P-521", parameters: { name: "ECDSA", hash: "SHA-512" } },
+  RS256: { kty: "RSA", crv: null, parameters: { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" } },
+  RS384: { kty: "RSA", crv: null, parameters: { name: "RSASSA-PKCS1-v1_5", hash: "SHA-384" } },
+  RS512: { kty: "RSA", crv: null, parameters: { name: "RSASSA-PKCS1-v1_5", hash: "SHA-512" } },
+  PS256: { kty: "RSA", crv: null, parameters: { name: "RSA-PSS", hash: "SHA-256", saltLength: 32 } },
+  PS384: { kty: "RSA", crv: null, parameters: { name: "RSA-PSS", hash: "SHA-384", saltLength: 48 } },
+  PS512: { kty: "RSA", crv: null, parameters: { name: "RSA-PSS", hash: "SHA-512", saltLength: 64 } },
 };
 
 /** The algorithm of an EC key by its curve. */
@@ -264,14 +282,19 @@ export async function createAuthentikIssuer(clock: Clock, options: AuthentikOpti
 export async function createBoundKey(options: BoundKeyOptions = {}): Promise<BoundKey> {
   const kty = options.kty ?? "EC";
   const crv = options.crv ?? "P-256";
+  const algorithm = options.algorithm ?? (kty === "RSA" ? "RS256" : (EC_ALGORITHMS[crv] ?? "ES256"));
+  const own = SIGNATURES[algorithm];
+  if (own === undefined || own.kty !== kty || (kty === "EC" && own.crv !== crv)) {
+    throw new Error("The algorithm of the key of the test does not fit the key.");
+  }
   const pair =
     kty === "RSA"
       ? await crypto.subtle.generateKey(
           {
-            name: "RSASSA-PKCS1-v1_5",
+            name: own.parameters.name,
             modulusLength: options.modulusLength ?? 2048,
             publicExponent: new Uint8Array([1, 0, 1]),
-            hash: "SHA-256",
+            hash: own.parameters.hash,
           },
           false,
           ["sign", "verify"],
@@ -280,7 +303,6 @@ export async function createBoundKey(options: BoundKeyOptions = {}): Promise<Bou
   if (!("privateKey" in pair)) throw new Error("The key of the test is not a key pair.");
 
   const exported = await crypto.subtle.exportKey("jwk", pair.publicKey);
-  const algorithm = kty === "RSA" ? "RS256" : (EC_ALGORITHMS[crv] ?? "ES256");
   // The canonical public key: the required members of RFC 7638 in lexicographic order.
   const jwk: Record<string, string> =
     kty === "RSA"
@@ -292,8 +314,8 @@ export async function createBoundKey(options: BoundKeyOptions = {}): Promise<Bou
     const full = { typ: "dpop+jwt", alg: algorithm, jwk, ...header };
     // A header that names an algorithm of another kind of key keeps the signature of the key itself.
     const named = typeof full.alg === "string" ? SIGNATURES[full.alg] : undefined;
-    const parameters = named !== undefined && named.kty === kty ? named.parameters : SIGNATURES[algorithm]?.parameters;
-    if (parameters === undefined) throw new Error("The key of the test has no signature algorithm.");
+    const same = named !== undefined && named.parameters.name === own.parameters.name && named.parameters.hash === own.parameters.hash;
+    const parameters = same ? named.parameters : own.parameters;
     const signingInput = `${encode(full)}.${encode(claims)}`;
     const signature = await crypto.subtle.sign(parameters, pair.privateKey, new TextEncoder().encode(signingInput));
     return `${signingInput}.${base64url(signature)}`;
