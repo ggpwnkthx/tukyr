@@ -3,7 +3,7 @@
 Milestone: M5 private messages
 Sprint: M5-S2
 Depends on: M5-S1
-Requirements: IDN 4, 12, 35; LIB 1, 3-24, 26-34
+Requirements: IDN 4, 12, 35; LIB 1, 3-24, 26-35
 Specifications: docs/specs/identity/identity.md, docs/specs/client/client-library.md
 Tasks: 9
 New dependencies: ts-mls (group encryption of RFC 9420 in the exact version 2.0.0)
@@ -38,14 +38,15 @@ Expected: exit code 0.
 
 - Size: medium
 - Depends on: M5-S1-T03
-- Implements: LIB-5, LIB-6
+- Implements: LIB-5, LIB-6, LIB-35
 - Read: docs/specs/client/client-library.md section 4.1 "The role of the client library"
 - Files: create `src/client/token.ts`; create `tests/client-token.test.ts`
 - Gives:
   - `TokenSource` in `src/client/token.ts`: `interface TokenSource { origin: string; pair(): Promise<{ accessToken: string; idToken: string; boundKeys: CryptoKeyPair }> }`
   - `ConnectionTokens` in `src/client/token.ts`: `interface ConnectionTokens { current(): Promise<Outcome<{ token: string; expiresAt: number }>>; proof(method: string, url: string, token: string): Promise<string> }`
   - `openConnectionTokens` in `src/client/token.ts`: `openConnectionTokens(source: TokenSource, identity: Identity, clock: Clock): ConnectionTokens`
-  - `ensureDevice` in `src/client/token.ts`: `ensureDevice(source: TokenSource, identity: Identity, keyPackages: object[], clock: Clock): Promise<Outcome<void>>`
+  - `PushDestination` in `src/client/token.ts`: `interface PushDestination { platform: string; token: string }`
+  - `ensureDevice` in `src/client/token.ts`: `ensureDevice(source: TokenSource, identity: Identity, push: PushDestination | null, clock: Clock): Promise<Outcome<void>>`
 - Uses:
   - `Identity` in `src/client/identity.ts`: `interface Identity { account: string; deviceId: string; identityKey: string; signatureKeys: CryptoKeyPair; certificate: string; sign(bytes: Uint8Array): Promise<string> }` (M5-S1-T03)
   - `unknown` in `src/result.ts`: `unknown(cause: string): Unknown` (M1-S1-T01)
@@ -55,7 +56,7 @@ Expected: exit code 0.
 **Steps**
 1. Create `src/client/token.ts`. `openConnectionTokens` sends the token pair and the two proofs to `POST /v1/token` and keeps the answer in memory only.
 2. The binding proof uses `boundKeys`, and the signature proof uses the signature key of `Identity`. Each request gets a new `jti`.
-3. `ensureDevice` asks for a registration token with the purpose `device_registration` and registers the device with the platform `none` and its key packages.
+3. `ensureDevice` asks for a registration token with the purpose `device_registration` and registers the device with the platform and the token of `push`, or with the platform `none`. The body names one key package identifier, because it gives the kind `client`.
 4. If the exchange answers 401 or 403, give `failure("refused", "The gateway refused the token pair.")`. If it answers 429, give `failure("rate_limited", "The gateway limits the token exchange.")`.
 5. For a network fault or a status of 500 or more, give the kind `unknown` with the cause "The gateway did not answer the token request.".
 
@@ -65,6 +66,7 @@ Expected: exit code 0.
 | --- | --- | --- |
 | `LIB-5: a token pair gives a connection token` | `tests/client-token.test.ts` | The test gateway accepts the token of `current` at a route, and a second call in its lifetime sends `0` new requests. |
 | `LIB-6: a new device registers itself` | same | After `ensureDevice` the gateway holds `d1` for `a1`, and `current` then gives a token. |
+| `LIB-35: the push destination decides the platform` | same | A registration with a web push subscription has the platform `webpush`, and one without has the platform `none`. |
 | `LIB-5: a refused token pair is a failure` | same | The status `401` gives the failure `refused`, and a closed port gives the kind `unknown`. |
 
 **Acceptance**
@@ -74,7 +76,7 @@ bun test tests/client-token.test.ts
 bun run check
 ```
 
-Expected: `3 pass`, `0 fail`; exit code 0.
+Expected: `4 pass`, `0 fail`; exit code 0.
 
 **Done when**
 - [ ] No token is in the storage and in no message of a failure.
@@ -438,7 +440,7 @@ Expected: `5 pass`, `0 fail`; exit code 0.
 - Files: create `src/client/client.ts`; create `scripts/demo-m5-s2.ts`; create `tests/demo-m5-s2.test.ts`
 - Gives:
   - `Client` in `src/client/client.ts`: `interface Client { invite(): Promise<Outcome<string>>; redeem(link: string): Promise<Outcome<void>>; send(account: string, text: string): Promise<Outcome<string>>; conversations: Conversations; timers: Timers; contacts: ContactBook; close(): void }`
-  - `createClient` in `src/client/client.ts`: `createClient(options: { source: TokenSource; store: ClientStore; storageKey: CryptoKey; account: string; deviceId: string; clock: Clock; emit: (event: ClientEvent) => void }): Promise<Outcome<Client>>`
+  - `createClient` in `src/client/client.ts`: `createClient(options: { source: TokenSource; store: ClientStore; storageKey: CryptoKey; account: string; deviceId: string; push: PushDestination | null; clock: Clock; emit: (event: ClientEvent) => void }): Promise<Outcome<Client>>`
   - `runConversationDemo` in `scripts/demo-m5-s2.ts`: `runConversationDemo(write: (line: string) => void): Promise<void>`
 - Uses:
   - `ClientStore` in `src/client/store.ts`: `interface ClientStore { read(key: string): Promise<Uint8Array | null>; write(key: string, value: Uint8Array): Promise<void>; remove(key: string): Promise<void>; list(prefix: string): Promise<string[]> }` (M5-S1-T02)
@@ -446,7 +448,7 @@ Expected: `5 pass`, `0 fail`; exit code 0.
   - `loadIdentity` in `src/client/identity.ts`: `loadIdentity(store: SealedStore, account: string, deviceId: string): Promise<Outcome<Identity>>` (M5-S1-T03)
   - `openContactBook` in `src/client/contacts.ts`: `openContactBook(store: SealedStore): ContactBook` (M5-S1-T07)
   - `openConnectionTokens` in `src/client/token.ts`: `openConnectionTokens(source: TokenSource, identity: Identity, clock: Clock): ConnectionTokens` (M5-S2-T01)
-  - `ensureDevice` in `src/client/token.ts`: `ensureDevice(source: TokenSource, identity: Identity, keyPackages: object[], clock: Clock): Promise<Outcome<void>>` (M5-S2-T01)
+  - `ensureDevice` in `src/client/token.ts`: `ensureDevice(source: TokenSource, identity: Identity, push: PushDestination | null, clock: Clock): Promise<Outcome<void>>` (M5-S2-T01)
   - `openConnection` in `src/client/connection.ts`: `openConnection(tokens: ConnectionTokens, identity: Identity, clock: Clock, connect: (url: string) => WebSocket): Connection` (M5-S2-T02)
   - `openGroupEngine` in `src/client/mls.ts`: `openGroupEngine(identity: Identity, book: ContactBook, store: SealedStore): GroupEngine & GroupCrypto` (M5-S2-T03)
   - `openInbox` in `src/client/inbox.ts`: `openInbox(connection: Connection, engine: GroupEngine & GroupCrypto, store: SealedStore, emit: (event: ClientEvent) => void): Inbox` (M5-S2-T05)
@@ -498,7 +500,7 @@ bun run check
 bun test tests/client-token.test.ts tests/client-connection.test.ts tests/client-mls.test.ts tests/client-content.test.ts tests/client-inbox.test.ts tests/client-outbox.test.ts tests/client-conversations.test.ts tests/client-timers.test.ts tests/demo-m5-s2.test.ts
 ```
 
-Expected: exit code 0; `40 pass`, `0 fail`.
+Expected: exit code 0; `41 pass`, `0 fail`.
 
 ## Demonstration
 

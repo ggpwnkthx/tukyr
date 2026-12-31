@@ -11,7 +11,7 @@ The column "Status" has one of these values:
 - "Needs the project owner". Only the project owner can decide the question. The row names the requirement that holds until then.
 
 If a decision changes, change the requirements that the row names, then write the new date in the last column.
-A number in this file does not change. The next free number is D-40.
+A number in this file does not change. The next free number is D-41.
 
 The column "Basis" gives the reason of each decision:
 
@@ -160,6 +160,7 @@ A `cnf` claim that holds a key which the gateway does not accept is refused as `
 | D-34 | The first release has text messages, chats, message requests, blocking, safety numbers and disappearing messages. | Statement of the project owner. | LIB-10 to LIB-34 of Client library. | Decided 2026-12-31 |
 | D-35 | The library uses the package ts-mls in the version 2.0.0 for the Messaging Layer Security protocol. | Recommendation of the writer of the specification that the project owner accepted, because the package has the cipher suite of the gateway and runs in a browser. Its authors state that it has no formal security audit. | LIB-1 and LIB-4 of Client library. | Decided 2026-12-31 |
 | D-36 | The library sends no display text, so a push notification shows only a generic text. | Recommendation of the writer of the specification that the project owner accepted, because a display text is clear text at the gateway and at the push provider. | LIB-12 of Client library. | Decided 2026-12-31 |
+| D-40 | A client device can register without a push destination. | Decision of the orchestrator, because a person who permits no push notification must still be able to exchange messages. | PSH-54 of Push notifications and LIB-35 of Client library. | Decided 2026-12-31 |
 
 ## 10. Group chats
 

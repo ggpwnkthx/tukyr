@@ -318,7 +318,7 @@ Expected: `3 pass`, `0 fail`; exit code 0.
   - `Conversations` in `src/client/conversations.ts`: `interface Conversations { requests(): Promise<Outcome<string[]>>; decide(inviteId: string, accept: boolean): Promise<Outcome<void>>; open(account: string): Promise<Outcome<string>>; block(account: string): Promise<Outcome<void>>; blocked(account: string): Promise<boolean> }` (M5-S2-T07)
   - `GroupCrypto` in `src/client/mls.ts`: `interface GroupCrypto { join(welcome: string, tree: string): Promise<Outcome<GroupState>>; encrypt(state: GroupState, content: string): Promise<Outcome<{ state: GroupState; message: string }>>; process(state: GroupState, payload: string, rule: CommitRule): Promise<Outcome<Processed>> }` (M5-S2-T03)
   - `Client` in `src/client/client.ts`: `interface Client { invite(): Promise<Outcome<string>>; redeem(link: string): Promise<Outcome<void>>; send(account: string, text: string): Promise<Outcome<string>>; conversations: Conversations; timers: Timers; contacts: ContactBook; close(): void }` (M5-S2-T09)
-  - `createClient` in `src/client/client.ts`: `createClient(options: { source: TokenSource; store: ClientStore; storageKey: CryptoKey; account: string; deviceId: string; clock: Clock; emit: (event: ClientEvent) => void }): Promise<Outcome<Client>>` (M5-S2-T09)
+  - `createClient` in `src/client/client.ts`: `createClient(options: { source: TokenSource; store: ClientStore; storageKey: CryptoKey; account: string; deviceId: string; push: PushDestination | null; clock: Clock; emit: (event: ClientEvent) => void }): Promise<Outcome<Client>>` (M5-S2-T09)
 
 **Goal.** Up to 100 accounts exchange messages, and each client checks each change itself.
 
@@ -365,7 +365,7 @@ Expected: `6 pass`, `0 fail`; exit code 0.
 - Gives:
   - `runChatDemo` in `scripts/demo-m6-s1.ts`: `runChatDemo(write: (line: string) => void): Promise<void>`
 - Uses:
-  - `createClient` in `src/client/client.ts`: `createClient(options: { source: TokenSource; store: ClientStore; storageKey: CryptoKey; account: string; deviceId: string; clock: Clock; emit: (event: ClientEvent) => void }): Promise<Outcome<Client>>` (M5-S2-T09)
+  - `createClient` in `src/client/client.ts`: `createClient(options: { source: TokenSource; store: ClientStore; storageKey: CryptoKey; account: string; deviceId: string; push: PushDestination | null; clock: Clock; emit: (event: ClientEvent) => void }): Promise<Outcome<Client>>` (M5-S2-T09)
   - `ChatMembers` in `src/client/chats.ts`: `interface ChatMembers { add(groupId: string, account: string): Promise<Outcome<void>>; remove(groupId: string, account: string): Promise<Outcome<void>>; decide(groupId: string, accept: boolean): Promise<Outcome<void>> }` (M6-S1-T07)
   - `Chats` in `src/client/chats.ts`: `interface Chats { members: ChatMembers; create(name: string): Promise<Outcome<string>>; update(next: ChatState): Promise<Outcome<void>>; send(groupId: string, text: string): Promise<Outcome<string>> }` (M6-S1-T07)
 

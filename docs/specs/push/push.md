@@ -88,13 +88,16 @@ Table 1: The kinds of devices
 
 | Kind | Key packages | Session | Group | Push notification |
 | --- | --- | --- | --- | --- |
-| `client` | The registration carries key packages. | It can open a session. | It can be a member of a group. | It receives one through the adapter of its platform. |
+| `client` | The registration carries key packages. | It can open a session. | It can be a member of a group. | It receives one through the adapter of its platform, and none on the platform `none`. |
 | `notifier` | The registration carries no key package. | It cannot open a session. | It belongs to no group. | It receives one through the adapter of its platform. |
-| tokenless device | The registration carries no key package and no token. | It cannot open a session. | It belongs to no group. | It receives none. |
+| `notifier` of the platform `none` | The registration carries no key package and no token. | It cannot open a session. | It belongs to no group. | It receives none. |
 
 A notifier holds no key, opens no session and belongs to no group.
 The page of the web app registers a notifier.
-A tokenless device is a notifier of the platform `none`.
+A tokenless device is a client device or a notifier of the platform `none`.
+Thus a person who permits no push notification can still exchange messages.
+The key packages of a registration only tell the kind of the device.
+A member can take a key package only after its device publishes it, as Groups tells.
 
 ### 4.3 Tokenless devices
 
@@ -228,6 +231,7 @@ Thus a fixture of a valid device can be used in every test that registers a devi
 ### Tokenless devices
 
 - **PSH-13** The gateway must accept a device registration with the platform `none` and no token.
+- **PSH-54** The gateway must accept key packages in a registration with the platform `none` and answer the kind `client`.
 - **PSH-14** The gateway must not send a push notification to a tokenless device.
 - **PSH-15** A registration of a tokenless device must not remove or replace a device of another account.
 - **PSH-16** The record of a tokenless device must hold no device token.
@@ -298,6 +302,7 @@ In a procedure, a web push subscription is a token with the `endpoint` of the pr
 | PSH-11 | Register a device with the token `token-marker-1`. Read the data directory of the gateway. Make sure that the stored bytes do not contain `token-marker-1`. |
 | PSH-12 | Start the gateway without an adapter for the platform `fcm`. Register a device with the platform `fcm`. Make sure that the gateway answers with status 400. |
 | PSH-13, PSH-16 | Register device `d1` for account `a1` with the platform `none` and no token. Make sure that the answer has status 201 and the record of `d1` holds no device token. |
+| PSH-54 | Register device `d1` for account `a1` with the platform `none` and one key package. Make sure that the answer has the kind `client`, the record holds no device token and a session of `d1` opens. |
 | PSH-14 | Register device `d1` for account `a1` with the platform `none`. Publish a message to `a1` without a session of `d1`. Make sure that the test push service receives no request. |
 | PSH-15 | Register device `d1` for account `a1` with the platform `webpush` and a subscription. Register device `d2` for account `a2` with the platform `none` and no token. Make sure that the record of `a1` still holds device `d1` with its subscription. |
 | PSH-17 | Register a device with the platform `webpush` and a device with the platform `none`. Publish a message to the account. Make sure that the test push service receives one request for the web push device. |

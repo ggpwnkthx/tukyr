@@ -52,6 +52,8 @@ This specification does not include:
 The client library does the encryption, and the application shows the messages.
 The library runs in a browser and in the runtime of the gateway.
 The application gives the library a storage, a storage key and the tokens of the person.
+It can also give a push destination, which is a platform and its device token.
+Without a push destination the library receives messages only during an open session.
 One client library serves one client device of one account.
 
 ### 4.2 What the gateway can see
@@ -99,6 +101,7 @@ It cannot stop a person who keeps a copy of a message.
 
 - **LIB-5** The client library must exchange a token pair of the application for a connection token at the path `/v1/token`.
 - **LIB-6** If the gateway does not hold the device, the client library must register it with a registration token.
+- **LIB-35** The client library must register the device with the push destination of the application, or with the platform `none` without one.
 - **LIB-7** The client library must send a new `authenticate` frame at least 60 seconds before its connection token expires.
 - **LIB-8** After a closed session, the client library must connect again after 1 second and double the delay up to 60 seconds.
 - **LIB-9** The client library must publish new key packages when the gateway holds fewer than 3 available key packages of its device.
@@ -150,6 +153,7 @@ It cannot stop a person who keeps a copy of a message.
 | LIB-4 | Receive a message and read each stored group state. Make sure that the state cannot decrypt the same message again. |
 | LIB-5 | Give the library a token pair and its bound key. Make sure that the library gets a connection token and opens a session. |
 | LIB-6 | Start a new device. Make sure that the gateway holds the device and that the session then opens. |
+| LIB-35 | Start a client with a web push subscription and a client without one. Make sure that the gateway holds the platforms `webpush` and `none`. |
 | LIB-7 | Advance the clock to 61 seconds before the expiry. Make sure that the library sends an `authenticate` frame and that the session stays open. |
 | LIB-8 | Close the session eight times. Make sure that the delays are 1, 2, 4, 8, 16, 32, 60 and 60 seconds. |
 | LIB-9 | Take three of five key packages. Make sure that the directory again holds five key packages. |

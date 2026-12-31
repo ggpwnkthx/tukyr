@@ -3,8 +3,8 @@
 Milestone: M5 private messages
 Sprint: M5-S1
 Depends on: M4-S1
-Requirements: IDN 1-3, 5-11, 13-34, 36-38; LIB 2
-Specifications: docs/specs/identity/identity.md, docs/specs/client/client-library.md
+Requirements: IDN 1-3, 5-11, 13-34, 36-38; LIB 2; PSH 54
+Specifications: docs/specs/identity/identity.md, docs/specs/client/client-library.md, docs/specs/push/push.md
 Tasks: 8
 New dependencies: none
 
@@ -38,7 +38,7 @@ Expected: exit code 0.
 
 - Size: medium
 - Depends on: none
-- Implements: IDN-9, IDN-10, IDN-11
+- Implements: IDN-9, IDN-10, IDN-11, PSH-54
 - Read: docs/specs/identity/identity.md section 4.1 "The trust between two persons"
 - Files: change `src/groups/keypackages.ts`; change `src/push/devices.ts`; create `tests/keypackages-mls.test.ts`
 - Gives:
@@ -52,7 +52,7 @@ Expected: exit code 0.
 2. If `mls` is not base64url text or has more than 8192 characters, answer `problem(400, "Invalid key package", "The member mls is not valid.")`.
 3. If the body holds `mls`, put it into the signed text after `leaf`. If the body does not hold it, keep the signed text without a change.
 4. Add `mls` to the answer of the take route and leave it out of the answer of the directory.
-5. In `src/push/devices.ts`, accept the same member in each entry of `key_packages` of a device registration, with the parser of `src/groups/keypackages.ts`.
+5. In `src/push/devices.ts`, accept key packages in a registration with the platform `none`. The entries of `key_packages` stay text, and the kind is `client`.
 
 **Tests**
 
@@ -61,7 +61,7 @@ Expected: exit code 0.
 | `IDN-9: a key package with an mls member is accepted up to its limit` | `tests/keypackages-mls.test.ts` | An `mls` member of 8192 characters gives status `201`, one of 8193 characters gives status `400`, and the text `a+b` gives status `400`. |
 | `IDN-10: the taker gets the same mls member` | same | Device `d1` takes the key package of `d2`, and the member `mls` of the answer equals the published text `bWxz`. |
 | `IDN-11: a key package without an mls member is accepted` | same | The body of the present format gives status `201`, and its record has `mls` equal to `null`. |
-| `IDN-9: a device registration accepts the mls member` | same | A registration of `d1` with one key package that has `mls` equal to `bWxz` gives status `201`, and the pool holds `bWxz`. |
+| `PSH-54: a client device needs no push destination` | same | A registration of `d1` with the platform `none` and the key package `k1` gives status `201` and the kind `client`, and a session of `d1` opens. |
 
 **Acceptance**
 
