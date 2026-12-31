@@ -71,7 +71,10 @@
  * writes the other waiting invites and then its grant before it saves the
  * state of the invite, and puts back what it wrote when a write fails. A
  * decline saves the invite last: when that write fails, the invite stays
- * waiting and a second decision gives the right result.
+ * waiting and a second decision gives the right result. When the invite is
+ * gone at that last save, because a DELETE removed it or its expiry came, the
+ * answer is 404 and the grant is as it was before the decline: neither a
+ * removal nor an expiry changes a grant.
  */
 
 import { timingSafeEqual } from "node:crypto";
@@ -329,6 +332,8 @@ export function redemptionRoutes(
       const others = await waitingOf(creator, redeemer, invite.id);
       if (!others.ok) return problem(500, "Internal Server Error", "The gateway could not read the invites of the accounts.");
       // Other invites of the same creator and the same redeemer wait for their decision: no grant changes.
+      // The state of the grant before the decline, when the decline changed it.
+      let taken: string | null = null;
       if (others.value.length === 0) {
         const earlier = invite.grantBefore ?? ABSENT;
         const current = await readGrant(grants, redeemer, creator);
@@ -339,11 +344,20 @@ export function redemptionRoutes(
           const restored =
             earlier === ABSENT ? await grants.remove(redeemer, creator) : await grants.set(redeemer, creator, earlier);
           if (!restored.ok) return problem(500, "Internal Server Error", "The gateway could not restore the grant.");
+          taken = current.value;
         }
       }
       const saved = await store.save({ ...invite, state: DECLINED });
       if (!saved.ok) {
-        if (saved.kind === "failure" && saved.reason === "not_found") return notFound();
+        if (saved.kind === "failure" && saved.reason === "not_found") {
+          // A DELETE or the expiry removed the invite while the creator decided. Neither changes a grant, so the
+          // grant that this decline took goes back as it was before the decline.
+          if (taken !== null) {
+            const back = await grants.set(redeemer, creator, taken);
+            if (!back.ok) return problem(500, "Internal Server Error", "The gateway could not restore the grant.");
+          }
+          return notFound();
+        }
         return problem(500, "Internal Server Error", "The gateway could not store the decision.");
       }
     }

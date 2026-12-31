@@ -180,6 +180,28 @@ function failingSaves(inner: InviteStore, ids: string[]): InviteStore {
   };
 }
 
+/** An invite store that runs a step before each save of the given invites, as a request that arrives while a decision runs does. */
+function savesAfter(inner: InviteStore, ids: string[], step: () => Promise<void>): InviteStore {
+  return {
+    create(record: InviteRecord): Promise<Outcome<void>> {
+      return inner.create(record);
+    },
+    read(id: string): Promise<Outcome<InviteRecord>> {
+      return inner.read(id);
+    },
+    async save(record: InviteRecord): Promise<Outcome<void>> {
+      if (ids.includes(record.id)) await step();
+      return inner.save(record);
+    },
+    remove(id: string): Promise<Outcome<void>> {
+      return inner.remove(id);
+    },
+    list(account: string): Promise<Outcome<InviteRecord[]>> {
+      return inner.list(account);
+    },
+  };
+}
+
 /** An invite store whose list of the invites of an account fails. */
 function failingLists(inner: InviteStore): InviteStore {
   return {
@@ -687,6 +709,54 @@ test("IDN-31: a decline after a failed save can be repeated", async () => {
   expect(await stateOf(grants, "a4", "a1")).toBe("granted");
   expect((await decide(two.id, "a1", "declined")).status).toBe(200);
   expect(await stateOf(grants, "a4", "a1")).toBeNull();
+});
+
+test("IDN-31: a decline of an invite that is gone leaves the grant", async () => {
+  // A DELETE that arrives after the decision read the invite and before its last save removes the invite.
+  const removed = await createInvite("a1");
+  expect((await redeem(removed, "a2")).status).toBe(200);
+  const deleting = routes(savesAfter(invites, [removed.id], async () => {
+      await invites.remove(removed.id);
+    }), grants);
+  const gone = await deleting.handle(
+    await tokenRequest("PUT", `${INVITES_URL}/${removed.id}/decision`, "a1", { decision: "declined" }),
+  );
+  expect(gone.status).toBe(404);
+  expect(await problemOf(gone)).toEqual({ title: "Not Found", status: 404, detail: "There is no such invite." });
+  // The removal alone changes no grant: the grant is as it was before the decline.
+  expect(await stateOf(grants, "a2", "a1")).toBe("granted");
+  expect(await stateOf(grants, "a1", "a2")).toBeNull();
+  expect(opened(await records.list("invite"))).toEqual([]);
+
+  // The same for an invite whose expiry comes while the creator decides.
+  const expired = await createInvite("a1");
+  expect((await redeem(expired, "a3")).status).toBe(200);
+  const expiring = routes(
+    savesAfter(invites, [expired.id], async () => {
+      now = NOW + DEFAULT_EXPIRY_SECONDS;
+    }),
+    grants,
+  );
+  const lapsed = await expiring.handle(
+    await tokenRequest("PUT", `${INVITES_URL}/${expired.id}/decision`, "a1", { decision: "declined" }),
+  );
+  expect(lapsed.status).toBe(404);
+  expect(await stateOf(grants, "a3", "a1")).toBe("granted");
+  expect(opened(await records.list("invite"))).toEqual([]);
+
+  // A grant that the redeemer had before the redemption is `granted` at the time of the decline, and stays so.
+  expect((await grants.set("a4", "a1", "replied")).ok).toBe(true);
+  const kept = await createInvite("a1");
+  expect((await redeem(kept, "a4")).status).toBe(200);
+  const removing = routes(savesAfter(invites, [kept.id], async () => {
+      await invites.remove(kept.id);
+    }), grants);
+  const erased = await removing.handle(
+    await tokenRequest("PUT", `${INVITES_URL}/${kept.id}/decision`, "a1", { decision: "declined" }),
+  );
+  expect(erased.status).toBe(404);
+  expect(await stateOf(grants, "a4", "a1")).toBe("granted");
+  expect(await stateOf(grants, "a1", "a4")).toBeNull();
 });
 
 test("IDN-31: a decline leaves a grant that changed after the redemption", async () => {

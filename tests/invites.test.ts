@@ -17,7 +17,7 @@ import { createRouter, type Router } from "../src/http/router.ts";
 import { inviteRoutes, openInviteStore, type InviteRecord, type InviteStore } from "../src/invites/invites.ts";
 import { redemptionRoutes } from "../src/invites/redemptions.ts";
 import { openGrantStore, type GrantStore } from "../src/messaging/grants.ts";
-import type { Outcome } from "../src/result.ts";
+import { failure, type Outcome } from "../src/result.ts";
 import { openRecordStore, type RecordStore } from "../src/store/records.ts";
 import { createTestEnv, TEST_DATA_KEY, type TestEnv } from "./fixtures/env.ts";
 import { createTestIssuer, type TestIssuer } from "./fixtures/issuer.ts";
@@ -64,6 +64,7 @@ let environment: TestEnv;
 let config: Config;
 let keys: IssuerKeys;
 let check: TokenCheck;
+let bound: TokenCheck;
 let member: MemberKey;
 let directory: string;
 let dataDir: string;
@@ -84,6 +85,7 @@ beforeEach(async () => {
   keys = createIssuerKeys(issuer.url, fetch, clock, { alive: true, ready: false, issuerReadable: false });
   expect((await keys.refresh()).ok).toBe(true);
   check = createTokenCheck(config, keys, clock);
+  bound = createBoundTokenCheck(check, clock);
   member = await createMemberKey();
 
   identifiers = 0;
@@ -96,11 +98,7 @@ beforeEach(async () => {
   records = opened(await openRecordStore(dataDir, dataKey));
   store = openInviteStore(records, clock);
   grants = openGrantStore(records);
-  router = createRouter();
-  // The routes take the check of the gateway: the token check that demands a proof of possession.
-  const bound = createBoundTokenCheck(check, clock);
-  inviteRoutes(router, store, bound, clock);
-  redemptionRoutes(router, store, grants, bound, clock);
+  router = routes(store);
 });
 
 afterEach(async () => {
@@ -178,9 +176,60 @@ async function problemOf(response: Response): Promise<{ title: string; status: n
   return { title: document.title, status: document.status, detail: document.detail };
 }
 
+/** A router with the routes of the invites and of the redemptions over the given store of invites. */
+function routes(inviteStore: InviteStore): Router {
+  const built = createRouter();
+  // The routes take the check of the gateway: the token check that demands a proof of possession.
+  inviteRoutes(built, inviteStore, bound, clock);
+  redemptionRoutes(built, inviteStore, grants, bound, clock);
+  return built;
+}
+
 /** An invite store over a new record store of the same data directory, as a restart of the gateway opens it. */
 async function restarted(): Promise<InviteStore> {
   return openInviteStore(opened(await openRecordStore(dataDir, dataKey)), clock);
+}
+
+/** A record store that notes the identifier of each read of a record of the kind `invite`. */
+function countingReads(inner: RecordStore): { records: RecordStore; reads: string[] } {
+  const reads: string[] = [];
+  return {
+    reads,
+    records: {
+      read(kind: string, recordId: string): Promise<Outcome<string>> {
+        if (kind === "invite") reads.push(recordId);
+        return inner.read(kind, recordId);
+      },
+      write(kind: string, recordId: string, value: string): Promise<Outcome<void>> {
+        return inner.write(kind, recordId, value);
+      },
+      remove(kind: string, recordId: string): Promise<Outcome<void>> {
+        return inner.remove(kind, recordId);
+      },
+      list(kind: string): Promise<Outcome<string[]>> {
+        return inner.list(kind);
+      },
+    },
+  };
+}
+
+/** A record store whose write of the given records of the kind `invite` fails. */
+function failingWrites(inner: RecordStore, ids: string[]): RecordStore {
+  return {
+    read(kind: string, recordId: string): Promise<Outcome<string>> {
+      return inner.read(kind, recordId);
+    },
+    write(kind: string, recordId: string, value: string): Promise<Outcome<void>> {
+      if (kind === "invite" && ids.includes(recordId)) return Promise.resolve(failure("unwritable", "The record cannot be written."));
+      return inner.write(kind, recordId, value);
+    },
+    remove(kind: string, recordId: string): Promise<Outcome<void>> {
+      return inner.remove(kind, recordId);
+    },
+    list(kind: string): Promise<Outcome<string[]>> {
+      return inner.list(kind);
+    },
+  };
 }
 
 test("IDN-13: an invite needs a connection token", async () => {
@@ -348,6 +397,99 @@ test("IDN-17: an account reads only its own invites", async () => {
   expect((await router.handle(anonymous("GET", INVITES_URL))).status).toBe(401);
 });
 
+test("IDN-17: the list of an account reads only the records of that account", async () => {
+  const firstId = id();
+  const secondId = id();
+  const otherId = id();
+  const thirdId = id();
+  for (const [account, inviteId] of [
+    ["a1", firstId],
+    ["a1", secondId],
+    ["a2", otherId],
+    ["a3", thirdId],
+  ] as const) {
+    expect((await create(account, { id: inviteId })).status).toBe(201);
+  }
+
+  // A gateway that starts again reads every record once at its first list, to learn the account of each invite. The
+  // list of an account without an invite reads no record for itself.
+  const counted = countingReads(records);
+  const afterRestart = openInviteStore(counted.records, clock);
+  expect(opened(await afterRestart.list("a4"))).toEqual([]);
+  expect(counted.reads.sort()).toEqual([firstId, secondId, otherId, thirdId].sort());
+
+  // After that the list of an account reads the records of that account and no record of another account.
+  counted.reads.length = 0;
+  expect(opened(await afterRestart.list("a1")).map((record) => record.id)).toEqual([firstId, secondId].sort());
+  expect(counted.reads.sort()).toEqual([firstId, secondId].sort());
+
+  counted.reads.length = 0;
+  expect(opened(await afterRestart.list("a2")).map((record) => record.id)).toEqual([otherId]);
+  expect(counted.reads).toEqual([otherId]);
+
+  counted.reads.length = 0;
+  expect(opened(await afterRestart.list("a3")).map((record) => record.id)).toEqual([thirdId]);
+  expect(counted.reads).toEqual([thirdId]);
+
+  counted.reads.length = 0;
+  expect(opened(await afterRestart.list("a4"))).toEqual([]);
+  expect(counted.reads).toEqual([]);
+});
+
+test("IDN-17: a corrupt record does not affect the invites of the accounts", async () => {
+  const mineId = id();
+  const otherId = id();
+  expect((await create("a1", { id: mineId })).status).toBe(201);
+  expect((await create("a2", { id: otherId })).status).toBe(201);
+
+  // A record of the kind of the invites that is not an invite record.
+  const corruptId = id();
+  expect((await records.write("invite", corruptId, "{ not an invite")).ok).toBe(true);
+
+  const afterRestart = routes(await restarted());
+  for (const [account, inviteId] of [
+    ["a1", mineId],
+    ["a2", otherId],
+  ] as const) {
+    const answer = await afterRestart.handle(await tokenRequest("GET", INVITES_URL, account));
+    expect(answer.status).toBe(200);
+    expect(((await answer.json()) as InviteEntry[]).map((entry) => entry.id)).toEqual([inviteId]);
+  }
+
+  // A request that names the corrupt record gets 500 and changes nothing.
+  const refused = await afterRestart.handle(await tokenRequest("DELETE", `${INVITES_URL}/${corruptId}`, "a1"));
+  expect(refused.status).toBe(500);
+  expect(opened(await records.read("invite", corruptId))).toBe("{ not an invite");
+});
+
+test("IDN-17: the index of the invites is right after a failed write, a removal, an expiry and a restart", async () => {
+  const keptId = id();
+  const shortId = id();
+  const failedId = id();
+  expect((await create("a1", { id: keptId })).status).toBe(201);
+  expect((await create("a1", { id: shortId, expires_in: 60 })).status).toBe(201);
+
+  // A write that fails creates no invite, and no list knows one.
+  const failing = routes(openInviteStore(failingWrites(records, [failedId]), clock));
+  const refused = await failing.handle(await tokenRequest("POST", INVITES_URL, "a1", { id: failedId, key_hash: KEY_HASH }));
+  expect(refused.status).toBe(500);
+  expect((await invitesOf("a1")).map((entry) => entry.id)).toEqual([keptId, shortId].sort());
+
+  // The gateway that writes again creates it.
+  expect((await create("a1", { id: failedId })).status).toBe(201);
+  expect((await invitesOf("a1")).map((entry) => entry.id)).toEqual([keptId, shortId, failedId].sort());
+
+  // A removal and an expiry take an invite out of the list at once.
+  expect((await remove("a1", failedId)).status).toBe(204);
+  now = NOW + 60;
+  expect((await invitesOf("a1")).map((entry) => entry.id)).toEqual([keptId]);
+
+  // A gateway that starts again lists the same invites.
+  const afterRestart = await restarted();
+  expect(opened(await afterRestart.list("a1")).map((record) => record.id)).toEqual([keptId]);
+  expect(opened(await records.list("invite"))).toEqual([keptId]);
+});
+
 test("IDN-18: a removed invite is absent", async () => {
   const created = await create("a1");
   const inviteId = ((await created.json()) as InviteEntry).id;
@@ -379,6 +521,110 @@ test("IDN-18: a removed invite is absent", async () => {
   expect((await remove("a1", shortId)).status).toBe(404);
   expect((await remove("a1", keptId)).status).toBe(204);
   expect(opened(await records.list("invite"))).toEqual([]);
+});
+
+test("IDN-24: a read of an expired invite leaves the invite that takes its identifier", async () => {
+  const inviteId = id();
+  expect((await create("a1", { id: inviteId, expires_in: 60 })).status).toBe(201);
+  now = NOW + 60;
+
+  // The read of the expired record waits in the record store, while another request creates a new invite with the
+  // same identifier.
+  let release = (): void => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let first = true;
+  const pausing: RecordStore = {
+    async read(kind: string, recordId: string): Promise<Outcome<string>> {
+      const outcome = await records.read(kind, recordId);
+      if (first && recordId === inviteId) {
+        first = false;
+        await held;
+      }
+      return outcome;
+    },
+    write(kind: string, recordId: string, value: string): Promise<Outcome<void>> {
+      return records.write(kind, recordId, value);
+    },
+    remove(kind: string, recordId: string): Promise<Outcome<void>> {
+      return records.remove(kind, recordId);
+    },
+    list(kind: string): Promise<Outcome<string[]>> {
+      return records.list(kind);
+    },
+  };
+  const reading = openInviteStore(pausing, clock).read(inviteId);
+
+  const created = await create("a1", { id: inviteId });
+  expect(created.status).toBe(201);
+  release();
+  // The read ends after the creation. What it gives is not the point: the expired record is gone in any case.
+  await reading;
+
+  // The read of the expired record removed the expired record only: the new invite is where it was created.
+  expect(await invitesOf("a1")).toEqual([
+    { id: inviteId, state: "open", expires_at: now + DEFAULT_EXPIRY_SECONDS, redeemer: null, acceptance: null },
+  ]);
+  expect(await recordOf(inviteId)).toEqual({
+    id: inviteId,
+    account: "a1",
+    keyHash: KEY_HASH,
+    state: "open",
+    expiresAt: now + DEFAULT_EXPIRY_SECONDS,
+    redeemer: null,
+    acceptance: null,
+  });
+  expect((await remove("a1", inviteId)).status).toBe(204);
+});
+
+test("IDN-42: the redeemer reads the decision", async () => {
+  const inviteId = id();
+  const url = `${INVITES_URL}/${inviteId}/redemption`;
+  const read = (account: string): Promise<Response> => tokenRequest("GET", url, account).then((request) => router.handle(request));
+  const absent = { title: "Not Found", status: 404, detail: "There is no such invite." };
+
+  // An open invite has no redemption: its creator and another account get the same 404 as for an invite that does not exist.
+  expect((await create("a1", { id: inviteId, key_hash: await hashOf(KEY) })).status).toBe(201);
+  expect(await problemOf(await read("a1"))).toEqual(absent);
+  expect(await problemOf(await read("a2"))).toEqual(absent);
+  expect(await problemOf(await read("a3"))).toEqual(absent);
+
+  // The account that redeemed the invite reads the creator, the state and the expiry, and nothing else.
+  const redeemed = await router.handle(await tokenRequest("POST", url, "a2", { key: KEY, acceptance: ACCEPTANCE }));
+  expect(redeemed.status).toBe(200);
+  const waiting = await read("a2");
+  expect(waiting.status).toBe(200);
+  expect(await waiting.json()).toEqual({ id: inviteId, account: "a1", state: "waiting", expires_at: NOW + DEFAULT_EXPIRY_SECONDS });
+
+  // The creator and every other account get 404. A request without a connection token and one without a proof of possession get 401.
+  expect(await problemOf(await read("a1"))).toEqual(absent);
+  expect(await problemOf(await read("a3"))).toEqual(absent);
+  expect((await router.handle(anonymous("GET", url))).status).toBe(401);
+  const token = await issuer.token({ sub: "a2", aud: "tukyr", scope: "tukyr", cnf: { jkt: member.thumbprint } });
+  expect((await router.handle(new Request(url, { method: "GET", headers: { authorization: `Bearer ${token}` } }))).status).toBe(401);
+
+  // After the decision the redeemer reads the new state.
+  const accepted = await router.handle(
+    await tokenRequest("PUT", `${INVITES_URL}/${inviteId}/decision`, "a1", { decision: "accepted" }),
+  );
+  expect(accepted.status).toBe(200);
+  const decided = await read("a2");
+  expect(decided.status).toBe(200);
+  expect(await decided.json()).toEqual({ id: inviteId, account: "a1", state: "accepted", expires_at: NOW + DEFAULT_EXPIRY_SECONDS });
+  expect(await problemOf(await read("a1"))).toEqual(absent);
+  expect(await problemOf(await read("a3"))).toEqual(absent);
+
+  // An unknown invite and an expired invite give the same answer to every account.
+  const unknown = await router.handle(await tokenRequest("GET", `${INVITES_URL}/${id()}/redemption`, "a2"));
+  const short = await create("a1", { expires_in: 60 });
+  expect(short.status).toBe(201);
+  const shortId = ((await short.json()) as InviteEntry).id;
+  now = NOW + 60;
+  const expired = await router.handle(await tokenRequest("GET", `${INVITES_URL}/${shortId}/redemption`, "a2"));
+  expect(unknown.status).toBe(404);
+  expect(expired.status).toBe(404);
+  expect(await expired.text()).toBe(await unknown.text());
 });
 
 test("IDN-39: a late redemption leaves time for the decision", async () => {
