@@ -293,6 +293,7 @@ Table 3: The refusals of the exchange
 | 403 | `Service not permitted` | The request has no `device_id` and no rule of the publish policy names the subject of the pair. |
 | 429 | `Too Many Requests` | The account of the pair exceeds `TOKEN_EXCHANGE_REQUESTS_PER_MINUTE` in one minute. |
 | 503 | `Issuer unavailable` | The keys of the listed issuer cannot be read. |
+| 500 | `Internal Server Error` | A store of the gateway cannot tell whether the account of the pair is revoked or whether the device is a client device of the account. The gateway mints no token. |
 
 ## 5. Requirements
 
@@ -402,6 +403,7 @@ Table 3: The refusals of the exchange
 - **GTW-81** The gateway must accept a registration token only at the path `POST /v1/devices`, with a valid proof of possession, and only for the `device_id` of its claim.
 - **GTW-82** The gateway must refuse a registration token at every route except `POST /v1/devices`.
 - **GTW-83** If `TOKEN_EXCHANGE_ISSUERS` is set and `OIDC_SCOPE` is `device_registration`, the gateway must refuse to start.
+- **GTW-84** The gateway must answer an exchange request with status 500 and the title `Internal Server Error`, and mint no token, if a store of the gateway cannot tell whether the account of the pair is revoked or whether the device is a client device of the account.
 
 ## 6. Verification
 
@@ -486,3 +488,4 @@ Table 3: The refusals of the exchange
 | GTW-81 | Make an exchange with `purpose` `device_registration` for `device_id` `d9`. Send a device registration for `d9` with the registration token and a valid proof of possession. Make sure that the gateway registers `d9`. Send a device registration for `d10` with the same token. Make sure that the answer has status 403. Send a device registration for `d9` without a `DPoP` header. Make sure that the answer has status 401. |
 | GTW-82 | Make an exchange with `purpose` `device_registration`. Send a publish request, a key package request and a device removal with the registration token and a valid proof of possession. Make sure that each answer has status 401. |
 | GTW-83 | Start the gateway with `TOKEN_EXCHANGE_ISSUERS` and `OIDC_SCOPE=device_registration`. Make sure that the gateway does not start and the output names the setting `OIDC_SCOPE`. |
+| GTW-84 | Make the record of the revocation of account `a1` unreadable and send a valid exchange request for `a1`. Make sure that the answer has status 500, the title `Internal Server Error` and no token. Repeat with an unreadable record of the device that the request names. Make sure that the answer has status 500 and the title `Internal Server Error`. |

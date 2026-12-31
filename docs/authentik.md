@@ -22,7 +22,7 @@ This guide includes:
 This guide does not include:
 
 - the installation of authentik and the flows of its users. The documentation of authentik has them.
-- the checks of the exchange. `docs/specs/gateway/gateway.md` has them: GTW-43 to GTW-83.
+- the checks of the exchange. `docs/specs/gateway/gateway.md` has them: GTW-43 to GTW-84.
 - the sign-in of the web app. `docs/specs/web-app/web-app.md` has it: WEB-7 to WEB-51.
 
 ## 2. What the gateway expects from the issuer
@@ -386,6 +386,7 @@ The gateway answers with a problem document whose `title` is the title of the ta
 | 403 | `Service not permitted` | No rule of `PUBLISH_POLICY` names the subject of the pair. |
 | 429 | `Too Many Requests` | The account sends more than `TOKEN_EXCHANGE_REQUESTS_PER_MINUTE` requests in one minute. |
 | 503 | `Issuer unavailable` | The gateway cannot read the metadata or the keys of the listed issuer. Check the network, the address and the certificate. |
+| 500 | `Internal Server Error` | A store of the gateway cannot tell whether the account of the pair is revoked or whether the device is a client device of the account. The gateway mints no token. |
 | 403 | — | A device registration at `POST /v1/devices` with a registration token whose `device_id` claim names another device. |
 
 The gateway does not start, and it names the setting, when `TOKEN_EXCHANGE_ISSUERS` is set without `PUBLIC_ORIGIN`, when `PUBLIC_ORIGIN` is a listed issuer, or when `OIDC_SCOPE` is `device_registration`.

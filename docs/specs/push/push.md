@@ -25,7 +25,7 @@ This specification does not include:
 - the moment at which the gateway sends a push notification. Messaging has it: MSG-37, MSG-38 and MSG-47.
 - the handshake and the frames of a session. Session has them: SES-1 to SES-45.
 - the key packages and the groups of a device. Groups has them: GRP-1 to GRP-35.
-- the credentials of the providers and the rules for logs. Gateway has them: GTW-1 to GTW-83.
+- the credentials of the providers and the rules for logs. Gateway has them: GTW-1 to GTW-84.
 - the display of a push notification in the web app. Web app has it: WEB-37 to WEB-41.
 - the delivery of a push notification by a provider. No specification includes it.
 
