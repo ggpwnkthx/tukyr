@@ -89,6 +89,8 @@
  * 6. The pending events are delivered where they can wait: after a `receipt`
  *    to the session that sent it, and after a `publish` or a `commit` to the
  *    open sessions of the members for which the frame wrote a pending event.
+ * 7. A commit that added or removed a member sends the pending changes of its
+ *    group, which name the new member, after its events.
  *
  * The frames of one session are handled one after the other, in the order in
  * which they arrived.
@@ -144,6 +146,7 @@ import { openConfirmationLog, openEventLog, type ConfirmationLog, type EventLog 
 import { createGroup, openGroupStore, type GroupStore } from "./groups/groups.ts";
 import { keyPackageRoutes, openKeyPackagePool, serviceKeyPackages, type KeyPackagePool } from "./groups/keypackages.ts";
 import { droppingMessageCopies } from "./groups/messages.ts";
+import { commitInvalidHandler, createGroupSync, syncingDevices, syncingRouter, type GroupSync } from "./groups/sync.ts";
 import { problem, readiness } from "./http/answers.ts";
 import { createRouter, type Handler, type Router } from "./http/router.ts";
 import { logEvent } from "./logger.ts";
@@ -346,6 +349,7 @@ interface SessionParts {
   table: FrameTable;
   stores: Stores;
   deliveryLimits: DeliveryLimits;
+  sync: GroupSync;
 }
 
 /** The live sessions of the gateway: what the server does with a socket. */
@@ -447,13 +451,14 @@ export async function startGateway(
   if (!opened.ok) return opened;
   const stores = opened.value;
 
-  const push = createPush(config, env, fetchFn, clock, lookup, stores);
+  const registry = trackOpenSessions(createSessionRegistry());
+  const revocations = guardedRevocations(stores.revocations, registry);
+  const sync = createGroupSync({ groups: stores.groups, records: stores.records, devices: stores.devices, pool: stores.pool, registry });
+
+  const push = createPush(config, env, fetchFn, clock, lookup, stores, sync);
   if (!push.ok) return push;
   const adapters = push.value.adapters;
   const cancelWaits = push.value.cancelWaits;
-
-  const registry = trackOpenSessions(createSessionRegistry());
-  const revocations = guardedRevocations(stores.revocations, registry);
 
   const keys = createIssuerKeys(config.oidcIssuer, fetchFn, clock, readiness, config.issuerKeysRefreshIntervalSeconds);
   const refreshed = await keys.refresh();
@@ -500,8 +505,8 @@ export async function startGateway(
     resendSeconds: config.eventResendSeconds,
   };
 
-  const table = createSessionFrames(config, clock, stores, publishStores, publisher);
-  const sessions = createSessionHost({ config, clock, secondMilliseconds, registry, table, stores, deliveryLimits });
+  const table = createSessionFrames(config, clock, stores, publishStores, publisher, sync);
+  const sessions = createSessionHost({ config, clock, secondMilliseconds, registry, table, stores, deliveryLimits, sync });
 
   // The routes. The router that the server calls builds the request that
   // the modules see with the public origin.
@@ -515,7 +520,7 @@ export async function startGateway(
     },
   };
   const signinKeys = await crypto.subtle.generateKey(SIGNIN_KEY_ALGORITHM, false, ["sign", "verify"]);
-  registerRoutes(router, {
+  registerRoutes(syncingRouter(router, sync), {
     config,
     clock,
     fetchFn,
@@ -698,6 +703,11 @@ function guardedRevocations(store: RevocationStore, registry: SessionRegistry): 
  * between two attempts end when the gateway stops, so that a push
  * notification that is on its way holds no run of the periodic work.
  *
+ * The retries remove a device whose provider does not know its token any
+ * more, and they do it through a store that sends the pending changes of the
+ * groups after a removal, so that the members of its groups learn that the
+ * device is gone.
+ *
  * A configuration whose adapter list names `webpush` needs the VAPID
  * settings. When the operator set `PUSH_ADAPTERS` and the settings are
  * absent, the start fails and names the settings that are missing. When the
@@ -711,6 +721,7 @@ function createPush(
   clock: Clock,
   lookup: DnsLookup,
   stores: Stores,
+  sync: GroupSync,
 ): Outcome<Push> {
   const adapters = new Map<string, PushSender>();
   const waits = new Set<Deadline>();
@@ -756,7 +767,7 @@ function createPush(
     withRetries(
       createWebPushAdapter(config, fetchFn, clock, lookup),
       sleep,
-      { devices: stores.devices, records: stores.dropping },
+      { devices: syncingDevices(stores.devices, sync), records: stores.dropping },
       config.pushRetryDelaysSeconds,
     ),
   );
@@ -835,7 +846,11 @@ function registerRoutes(router: Router, parts: RouteParts): void {
  * `src/messaging/publish.ts`, and never `publishHandler` of
  * `src/groups/messages.ts` beside it. The handler of a `commit` frame gets
  * the record store, so that the pending events of the commit and of its
- * welcomes are written.
+ * welcomes are written. The handler of a `commit_invalid` frame marks the
+ * group of the frame as broken, if the member of the session is a member of
+ * the group. `sync` sends the pending changes of the groups, which
+ * `syncingRouter` wires to the routes that change the devices and the key
+ * packages.
  */
 function createSessionFrames(
   config: Config,
@@ -843,10 +858,12 @@ function createSessionFrames(
   stores: Stores,
   publishStores: PublishStores,
   publisher: (message: MessageRecord) => Promise<void>,
+  sync: GroupSync,
 ): FrameTable {
   const table = createFrameTable();
   table.set("create_group", (session: Session, frame: object) => createGroup(stores.groups, config.publishPolicy, session, frame));
   table.set("commit", commitHandler(stores.groups, stores.pool, stores.eventLog, stores.records));
+  table.set("commit_invalid", commitInvalidHandler(stores.groups));
   table.set("publish", publishFrameHandler(publishStores, publisher));
   table.set("receipt", receiptHandler(stores.dropping, stores.confirmations, clock));
   return table;
@@ -860,7 +877,7 @@ function createSessionFrames(
  * read and the timers of a session.
  */
 function createSessionHost(parts: SessionParts): SessionHost {
-  const { config, clock, secondMilliseconds, registry, table, stores, deliveryLimits } = parts;
+  const { config, clock, secondMilliseconds, registry, table, stores, deliveryLimits, sync } = parts;
   const limits = sessionLimitsOf(config);
   const live = new Map<Session, LiveSession>();
   const openSessions = new Set<Session>();
@@ -957,6 +974,7 @@ function createSessionHost(parts: SessionParts): SessionHost {
       openSessions.add(session);
       record.heartbeat = startHeartbeat(session, clock, config);
       await deliver(session);
+      await sync.sendPendingTo(session);
       return;
     }
 
@@ -977,6 +995,7 @@ function createSessionHost(parts: SessionParts): SessionHost {
     // A publish or a commit writes pending events for the members of its group, and for a removed member
     // for the group as it was before the commit.
     if (type === "publish" || type === "commit") await deliverTouched();
+    if (type === "commit") await sync.afterCommit(frame.value.fields, answer.value);
   }
 
   /** Handles the messages of a session one after the other, in the order in which they arrived. */

@@ -51,11 +51,17 @@
  *
  * `groupSyncFrame` builds the frame that tells a member the pending changes of
  * its group. The frame has the keys `group_id`, `epoch`, `additions` and
- * `removals`: an addition is the device identifier of a pending member, and a
- * removal is the leaf of a pending removal, which is the name under which the
- * record of the group holds the member. The frame carries no key package: a
- * member takes the key package of a pending member from the directory of its
- * account.
+ * `removals`, and it carries no key package: a member takes the key package of
+ * a pending member from the directory of its account.
+ *
+ * An addition is an object with the keys `account` and `device_id`, as section
+ * 4.7 of the specification of groups says. A caller that passes the device
+ * identifier of a pending member as a text gets that text in the frame, which
+ * is the shape this function had at first. A removal is the leaf of a pending
+ * removal. The specification names the number of a leaf, and the gateway holds
+ * no ratchet tree: it knows a leaf by the name under which the record of the
+ * group holds the member, the device identifier of a client device or
+ * `service:<account>` for a service, and that name is what the frame carries.
  */
 
 import { failure, success, type Outcome } from "../result.ts";
@@ -169,16 +175,35 @@ export function openConfirmationLog(records: RecordStore): ConfirmationLog {
   };
 }
 
+/** A pending member of a group in a `group_sync` frame: its account and its device identifier. */
+export interface SyncAddition {
+  account: string;
+  device_id: string;
+}
+
 /**
  * Builds the `group_sync` frame of a group.
  *
- * The frame carries the identifier of the group, its epoch, the device
- * identifiers of the pending members in `additions` and the leaves of the
- * pending removals in `removals`. It carries no key package, and the lists
- * are copies of the arguments.
+ * The frame carries the identifier of the group, its epoch, the pending
+ * members in `additions` and the leaves of the pending removals in `removals`.
+ * An addition is an object with the keys `account` and `device_id`, or the
+ * device identifier of the pending member when the caller passes a text. It
+ * carries no key package, and the lists are copies of the arguments: an object
+ * of the additions is copied as well, so that a later change of an argument
+ * does not change the frame.
  */
-export function groupSyncFrame(record: GroupRecord, additions: string[], removals: string[]): object {
-  return { type: "group_sync", group_id: record.id, epoch: record.epoch, additions: [...additions], removals: [...removals] };
+export function groupSyncFrame(
+  record: GroupRecord,
+  additions: readonly (string | SyncAddition)[],
+  removals: readonly string[],
+): object {
+  return {
+    type: "group_sync",
+    group_id: record.id,
+    epoch: record.epoch,
+    additions: additions.map((addition) => (typeof addition === "string" ? addition : { account: addition.account, device_id: addition.device_id })),
+    removals: [...removals],
+  };
 }
 
 /** Writes the event that takes the next number of its group. */
