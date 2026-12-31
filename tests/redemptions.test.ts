@@ -1,0 +1,499 @@
+/**
+ * The redemption of an invite and the decision about it: the redemption key,
+ * two redemptions at the same moment, an unknown and an expired invite, the
+ * own account, the rate limit, the grants of the redemption and of the
+ * decision, and a declined redemption.
+ */
+
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createBoundTokenCheck } from "../src/auth/bound.ts";
+import { createIssuerKeys, type IssuerKeys } from "../src/auth/issuer.ts";
+import { createTokenCheck, type TokenCheck } from "../src/auth/tokens.ts";
+import type { Clock } from "../src/clock.ts";
+import { loadConfig, type Config } from "../src/config.ts";
+import { createRouter, type Router } from "../src/http/router.ts";
+import { inviteRoutes, openInviteStore, type InviteStore } from "../src/invites/invites.ts";
+import { redemptionRoutes } from "../src/invites/redemptions.ts";
+import { openGrantStore, type GrantStore } from "../src/messaging/grants.ts";
+import { failure, type Outcome } from "../src/result.ts";
+import { openRecordStore, type RecordStore } from "../src/store/records.ts";
+import { createTestEnv, TEST_DATA_KEY, type TestEnv } from "./fixtures/env.ts";
+import { createTestIssuer, type TestIssuer } from "./fixtures/issuer.ts";
+import { createMemberKey, type MemberKey } from "./fixtures/member.ts";
+
+/** The time of the start of the tests, in seconds. */
+const NOW = 1_700_000_000;
+
+const ORIGIN = "https://gateway.test";
+const INVITES_URL = `${ORIGIN}/v1/invites`;
+
+/** The expiry of an invite whose request names none: 7 days. */
+const DEFAULT_EXPIRY_SECONDS = 604800;
+
+/** The text of the acceptance of the tests. */
+const ACCEPTANCE = "YWNjZXB0YW5jZQ";
+
+/**
+ * A redemption key and its hash, computed outside the gateway.
+ *
+ * The key is the base64url of the 32 bytes `tukyr fixed redemption key vector 01`. The hash is the base64url of the SHA-256 hash of the UTF-8 bytes of the text of the key.
+ */
+const FIXED_KEY = "dHVreXIgZml4ZWQgcmVkZW1wdGlvbiBrZXkgdmVjdG8";
+const FIXED_KEY_HASH = "3JWkQfk6LxlzExZNoaZk_645eBxGUVo5677kIuGe1bs";
+
+/** An invite of a test: its identifier and its redemption key. */
+interface Invite {
+  id: string;
+  key: string;
+}
+
+/** The choices of a request that creates an invite. */
+interface InviteOptions {
+  key?: string;
+  keyHash?: string;
+  expiresIn?: number;
+}
+
+/** An entry of the answer of the list of the invites of an account. */
+interface InviteEntry {
+  id: string;
+  state: string;
+  expires_at: number;
+  redeemer: string | null;
+  acceptance: string | null;
+}
+
+let now: number;
+let clock: Clock;
+let issuer: TestIssuer;
+let environment: TestEnv;
+let config: Config;
+let keys: IssuerKeys;
+let check: TokenCheck;
+let member: MemberKey;
+let identifiers: number;
+let directory: string;
+let dataDir: string;
+let dataKey: CryptoKey;
+let records: RecordStore;
+let invites: InviteStore;
+let grants: GrantStore;
+let router: Router;
+
+beforeEach(async () => {
+  now = NOW;
+  clock = { now: () => now };
+  issuer = await createTestIssuer(clock);
+  environment = createTestEnv({ OIDC_ISSUER: issuer.url });
+  const loaded = loadConfig(environment.env);
+  if (loaded.kind !== "success") throw new Error("The environment of the test is not valid.");
+  config = loaded.value;
+  keys = createIssuerKeys(issuer.url, fetch, clock, { alive: true, ready: false, issuerReadable: false });
+  expect((await keys.refresh()).ok).toBe(true);
+  check = createTokenCheck(config, keys, clock);
+  member = await createMemberKey();
+
+  identifiers = 0;
+  directory = mkdtempSync(join(tmpdir(), "tukyr-redemptions-"));
+  dataDir = join(directory, "data");
+  dataKey = await crypto.subtle.importKey("raw", Buffer.from(TEST_DATA_KEY, "base64url"), { name: "AES-GCM" }, false, [
+    "encrypt",
+    "decrypt",
+  ]);
+  records = opened(await openRecordStore(dataDir, dataKey));
+  invites = openInviteStore(records, clock);
+  grants = openGrantStore(records);
+  router = routes(invites, grants);
+});
+
+afterEach(async () => {
+  await issuer.close();
+  environment.cleanup();
+  rmSync(directory, { recursive: true, force: true });
+});
+
+function opened<T>(outcome: Outcome<T>): T {
+  if (outcome.kind !== "success") throw new Error("The store of the test cannot be opened.");
+  return outcome.value;
+}
+
+/** A router with the routes of the invites and of the redemptions over the given stores. */
+function routes(inviteStore: InviteStore, grantStore: GrantStore): Router {
+  const built = createRouter();
+  // The routes take the check of the gateway: the token check that demands a proof of possession.
+  const bound = createBoundTokenCheck(check, clock);
+  inviteRoutes(built, inviteStore, bound, clock);
+  redemptionRoutes(built, inviteStore, grantStore, bound, clock);
+  return built;
+}
+
+/** The stores and the router of a gateway that starts again over the data directory of the test. */
+async function restarted(): Promise<{ invites: InviteStore; grants: GrantStore; router: Router }> {
+  const reopened = opened(await openRecordStore(dataDir, dataKey));
+  const inviteStore = openInviteStore(reopened, clock);
+  const grantStore = openGrantStore(reopened);
+  return { invites: inviteStore, grants: grantStore, router: routes(inviteStore, grantStore) };
+}
+
+/** A grant store whose write of a grant fails when the pair of accounts matches. */
+function failingGrants(inner: GrantStore, fails: (account: string, sender: string) => boolean): GrantStore {
+  return {
+    set(account: string, sender: string, state: string): Promise<Outcome<void>> {
+      if (fails(account, sender)) return Promise.resolve(failure("unwritable", "The grant cannot be written."));
+      return inner.set(account, sender, state);
+    },
+    get(account: string, sender: string): Promise<Outcome<string>> {
+      return inner.get(account, sender);
+    },
+    list(account: string): Promise<Outcome<string[]>> {
+      return inner.list(account);
+    },
+    remove(account: string, sender: string): Promise<Outcome<void>> {
+      return inner.remove(account, sender);
+    },
+  };
+}
+
+/** The base64url of 16 bytes: the identifier of an invite. The identifiers of a test grow with its calls. */
+function id(): string {
+  identifiers += 1;
+  return Buffer.alloc(16, identifiers).toString("base64url");
+}
+
+/** The identifier of an invite that no account created. */
+function unknownId(): string {
+  return Buffer.alloc(16, 200).toString("base64url");
+}
+
+/** The base64url of 32 random bytes: a redemption key. */
+function newKey(): string {
+  return Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
+}
+
+/** The base64url of the SHA-256 hash of the UTF-8 bytes of a text. */
+async function hashOf(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Buffer.from(digest).toString("base64url");
+}
+
+/** The last character of a key with a bit that the base64url of 32 bytes does not use. */
+function nonCanonical(key: string): string {
+  const last = key.charCodeAt(key.length - 1);
+  return `${key.slice(0, -1)}${String.fromCharCode(last % 4 === 0 ? last + 1 : last - 1)}`;
+}
+
+/** A request that carries the connection token of an account and a valid proof of possession. */
+async function tokenRequest(method: string, url: string, account: string, payload?: unknown): Promise<Request> {
+  const token = await issuer.token({ sub: account, aud: "tukyr", scope: "tukyr", cnf: { jkt: member.thumbprint } });
+  const proof = await member.proof({ method, url, token }, clock);
+  return new Request(url, {
+    method,
+    headers: { authorization: `Bearer ${token}`, dpop: proof },
+    ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
+  });
+}
+
+/** A request without a connection token. */
+function anonymous(method: string, url: string, payload?: unknown): Request {
+  return new Request(url, { method, ...(payload === undefined ? {} : { body: JSON.stringify(payload) }) });
+}
+
+/** Creates an invite of an account through the routes and gives its identifier and its redemption key. */
+async function createInvite(account: string, options: InviteOptions = {}): Promise<Invite> {
+  const key = options.key ?? newKey();
+  const inviteId = id();
+  const payload = {
+    id: inviteId,
+    key_hash: options.keyHash ?? (await hashOf(key)),
+    ...(options.expiresIn === undefined ? {} : { expires_in: options.expiresIn }),
+  };
+  const answer = await router.handle(await tokenRequest("POST", INVITES_URL, account, payload));
+  expect(answer.status).toBe(201);
+  return { id: inviteId, key };
+}
+
+/** The answer of a request that redeems an invite. */
+function redeem(invite: Invite, account: string, payload?: unknown): Promise<Response> {
+  const url = `${INVITES_URL}/${invite.id}/redemption`;
+  const body = payload ?? { key: invite.key, acceptance: ACCEPTANCE };
+  return tokenRequest("POST", url, account, body).then((request) => router.handle(request));
+}
+
+/** The answer of a request that decides about the redemption of an invite. */
+function decide(inviteId: string, account: string, decision: unknown = "accepted"): Promise<Response> {
+  const url = `${INVITES_URL}/${inviteId}/decision`;
+  return tokenRequest("PUT", url, account, { decision }).then((request) => router.handle(request));
+}
+
+/** The entry of an invite in the answer of the list of the invites of its account. */
+async function inviteOf(account: string, inviteId: string): Promise<InviteEntry | undefined> {
+  const answer = await router.handle(await tokenRequest("GET", INVITES_URL, account));
+  expect(answer.status).toBe(200);
+  return ((await answer.json()) as InviteEntry[]).find((entry) => entry.id === inviteId);
+}
+
+/** The state of a grant in a store, or `null` if the store holds no grant for the sender. */
+async function stateOf(source: GrantStore, account: string, sender: string): Promise<string | null> {
+  const outcome = await source.get(account, sender);
+  if (outcome.kind === "failure" && outcome.reason === "not_found") return null;
+  if (outcome.kind !== "success") throw new Error("The grant store does not answer.");
+  return outcome.value;
+}
+
+/** The title, the status and the detail of the problem document of an answer. */
+async function problemOf(response: Response): Promise<{ title: string; status: number; detail: string }> {
+  const document = (await response.json()) as { title: string; status: number; detail: string };
+  return { title: document.title, status: document.status, detail: document.detail };
+}
+
+test("IDN-22: a wrong redemption key gets 403", async () => {
+  const invite = await createInvite("a1");
+  const wrong = await redeem(invite, "a2", { key: newKey(), acceptance: ACCEPTANCE });
+  expect(wrong.status).toBe(403);
+  expect(await problemOf(wrong)).toEqual({ title: "Forbidden", status: 403, detail: "The redemption key is not valid." });
+
+  // A key of another form is a wrong key: with padding, too short, too long, not base64url, empty or not canonical.
+  for (const key of [`${invite.key}=`, invite.key.slice(1), `${invite.key}A`, "not base64url!", "", nonCanonical(invite.key)]) {
+    const answer = await redeem(invite, "a2", { key, acceptance: ACCEPTANCE });
+    expect(answer.status).toBe(403);
+  }
+
+  // The wrong keys left the invite open and wrote no grant.
+  expect(await inviteOf("a1", invite.id)).toEqual({
+    id: invite.id,
+    state: "open",
+    expires_at: NOW + DEFAULT_EXPIRY_SECONDS,
+    redeemer: null,
+    acceptance: null,
+  });
+  expect(await stateOf(grants, "a2", "a1")).toBeNull();
+  expect(await stateOf(grants, "a1", "a2")).toBeNull();
+
+  // The right key redeems the invite.
+  const right = await redeem(invite, "a2");
+  expect(right.status).toBe(200);
+  expect(await inviteOf("a1", invite.id)).toMatchObject({ state: "waiting", redeemer: "a2", acceptance: ACCEPTANCE });
+});
+
+test("IDN-23: two redemptions at the same moment give one success", async () => {
+  const invite = await createInvite("a1");
+  const [first, second] = await Promise.all([redeem(invite, "a2"), redeem(invite, "a3")]);
+  expect([first.status, second.status].sort()).toEqual([200, 409]);
+
+  // The account that lost gets the problem of an invite that is used.
+  const loser = first.status === 200 ? second : first;
+  expect(await problemOf(loser)).toEqual({ title: "Conflict", status: 409, detail: "The invite is used." });
+  const winner = first.status === 200 ? "a2" : "a3";
+  const other = first.status === 200 ? "a3" : "a2";
+  expect(await inviteOf("a1", invite.id)).toEqual({
+    id: invite.id,
+    state: "waiting",
+    expires_at: NOW + DEFAULT_EXPIRY_SECONDS,
+    redeemer: winner,
+    acceptance: ACCEPTANCE,
+  });
+
+  // Only the account that redeemed the invite has a grant for the creator.
+  expect(await stateOf(grants, winner, "a1")).toBe("granted");
+  expect(await stateOf(grants, other, "a1")).toBeNull();
+  expect(await stateOf(grants, "a1", winner)).toBeNull();
+  expect(await stateOf(grants, "a1", other)).toBeNull();
+
+  // A later redemption of the same invite is refused as well.
+  expect((await redeem(invite, other)).status).toBe(409);
+});
+
+test("IDN-24: an unknown and an expired invite get the same answer", async () => {
+  const unknown = await redeem({ id: unknownId(), key: newKey() }, "a2");
+  const expired = await createInvite("a1", { expiresIn: 60 });
+  const removed = await createInvite("a1");
+  expect((await router.handle(await tokenRequest("DELETE", `${INVITES_URL}/${removed.id}`, "a1"))).status).toBe(204);
+  now = NOW + 60;
+  const gone = await redeem(expired, "a2");
+  const erased = await redeem(removed, "a2");
+
+  expect(unknown.status).toBe(404);
+  expect(gone.status).toBe(404);
+  expect(erased.status).toBe(404);
+  const text = await unknown.text();
+  expect(await gone.text()).toBe(text);
+  expect(await erased.text()).toBe(text);
+  expect(JSON.parse(text)).toEqual({ type: "about:blank", title: "Not Found", status: 404, detail: "There is no such invite." });
+
+  // No redemption wrote a grant, and neither the expired invite nor the removed invite has a record.
+  expect(await stateOf(grants, "a2", "a1")).toBeNull();
+  expect(opened(await records.list("invite"))).toEqual([]);
+});
+
+test("IDN-25: an account cannot redeem its own invite", async () => {
+  const invite = await createInvite("a1");
+  const own = await redeem(invite, "a1");
+  expect(own.status).toBe(400);
+  expect(await problemOf(own)).toEqual({
+    title: "Invalid redemption",
+    status: 400,
+    detail: "The invite belongs to this account.",
+  });
+
+  // The invite stays open, and the creator has no decision to make about it.
+  expect(await inviteOf("a1", invite.id)).toMatchObject({ state: "open", redeemer: null, acceptance: null });
+  expect(await stateOf(grants, "a1", "a1")).toBeNull();
+  const undecided = await decide(invite.id, "a1", "declined");
+  expect(undecided.status).toBe(409);
+  expect(await problemOf(undecided)).toEqual({ title: "Conflict", status: 409, detail: "The invite waits for no decision." });
+
+  // A body that is not a redemption gets 400, a request without a connection token and one without a proof get 401.
+  for (const payload of [{ key: invite.key }, { key: invite.key, acceptance: ACCEPTANCE, account: "a1" }, { key: 1, acceptance: ACCEPTANCE }]) {
+    const answer = await redeem(invite, "a2", payload);
+    expect(answer.status).toBe(400);
+    expect(await problemOf(answer)).toEqual({
+      title: "Invalid redemption",
+      status: 400,
+      detail: "The body of the request is not a redemption.",
+    });
+  }
+  const url = `${INVITES_URL}/${invite.id}/redemption`;
+  const payload = { key: invite.key, acceptance: ACCEPTANCE };
+  expect((await router.handle(anonymous("POST", url, payload))).status).toBe(401);
+  const token = await issuer.token({ sub: "a2", aud: "tukyr", scope: "tukyr", cnf: { jkt: member.thumbprint } });
+  const unbound = new Request(url, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(payload) });
+  expect((await router.handle(unbound)).status).toBe(401);
+  expect(await inviteOf("a1", invite.id)).toMatchObject({ state: "open", redeemer: null, acceptance: null });
+});
+
+test("IDN-26: the eleventh redemption in a minute gets 429", async () => {
+  for (let count = 1; count <= 10; count += 1) {
+    const answer = await redeem({ id: unknownId(), key: newKey() }, "a2");
+    expect(answer.status).toBe(404);
+  }
+  const refused = await redeem({ id: unknownId(), key: newKey() }, "a2");
+  expect(refused.status).toBe(429);
+  expect(await problemOf(refused)).toEqual({
+    title: "Too Many Requests",
+    status: 429,
+    detail: "The account exceeds 10 redemptions per minute.",
+  });
+  expect(refused.headers.get("retry-after")).toBe("1");
+
+  // The limit is the limit of one account, and a refused request wrote no grant.
+  expect((await redeem({ id: unknownId(), key: newKey() }, "a3")).status).toBe(404);
+  expect(await stateOf(grants, "a2", "a1")).toBeNull();
+
+  // A minute later the account may redeem again.
+  now = NOW + 60;
+  expect((await redeem({ id: unknownId(), key: newKey() }, "a2")).status).toBe(404);
+  const invite = await createInvite("a1");
+  expect((await redeem(invite, "a2")).status).toBe(200);
+});
+
+test("IDN-29 IDN-30: the grants follow the redemption and the decision", async () => {
+  // The invite holds the fixed hash, and the redemption sends the fixed key whose text hashes to it.
+  const invite = await createInvite("a1", { key: FIXED_KEY, keyHash: FIXED_KEY_HASH });
+  // The same 32 bytes in a text that is not the canonical base64url are a wrong key.
+  const head = FIXED_KEY.slice(0, 42);
+  expect(Buffer.from(`${head}9`, "base64url").equals(Buffer.from(FIXED_KEY, "base64url"))).toBe(true);
+  expect((await redeem(invite, "a2", { key: `${head}9`, acceptance: ACCEPTANCE })).status).toBe(403);
+
+  const long = "a".repeat(4097);
+  const tooLong = await redeem(invite, "a2", { key: FIXED_KEY, acceptance: long });
+  expect(tooLong.status).toBe(400);
+  expect(await problemOf(tooLong)).toEqual({
+    title: "Invalid redemption",
+    status: 400,
+    detail: "The body of the request is not a redemption.",
+  });
+
+  const redeemed = await redeem(invite, "a2", { key: FIXED_KEY, acceptance: "a".repeat(4096) });
+  expect(redeemed.status).toBe(200);
+  const waiting: InviteEntry = {
+    id: invite.id,
+    state: "waiting",
+    expires_at: NOW + DEFAULT_EXPIRY_SECONDS,
+    redeemer: "a2",
+    acceptance: "a".repeat(4096),
+  };
+  expect(await redeemed.json()).toEqual(waiting);
+  expect(await inviteOf("a1", invite.id)).toEqual(waiting);
+
+  // The redemption gives the creator the grant of the redeemer, and the creator has no grant for the redeemer.
+  expect(await stateOf(grants, "a2", "a1")).toBe("granted");
+  expect(await stateOf(grants, "a1", "a2")).toBeNull();
+
+  // Only the creator decides, and the decision is `accepted` or `declined`.
+  expect((await decide(invite.id, "a3", "accepted")).status).toBe(404);
+  for (const decision of ["maybe", "", null, 1]) {
+    expect((await decide(invite.id, "a1", decision)).status).toBe(400);
+  }
+  expect(await stateOf(grants, "a1", "a2")).toBeNull();
+
+  const accepted = await decide(invite.id, "a1", "accepted");
+  expect(accepted.status).toBe(200);
+  expect(await accepted.json()).toEqual({ ...waiting, state: "accepted" });
+  expect(await stateOf(grants, "a1", "a2")).toBe("granted");
+  expect(await stateOf(grants, "a2", "a1")).toBe("granted");
+
+  // An invite that is decided waits for no decision and for no redemption.
+  const again = await decide(invite.id, "a1", "declined");
+  expect(again.status).toBe(409);
+  expect(await problemOf(again)).toEqual({ title: "Conflict", status: 409, detail: "The invite waits for no decision." });
+  const later = await redeem(invite, "a3");
+  expect(later.status).toBe(409);
+  expect(await problemOf(later)).toEqual({ title: "Conflict", status: 409, detail: "The invite is used." });
+
+  // A grant that cannot be written leaves the invite in its earlier state.
+  const other = await createInvite("a1");
+  const failing = routes(invites, failingGrants(grants, (account, sender) => account === "a2" && sender === "a1"));
+  const refused = await failing.handle(
+    await tokenRequest("POST", `${INVITES_URL}/${other.id}/redemption`, "a2", { key: other.key, acceptance: ACCEPTANCE }),
+  );
+  expect(refused.status).toBe(500);
+  expect(await inviteOf("a1", other.id)).toMatchObject({ state: "open", redeemer: null, acceptance: null });
+
+  const third = await createInvite("a1");
+  expect((await redeem(third, "a3")).status).toBe(200);
+  const undecided = routes(invites, failingGrants(grants, (account, sender) => account === "a1" && sender === "a3"));
+  const stuck = await undecided.handle(
+    await tokenRequest("PUT", `${INVITES_URL}/${third.id}/decision`, "a1", { decision: "accepted" }),
+  );
+  expect(stuck.status).toBe(500);
+  expect(await inviteOf("a1", third.id)).toMatchObject({ state: "waiting", redeemer: "a3" });
+  expect(await stateOf(grants, "a1", "a3")).toBeNull();
+  expect(await stateOf(grants, "a3", "a1")).toBe("granted");
+});
+
+test("IDN-31: a declined redemption leaves no grant", async () => {
+  const invite = await createInvite("a1");
+  expect((await redeem(invite, "a2")).status).toBe(200);
+  expect(await stateOf(grants, "a2", "a1")).toBe("granted");
+
+  // The record says that the redemption created the grant, so a gateway that starts again declines as the first one did.
+  const afterRestart = await restarted();
+  const declined = await afterRestart.router.handle(
+    await tokenRequest("PUT", `${INVITES_URL}/${invite.id}/decision`, "a1", { decision: "declined" }),
+  );
+  expect(declined.status).toBe(200);
+  expect(await declined.json()).toEqual({
+    id: invite.id,
+    state: "declined",
+    expires_at: NOW + DEFAULT_EXPIRY_SECONDS,
+    redeemer: "a2",
+    acceptance: ACCEPTANCE,
+  });
+  expect(await stateOf(afterRestart.grants, "a2", "a1")).toBeNull();
+  expect(await stateOf(afterRestart.grants, "a1", "a2")).toBeNull();
+  expect(await inviteOf("a1", invite.id)).toMatchObject({ state: "declined", redeemer: "a2" });
+  expect((await decide(invite.id, "a1", "declined")).status).toBe(409);
+
+  // A grant that the redeemer had before the redemption stays.
+  expect((await grants.set("a3", "a1", "replied")).ok).toBe(true);
+  const kept = await createInvite("a1");
+  expect((await redeem(kept, "a3")).status).toBe(200);
+  expect(await stateOf(grants, "a3", "a1")).toBe("granted");
+  expect((await decide(kept.id, "a1", "declined")).status).toBe(200);
+  expect(await stateOf(grants, "a3", "a1")).toBe("granted");
+  expect(await stateOf(grants, "a1", "a3")).toBeNull();
+  expect(await inviteOf("a1", kept.id)).toMatchObject({ state: "declined", redeemer: "a3" });
+});
