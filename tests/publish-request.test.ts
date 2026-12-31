@@ -11,6 +11,7 @@ import { loadConfig } from "../src/config.ts";
 import { openGroupStore, type GroupStore } from "../src/groups/groups.ts";
 import { openKeyPackagePool, type KeyPackagePool } from "../src/groups/keypackages.ts";
 import { createRouter, type Router } from "../src/http/router.ts";
+import { openGrantStore, type GrantStore } from "../src/messaging/grants.ts";
 import { pendingEventsOf, type PendingEvent } from "../src/messaging/queue.ts";
 import {
   checkPublishRequest,
@@ -62,6 +63,7 @@ let directory: string;
 let records: RecordStore;
 let devices: DeviceStore;
 let groups: GroupStore;
+let grants: GrantStore;
 let topics: TopicStore;
 let pool: KeyPackagePool;
 let revocations: RevocationStore;
@@ -93,6 +95,7 @@ beforeEach(async () => {
   records = value(await openRecordStore(join(directory, "data"), dataKey));
   devices = value(await openDeviceStore(records, dataKey));
   groups = openGroupStore(records);
+  grants = openGrantStore(records);
   topics = openTopicStore(records);
   pool = openKeyPackagePool(records);
   revocations = value(await openRevocationStore(records));
@@ -190,6 +193,7 @@ function gateway(policy: string = RULE, store: RevocationStore = revocations): R
     records,
     topics,
     revocations: store,
+    grants,
     clock,
     maxChars: MAX_CHARS,
   });

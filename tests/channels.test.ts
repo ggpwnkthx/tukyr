@@ -11,9 +11,16 @@ import { markGroupBroken, openGroupStore, type GroupRecord, type GroupStore } fr
 import { openKeyPackagePool, type KeyPackagePool } from "../src/groups/keypackages.ts";
 import { createRouter, type Router } from "../src/http/router.ts";
 import { openGrantStore, type GrantStore } from "../src/messaging/grants.ts";
-import { checkChannel, markReplied, publishRequestRoutes, type PublishRequest } from "../src/messaging/publish.ts";
+import {
+  acceptPublishRequest,
+  checkChannel,
+  markReplied,
+  publishRequestRoutes,
+  type PublishRequest,
+  type PublishStores,
+} from "../src/messaging/publish.ts";
 import { openTopicStore, type TopicStore } from "../src/messaging/topics.ts";
-import type { Outcome } from "../src/result.ts";
+import { failure, success, type Outcome } from "../src/result.ts";
 import { openDeviceStore, type DeviceStore } from "../src/store/devices.ts";
 import { openRecordStore, type RecordStore } from "../src/store/records.ts";
 import { openRevocationStore, type RevocationStore } from "../src/store/revocations.ts";
@@ -61,8 +68,8 @@ const SERVICE_GROUP = Buffer.alloc(32, 4).toString("base64url");
 /** The identifier of the service group of the account `a9` and the service `p1`, which holds `service:p1`. */
 const SERVICE_GROUP_A9 = Buffer.alloc(32, 5).toString("base64url");
 
-/** The accounts of the tests: `a9` has no device. */
-const ACCOUNTS = ["a1", "a2", "a9"];
+/** The accounts of the tests: `a9` has no device, and `a3` and `a4` are accounts of grants only. */
+const ACCOUNTS = ["a1", "a2", "a3", "a4", "a9"];
 
 /** The kinds of the records that a message writes. */
 const MESSAGE_RECORDS = ["pending-event", "message", "group-event", "topic-sequence"];
@@ -180,11 +187,12 @@ function policyOf(rules: string): PublishPolicy {
 }
 
 /**
- * A router with the route of the publish request and the given rules of the
- * publish policy. The check of the connection token demands a proof of
- * possession, as the check of the gateway does.
+ * A router with the route of the publish request, the given rules of the
+ * publish policy and the given store of the revocations. The check of the
+ * connection token demands a proof of possession, as the check of the gateway
+ * does.
  */
-function gateway(rules: string = RULES, withGrants = true): Router {
+function gateway(rules: string = RULES, store: RevocationStore = revocations): Router {
   const environment = createTestEnv({ OIDC_ISSUER: issuer.url, PUBLISH_POLICY: rules });
   environments.push(environment);
   const loaded = loadConfig(environment.env);
@@ -198,12 +206,17 @@ function gateway(rules: string = RULES, withGrants = true): Router {
     groups,
     records,
     topics,
-    revocations,
-    ...(withGrants ? { grants } : {}),
+    revocations: store,
+    grants,
     clock,
     maxChars: MAX_CHARS,
   });
   return router;
+}
+
+/** The stores that `acceptPublishRequest` reads in the tests. */
+function stores(): PublishStores {
+  return { policy, devices, groups, records, topics, revocations, grants, clock, maxChars: MAX_CHARS };
 }
 
 /** A request that carries the connection token of an account and a valid proof of possession. */
@@ -311,17 +324,27 @@ test("MSG-8 MSG-9: a service and a device message use their channel", async () =
   const router = gateway();
   expect(await recordsOf()).toEqual([]);
 
-  // A service sends only on the channel `service`.
+  // A service sends only on the channel `service`: a rule permits the service, and the channel is refused.
   for (const channel of ["device", "conversation"]) {
     const answer = await publish(router, service, "p1", publishBody("a1", channel));
-    expect(answer.status).toBe(400);
+    expect(answer.status).toBe(403);
     expect(await problemOf(answer)).toEqual({
       type: "about:blank",
-      title: "Invalid request",
-      status: 400,
+      title: "Forbidden",
+      status: 403,
       detail: "A service sends only on the channel service.",
     });
   }
+  // Without a rule the check of the policy answers first, and the status is 403 as well.
+  const withoutRule = await publish(gateway(NO_RULES), service, "p1", publishBody("a1", "device"));
+  expect(withoutRule.status).toBe(403);
+  expect(((await problemOf(withoutRule)) as { detail: string }).detail).toBe("No rule permits this service, account and topic.");
+  expect(await checkChannel(requestOf("a1", "device"), "service:p1", grants, policy, groups, devices)).toEqual({
+    ok: false,
+    kind: "failure",
+    reason: "forbidden",
+    message: "A service sends only on the channel service.",
+  });
   expect(await recordsOf()).toEqual([]);
   expect(await statusOf(router, service, "p1", publishBody("a1", "service"))).toBe(202);
   const written = await recordsOf();
@@ -392,10 +415,6 @@ test("MSG-10: a conversation message needs a grant", async () => {
   // A grant in the state `replied` permits a message as well.
   expect((await grants.set("a2", "a1", "replied")).ok).toBe(true);
   expect(await statusOf(router, first, "a1", body)).toBe(202);
-
-  // A wiring without a grant store cannot tell whether a grant exists: the message gets 500.
-  expect(await statusOf(gateway(RULES, false), first, "a1", body)).toBe(500);
-  expect(await statusOf(gateway(RULES, false), first, "a1", publishBody("a1", "device"))).toBe(202);
 });
 
 test("MSG-11 MSG-12: the group and the member are checked", async () => {
@@ -475,28 +494,30 @@ test("MSG-16: an accepted message sets the grant to replied", async () => {
   // The message of the account `a1` to the account `a2` is accepted, and the grant of `a1` in the store of `a2` is `replied`.
   expect(await statusOf(router, first, "a1", body)).toBe(202);
   expect(await stateOf("a2", "a1")).toBe("replied");
-  expect(await grantsOf()).toEqual(["a2/a1=replied", "a2/a3=granted"]);
+  expect(await stateOf("a1", "a2")).toBe("replied");
+  expect(await grantsOf()).toEqual(["a1/a2=replied", "a2/a1=replied", "a2/a3=granted"]);
 
   // A message to the own account and a message to a service change no grant, and a message of a service creates none.
   expect(await statusOf(router, first, "a1", publishBody("a1", "device"))).toBe(202);
   expect(await statusOf(router, first, "a1", publishBody("p1", "service"))).toBe(202);
   expect(await statusOf(router, service, "p1", publishBody("a1", "service"))).toBe(202);
-  expect(await grantsOf()).toEqual(["a2/a1=replied", "a2/a3=granted"]);
+  expect(await grantsOf()).toEqual(["a1/a2=replied", "a2/a1=replied", "a2/a3=granted"]);
 
-  // The grant of another account and a grant that the recipient removed are not changed by the acceptance of a message.
-  expect((await grants.set("a2", "a1", "granted")).ok).toBe(true);
+  // A revoked grant is not changed by the acceptance of a message, and a grant that the recipient removed is not created again.
+  expect((await grants.set("a1", "a2", "revoked")).ok).toBe(true);
   expect((await grants.remove("a2", "a1")).ok).toBe(true);
   expect((await grants.set("a2", "a1", "revoked")).ok).toBe(true);
   expect(await statusOf(router, first, "a1", body)).toBe(403);
-  expect(await stateOf("a2", "a1")).toBe("revoked");
+  expect(await grantsOf()).toEqual(["a1/a2=revoked", "a2/a1=revoked", "a2/a3=granted"]);
 
-  // `markReplied` creates no grant and takes no permission away.
+  // `markReplied` creates no grant for the sender in the store of the recipient, and takes no permission away.
   expect((await markReplied(grants, "a2", "a4")).ok).toBe(true);
   expect((await markReplied(grants, "a2", "a3")).ok).toBe(true);
   expect((await markReplied(grants, "a2", "a1")).ok).toBe(true);
   expect((await markReplied(grants, "a2", "service:p1")).ok).toBe(true);
   expect((await markReplied(grants, "a1", "a1/d1")).ok).toBe(true);
-  expect(await grantsOf()).toEqual(["a2/a1=revoked", "a2/a3=replied"]);
+  expect(await stateOf("a2", "a4")).toBeNull();
+  expect(await grantsOf()).toEqual(["a1/a2=revoked", "a2/a1=revoked", "a2/a3=replied", "a3/a2=replied", "a4/a2=replied"]);
 });
 
 test("MSG-45: a reply to a service needs a rule or a grant", async () => {
@@ -540,4 +561,116 @@ test("MSG-45: a reply to a service needs a rule or a grant", async () => {
   // The grant of another account for the service permits nothing.
   expect((await grants.set("a2", "p1", "granted")).ok).toBe(true);
   expect(await statusOf(gateway(NO_RULES), third, "a2", body)).toBe(409);
+});
+
+test("an account can answer an account that wrote to it", async () => {
+  const router = gateway();
+  const toA2 = publishBody("a2", "conversation");
+  const toA1 = publishBody("a1", "conversation");
+  expect((await grants.set("a2", "a1", "granted")).ok).toBe(true);
+
+  // A rejected message opens no way back: the device `d2` is not a member of the group of the conversation.
+  expect(await statusOf(router, second, "a1", toA2)).toBe(403);
+  expect(await grantsOf()).toEqual(["a2/a1=granted"]);
+
+  // The account `a1` writes to the account `a2` with its grant: the grant of `a1` in the store of `a2` is `replied`,
+  // and the grant of `a2` in the store of `a1` is `replied` as well, although `a1` holds no other grant.
+  expect(await statusOf(router, first, "a1", toA2)).toBe(202);
+  expect(await grantsOf()).toEqual(["a1/a2=replied", "a2/a1=replied"]);
+
+  // The account `a2` answers without any other grant.
+  expect(await statusOf(router, third, "a2", toA1)).toBe(202);
+  expect(await grantsOf()).toEqual(["a1/a2=replied", "a2/a1=replied"]);
+
+  // The account `a1` revokes the grant of `a2`: the answer of `a2` is refused, and a message of `a1` does not change the revocation.
+  expect((await grants.set("a1", "a2", "revoked")).ok).toBe(true);
+  expect(await statusOf(router, third, "a2", toA1)).toBe(403);
+  expect(await statusOf(router, first, "a1", toA2)).toBe(202);
+  expect(await grantsOf()).toEqual(["a1/a2=revoked", "a2/a1=replied"]);
+  expect(await statusOf(router, third, "a2", toA1)).toBe(403);
+
+  // A service gets no way back: the message of the service `p1` to the account `a1` creates no grant.
+  expect(await statusOf(router, service, "p1", publishBody("a1", "service"))).toBe(202);
+  expect(await grantsOf()).toEqual(["a1/a2=revoked", "a2/a1=replied"]);
+});
+
+test("a sender that leaves the group before the acceptance gets 403", async () => {
+  const request = requestOf("a2", "conversation");
+  const notMember = { ok: false, kind: "failure", reason: "forbidden", message: "The sender is not a member of the group." } as const;
+  expect((await grants.set("a2", "a1", "granted")).ok).toBe(true);
+
+  // The check of the channel reads the group before the messages of the group take their turn, and the device `d1` is a member.
+  expect(value(await checkChannel(request, "a1/d1", grants, policy, groups, devices))).toBe(CONVERSATION_GROUP);
+
+  // A commit removes the device `d1` from the group before the acceptance.
+  const group = value(await groups.read(CONVERSATION_GROUP));
+  expect((await groups.save({ ...group, members: ["d3"] })).ok).toBe(true);
+
+  // The acceptance reads the group again inside the turn: the sender is no member, and nothing is written.
+  expect(await acceptPublishRequest(request, "d1", "a1", stores())).toEqual(notMember);
+  expect(await recordsOf()).toEqual([]);
+  expect(await grantsOf()).toEqual(["a2/a1=granted"]);
+
+  // The device `d2` of the account `a1` was no member of the group before the commit either.
+  expect(await acceptPublishRequest(request, "d2", "a1", stores())).toEqual(notMember);
+  expect(await recordsOf()).toEqual([]);
+  expect(await grantsOf()).toEqual(["a2/a1=granted"]);
+
+  // The member `d3` of the group is accepted, and the one pending event of the message is in its queue.
+  const accepted = await acceptPublishRequest(requestOf("a1", "conversation"), "d3", "a2", stores());
+  expect(accepted.ok).toBe(true);
+  expect(await recordsOf()).toHaveLength(4);
+});
+
+test("GTW-30: a revoked recipient without a device gets 403", async () => {
+  const router = gateway();
+  expect((await revocations.add("a9")).ok).toBe(true);
+  expect((await revocations.add("a2")).ok).toBe(true);
+
+  // The account `a9` has no device and its group holds the service `p1`: the revocation is answered before the device is looked for.
+  const answer = await publish(router, service, "p1", publishBody("a9", "service"));
+  expect(answer.status).toBe(403);
+  expect(await problemOf(answer)).toEqual({
+    type: "about:blank",
+    title: "Forbidden",
+    status: 403,
+    detail: "The account of the recipient is revoked.",
+  });
+  expect(await checkChannel(requestOf("a9", "service"), "service:p1", grants, policy, groups, devices, revocations)).toEqual({
+    ok: false,
+    kind: "failure",
+    reason: "revoked",
+    message: "The account of the recipient is revoked.",
+  });
+
+  // The device of the account `a2` is removed, and the grant of `a1` is set: the revocation is answered before the device.
+  expect((await grants.set("a2", "a1", "granted")).ok).toBe(true);
+  expect((await devices.remove("a2/d3")).ok).toBe(true);
+  const revoked = await publish(router, first, "a1", publishBody("a2", "conversation"));
+  expect(revoked.status).toBe(403);
+  expect(((await problemOf(revoked)) as { detail: string }).detail).toBe("The account of the recipient is revoked.");
+  expect(await recordsOf()).toEqual([]);
+  expect(await grantsOf()).toEqual(["a2/a1=granted"]);
+
+  // A store that cannot tell whether the recipient is revoked accepts nothing.
+  const unreadable: RevocationStore = {
+    add: async () => success(undefined),
+    remove: async () => success(undefined),
+    isRevoked: async () => failure("unreadable", "The revocation of the account cannot be read."),
+  };
+  expect(await statusOf(gateway(RULES, unreadable), service, "p1", publishBody("a9", "service"))).toBe(500);
+  expect(await checkChannel(requestOf("a9", "service"), "service:p1", grants, policy, groups, devices, unreadable)).toEqual({
+    ok: false,
+    kind: "failure",
+    reason: "unreadable",
+    message: "The revocation of the account cannot be read.",
+  });
+  expect(await recordsOf()).toEqual([]);
+
+  // An operator removes the revocations: the recipients without a device get 404.
+  expect((await revocations.remove("a9")).ok).toBe(true);
+  expect((await revocations.remove("a2")).ok).toBe(true);
+  expect(await statusOf(router, service, "p1", publishBody("a9", "service"))).toBe(404);
+  expect(await statusOf(router, first, "a1", publishBody("a2", "conversation"))).toBe(404);
+  expect(await recordsOf()).toEqual([]);
 });
