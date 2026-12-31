@@ -40,6 +40,12 @@
  *
  * A token whose issuer keys cannot be read gives the failure of that read.
  * A `kid` that the issuer does not know gives the failure `signature`.
+ *
+ * `requestToken` and `tokenHeader` are the two reads that a check beside
+ * `verifyToken` needs: the token of the `Authorization` header of a request,
+ * and the header of a token, whose `kid` is read before the signature of the
+ * token is checked. The check of the registration token
+ * (`src/auth/registration.ts`) uses them with `readSignedToken`.
  */
 
 import type { webcrypto } from "node:crypto";
@@ -63,10 +69,10 @@ export interface TokenClaims {
 export type TokenCheck = (request: Request) => Promise<Outcome<TokenClaims>>;
 
 /** The type of a connection token in its header. */
-const TOKEN_TYPE = "at+jwt";
+export const TOKEN_TYPE = "at+jwt";
 
 /** The algorithm of the key of the gateway, the only algorithm of a token that this key signed. */
-const GATEWAY_ALGORITHM = "EdDSA";
+export const GATEWAY_ALGORITHM = "EdDSA";
 
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
 
@@ -265,7 +271,7 @@ export async function verifyToken(
   const own = keys.own;
   let rules: SignedTokenRules;
   let keysOf: (kid: string) => Promise<Outcome<CryptoKey[]>>;
-  if (own !== undefined && headerOf(token)?.kid === own.kid) {
+  if (own !== undefined && tokenHeader(token)?.kid === own.kid) {
     rules = {
       types: [TOKEN_TYPE],
       algorithms: [GATEWAY_ALGORITHM],
@@ -308,25 +314,35 @@ export async function verifyToken(
 /**
  * Creates the check of the connection token of a request.
  *
- * The check reads the `Authorization` header of the request. The header holds
- * the token after the scheme `Bearer` or `DPoP`, or the token alone. A request
+ * The check reads the token of the request with `requestToken`. A request
  * without the header, or with a header of another scheme, gives the failure
  * `missing`.
  */
 export function createTokenCheck(config: Config, keys: IssuerKeys, clock: Clock): TokenCheck {
   return async (request: Request): Promise<Outcome<TokenClaims>> => {
-    const header = request.headers.get("authorization");
-    const token = header === null ? null : AUTHORIZATION.exec(header.trim())?.[1];
-    if (token === undefined || token === null) return refused("missing");
+    const token = requestToken(request);
+    if (token === null) return refused("missing");
     return verifyToken(token, config, keys, clock);
   };
+}
+
+/**
+ * The connection token of the `Authorization` header of a request, or `null`.
+ *
+ * The header holds the token after the scheme `Bearer` or `DPoP`, or the token
+ * alone. A request without the header, or with a header of another scheme,
+ * has no connection token.
+ */
+export function requestToken(request: Request): string | null {
+  const header = request.headers.get("authorization");
+  return header === null ? null : AUTHORIZATION.exec(header.trim())?.[1] ?? null;
 }
 
 /**
  * The header of a token, or `null` if the token has no header that is a JSON
  * object. The header is not authenticated, so only the `kid` is read from it.
  */
-function headerOf(token: string): Record<string, unknown> | null {
+export function tokenHeader(token: string): Record<string, unknown> | null {
   const parts = token.split(".");
   const headerPart = parts.length === 3 ? parts[0] : undefined;
   return headerPart === undefined ? null : decodePart(headerPart);
