@@ -34,20 +34,34 @@
  *
  * A device identifier names one device in the whole gateway. An identifier that
  * another account holds gets `409 Conflict` and writes nothing, as at
- * `/v1/devices`. The subscription belongs to one device of one account: a
- * device of another account whose token is the token of the registration is
- * removed from the `DeviceStore`, and `removePendingEventsOfDevice` removes its
- * pending events (PSH-34, PSH-9). The record of the new device is written
- * before the device of the other account is removed, so that a registration
- * that fails later leaves the device of the other account in its account.
+ * `/v1/devices`, unless the registration takes the device over: when the
+ * token of the registration is exactly the stored token of the holder, the
+ * record of the holder and its pending events are removed and the notifier is
+ * registered for the new account with status 201. The rule is
+ * `resolveHeldIdentifier` of `src/push/devices.ts`, which both registration
+ * routes call, so that a browser that keeps its device identifier in local
+ * storage can register its subscription under a second account.
+ *
+ * The route registers a notifier and never a client device. An identifier that
+ * the account of the session holds as a client device gets `409 Conflict` with
+ * the detail `The device identifier belongs to a client device.` and nothing
+ * is written, because a notifier would replace the client device and lose its
+ * key packages. A notifier of the account is replaced as before, with status
+ * 200.
+ *
+ * The subscription belongs to one device of one account: a device of another
+ * account whose token is the token of the registration is removed from the
+ * `DeviceStore`, and `removePendingEventsOfDevice` removes its pending events
+ * (PSH-34, PSH-9). The record of the new device is written before the device
+ * of the other account is removed, so that a registration that fails later
+ * leaves the device of the other account in its account.
  *
  * The registrations of one device identifier take their turn, so that two
  * requests for one identifier cannot both pass the check of the identifier.
- * The turn is the turn of this module alone: `src/push/devices.ts` keeps the
- * turn of the registrations of `/v1/devices` for itself and exports no
- * function that shares it, so a registration of this route and a registration
- * of `/v1/devices` for one identifier at the same moment are not ordered
- * against each other.
+ * The turn is `inTurn` of `src/push/turns.ts`, which the registrations and the
+ * removals of `/v1/devices` call as well, so a registration of this route and
+ * a registration of `/v1/devices` for one identifier at the same moment are
+ * ordered against each other.
  *
  * The wiring of the gateway process MUST pass the record store and a lookup to
  * `webappRegistration`. They are the two parameters after `config`:
@@ -68,17 +82,26 @@
  *   choice, and need no name server. A host that the lookup cannot resolve
  *   gets status 400.
  *
+ * `registry` is the registry of the open sessions, the last parameter of
+ * `webappRegistration`. The wiring of the gateway process MUST pass it: a
+ * registration that takes a device over closes the open sessions of the
+ * removed device with `closeSessionsOfDevice` when it gets the registry. A
+ * caller that passes no registry registers notifiers as before and closes no
+ * session, which leaves the sessions of a device that a takeover removed
+ * open.
+ *
  * This module writes no subscription, no endpoint and no token to a log. It
- * keeps no state besides the turns of the device identifiers that are being
- * registered.
+ * keeps no state of its own: the turns of the device identifiers belong to
+ * `src/push/turns.ts`.
  */
 
 import type { Config } from "../config.ts";
 import { problem } from "../http/answers.ts";
 import type { Router } from "../http/router.ts";
 import { removePendingEventsOfDevice } from "../messaging/queue.ts";
-import { deviceAnswer } from "../push/devices.ts";
+import { deviceAnswer, heldIdentifierProblem, resolveHeldIdentifier } from "../push/devices.ts";
 import { checkEndpointBeforeSend, systemDnsLookup, type DnsLookup } from "../push/endpoint.ts";
+import { inTurn } from "../push/turns.ts";
 import {
   checkSubscription,
   matchDeviceBySubscription,
@@ -87,6 +110,7 @@ import {
   type WebPushSubscription,
 } from "../push/subscription.ts";
 import { failure, success, type Failure, type Outcome, type Unknown } from "../result.ts";
+import type { SessionRegistry } from "../session/registry.ts";
 import type { DeviceRecord, DeviceStore } from "../store/devices.ts";
 import type { RecordStore } from "../store/records.ts";
 import type { SigninSessions } from "./signin.ts";
@@ -103,18 +127,8 @@ const WEBPUSH_PLATFORM = "webpush";
 /** The kind of a device that holds no key package. */
 const NOTIFIER = "notifier";
 
-/** The kind of the record of a device in the record store. */
-const DEVICE_RECORD_KIND = "device";
-
-/**
- * The requests that wait for their turn, by device identifier.
- *
- * The value of an identifier is the promise that settles when the request
- * that holds the turn has finished. An identifier leaves the map when its
- * last request has finished, so the map holds only the identifiers that are
- * being registered.
- */
-const turns = new Map<string, Promise<void>>();
+/** The kind of a device that holds key packages. */
+const CLIENT = "client";
 
 /** The registration of a notifier, as the body of the request gives it. */
 interface WebAppRegistration {
@@ -129,14 +143,21 @@ interface WebAppRegistration {
  * whose `Origin` header is not the origin of the gateway gets status 403. A
  * body that is no registration, a subscription that fails a check and an
  * endpoint whose host resolves to an address that is not public get status
- * 400. A device identifier that another account holds gets status 409. A
- * record that cannot be read or written gets status 500, and a route without
- * a record store gets status 503.
+ * 400. A device identifier that another account holds gets status 409, unless
+ * the registration takes the device over, and a device identifier that the
+ * account holds as a client device gets status 409. A record that cannot be
+ * read or written gets status 500, and a route without a record store gets
+ * status 503.
  *
  * `records` is the record store over which `devices` was opened, and `lookup`
  * resolves the host of the endpoint of the subscription: the header comment of
  * this module tells what a caller that passes neither gets and why the wiring
  * of the gateway process passes both.
+ *
+ * `registry` is the registry of the open sessions. The wiring of the gateway
+ * process must pass it: a registration that takes a device over closes the
+ * open sessions of the removed device when it gets the registry, and a caller
+ * without a registry closes no session.
  */
 export function webappRegistration(
   router: Router,
@@ -145,6 +166,7 @@ export function webappRegistration(
   config: Config,
   records?: RecordStore,
   lookup: DnsLookup = systemDnsLookup,
+  registry?: SessionRegistry,
 ): void {
   router.add("POST", REGISTRATION_PATH, async (request) => {
     const id = sessionId(request);
@@ -177,7 +199,7 @@ export function webappRegistration(
 
     const token = subscriptionToken(subscription);
     const account = session.account;
-    return inTurn(deviceId, () => registerNotifier(account, deviceId, token, devices, records));
+    return inTurn(deviceId, () => registerNotifier(account, deviceId, token, devices, records, registry));
   });
 }
 
@@ -185,11 +207,15 @@ export function webappRegistration(
  * Registers the notifier of an account, one registration of the identifier at a
  * time.
  *
- * The registration first looks for an account that already holds the device
- * identifier. A holder of another account refuses the registration with status
- * 409 before anything is written. Then the registration reads the record of
- * the device, writes the new record, and removes the devices of other accounts
- * that hold the token of the new record.
+ * The registration first reads the record of the device of its own account: a
+ * client device of the account refuses the registration with status 409 before
+ * anything is written, because a notifier would replace it and lose its key
+ * packages. Then it settles the device identifier with
+ * `resolveHeldIdentifier`: a holder of another account refuses the
+ * registration with status 409 before anything is written, unless the
+ * registration takes the device over. Then it writes the new record and
+ * removes the devices of other accounts that hold the token of the new record.
+ * A registration that took a device over answers with status 201.
  */
 async function registerNotifier(
   account: string,
@@ -197,20 +223,19 @@ async function registerNotifier(
   token: string,
   devices: DeviceStore,
   records: RecordStore,
+  registry: SessionRegistry | undefined,
 ): Promise<Response> {
-  const keys = await records.list(DEVICE_RECORD_KIND);
-  // A store whose keys cannot be listed refuses the registration: it cannot
-  // tell whether the identifier belongs to another account.
-  if (!keys.ok) return problem(500, "Internal Server Error", "The records of the devices cannot be read.");
-  if (keys.value.some((key) => isHeldByAnotherAccount(key, account, deviceId))) {
-    return problem(409, "Conflict", "The device identifier belongs to another account.");
-  }
-
   const key = deviceKey(account, deviceId);
   const known = await devices.read(key);
   if (!known.ok && !isMissing(known)) {
     return problem(500, "Internal Server Error", "The record of the device cannot be read.");
   }
+  if (known.ok && known.value.kind === CLIENT) {
+    return problem(409, "Conflict", "The device identifier belongs to a client device.");
+  }
+
+  const held = await resolveHeldIdentifier(devices, records, registry, account, deviceId, token);
+  if (!held.ok) return heldIdentifierProblem(held);
 
   const record: DeviceRecord = {
     account,
@@ -238,7 +263,7 @@ async function registerNotifier(
     }
   }
 
-  return deviceAnswer(known.ok ? 200 : 201, NOTIFIER, deviceId);
+  return deviceAnswer(held.value === "taken" || !known.ok ? 201 : 200, NOTIFIER, deviceId);
 }
 
 /**
@@ -289,31 +314,6 @@ function endpointProblem(checked: Failure | Unknown): Response {
 }
 
 /**
- * Runs a step after the steps that wait for the same device identifier.
- *
- * The step runs whether the step before it succeeded or failed, so a
- * registration that threw does not hold up the registrations behind it.
- *
- * The turn of an identifier is a promise that never rejects, so a step that
- * throws settles its turn at once for the steps behind it.
- */
-async function inTurn<T>(deviceId: string, step: () => Promise<T>): Promise<T> {
-  const before = turns.get(deviceId) ?? Promise.resolve();
-  const result = before.then(step, step);
-  const finished = result.then(
-    () => undefined,
-    () => undefined,
-  );
-  turns.set(deviceId, finished);
-  try {
-    return await result;
-  } finally {
-    // The identifier leaves the map when no request waits behind this one.
-    if (turns.get(deviceId) === finished) turns.delete(deviceId);
-  }
-}
-
-/**
  * The identifier of the session of the cookie `__Host-session` of a request, or `null`.
  *
  * A request without the header `Cookie`, without that cookie, or with an empty
@@ -330,18 +330,6 @@ function sessionId(request: Request): string | null {
     return value === "" ? null : value;
   }
   return null;
-}
-
-/**
- * Tells whether the key of a record of a device is the key of the device
- * identifier in an account other than the given account.
- *
- * The key of a device is `<account>/<deviceId>`, and neither part holds the
- * character `/`. A key with another shape is not the key of a device.
- */
-function isHeldByAnotherAccount(key: string, account: string, deviceId: string): boolean {
-  const parts = key.split("/");
-  return parts.length === 2 && parts[0] !== account && parts[1] === deviceId;
 }
 
 /** The key of the record of a device: the account, the character `/` and the device identifier. */
