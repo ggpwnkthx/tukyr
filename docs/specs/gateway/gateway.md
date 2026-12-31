@@ -280,7 +280,7 @@ Table 3: The refusals of the exchange
 | --- | --- | --- |
 | 404 | `Not Found` | `TOKEN_EXCHANGE_ISSUERS` is absent, so the path is an unknown path (GTW-33). |
 | 400 | `Invalid exchange request` | The body is not a JSON object with exactly the keys `id_token` and `binding_proof` and optionally `device_id` and `purpose`, or `purpose` holds another value than `device_registration`, or `purpose` is `device_registration` and the body has no `device_id`. |
-| 401 | `Invalid access token` | The access token is absent or fails a check against the listed issuer. |
+| 401 | `Invalid access token` | The access token is absent or fails a check against the listed issuer, or the token pair expires while the gateway handles the request. The detail of that last reason is `The token pair has expired.` |
 | 401 | `Invalid ID token` | The ID token fails a check against the listed issuer, or its type is not `dpop+id_token`. |
 | 401 | `Unbound token` | The ID token has no `cnf` claim, or its `cnf` claim holds neither a `jwk` nor a `jkt`. |
 | 401 | `Unsupported binding key` | The `cnf` claim of the ID token holds a `jwk` that is not a public key of a supported type, a `jkt` that is not a key thumbprint, or a `jwk` and a `jkt` of different keys. |

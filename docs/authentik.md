@@ -373,7 +373,7 @@ The gateway answers with a problem document whose `title` is the title of the ta
 | --- | --- | --- |
 | 404 | `Not Found` | `TOKEN_EXCHANGE_ISSUERS` is absent or the path is wrong. |
 | 400 | `Invalid exchange request` | The body has other keys than `id_token`, `binding_proof`, `device_id` and `purpose`, or a key is missing, or `purpose` holds another value than `device_registration`, or `purpose` is `device_registration` without a `device_id`. |
-| 401 | `Invalid access token` | The `issuer` or the `audience` of the entry, the type in `token_types`, the scope `tukyr`, the lifetime, the signature or the validity times. |
+| 401 | `Invalid access token` | The `issuer` or the `audience` of the entry, the type in `token_types`, the scope `tukyr`, the lifetime, the signature or the validity times. The token pair can also expire while the gateway handles the request: the detail is `The token pair has expired.`, and a fresh pair is needed. |
 | 401 | `Invalid ID token` | The type of the ID token is not `dpop+id_token`, or the issuer, the audience, the signature, the lifetime or the validity times are wrong. A pair that was made without the scope `bound_key` has the type `JWT`. |
 | 401 | `Unbound token` | The ID token has the type `dpop+id_token` and no `cnf` claim, or its `cnf` claim holds neither a `jwk` nor a `jkt`. |
 | 401 | `Unsupported binding key` | The `cnf` claim holds a `jwk` that is not a public key of a supported type, a `jkt` that is not a key thumbprint, or a `jwk` and a `jkt` of different keys. Use an EC or RSA bound key. |
