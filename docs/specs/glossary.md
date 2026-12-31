@@ -13,13 +13,13 @@ The third column gives the title of each specification that has the term in its 
 
 | Term | Definition | Specifications |
 | --- | --- | --- |
-| access token | An access token is the token that a token issuer gives to a client for access to a resource server. A connection token is one kind of access token. | Gateway, Session, Web app |
+| access token | An access token is the token that a token issuer gives to a client for access to a resource server. A connection token is one kind of access token. | Gateway, Web app |
 | account | An account is the identity that owns devices and receives messages. | Gateway, Session, Groups, Messaging, Push notifications, Web app |
 | adapter | An adapter is the gateway component that sends push notifications to one platform. | Push notifications |
 | application message | An application message is the encrypted message that a member sends in a group. | Groups, Messaging, Push notifications |
 | audit event | An audit event is a record of a security relevant action that holds no secret. | Gateway |
-| binding proof | A binding proof is the proof of possession that the holder of a token pair signs with the bound key at the token exchange. | Gateway, Session |
-| bound key | A bound key is the key that a token issuer binds to a token pair and names in the `cnf` claim of the ID token. | Gateway, Session, Web app |
+| binding proof | A binding proof is the proof of possession that the holder of a token pair signs with the bound key at the token exchange. | Gateway, Web app |
+| bound key | A bound key is the key that a token issuer binds to a token pair and names in the `cnf` claim of the ID token. | Gateway, Web app |
 | channel | A channel is the kind of group that carries a message: `device`, `service` or `conversation`. | Groups, Messaging |
 | client | A client is the application on a client device. | Session, Push notifications |
 | client device | A client device is a device that holds a signature key and can be a member of a group. | Session, Groups, Push notifications |
@@ -42,10 +42,10 @@ The third column gives the title of each specification that has the term in its 
 | ID token | An ID token is the token of a token response that tells who signed in and which key the token issuer bound. | Gateway, Web app |
 | idempotency key | An idempotency key is the identifier that a sender assigns to a message so that a repeated message creates one message. | Messaging |
 | key package | A key package is the signed public key material that a member publishes so that a group can add it. | Groups, Push notifications |
-| key thumbprint | A key thumbprint is the base64url of the SHA-256 hash of the canonical JSON of the required members of a public key, as RFC 7638 defines it. | Gateway |
-| listed issuer | A listed issuer is a token issuer that the configuration of the gateway names for the token exchange. | Gateway, Session |
+| key thumbprint | A key thumbprint is the base64url of the SHA-256 hash of the canonical JSON of the required members of a public key, as RFC 7638 defines it. | Gateway, Web app |
+| listed issuer | A listed issuer is a token issuer that the configuration of the gateway names for the token exchange. | Gateway |
 | member | A member is a client device or a service that belongs to a group. | Session, Groups, Messaging, Push notifications |
-| minted token | A minted token is the connection token that the gateway signs itself at the token exchange with a key that lives only in memory. | Gateway, Session |
+| minted token | A minted token is the connection token that the gateway signs itself at the token exchange with a key that lives only in memory. | Gateway, Session, Web app |
 | message | A message is the unit of content that a sender sends to a recipient on a topic. | Groups, Messaging, Push notifications |
 | message alert | A message alert is the push notification that carries the message identifier, the topic and the sequence number of one message. | Messaging, Push notifications, Web app |
 | notification permission | The notification permission is the permission of a web app to show notifications on a device. | Web app |
@@ -72,11 +72,11 @@ The third column gives the title of each specification that has the term in its 
 | service worker | A service worker is the background script of a web app that receives push messages and shows notifications. | Web app |
 | session | A session is the WebSocket connection of one member, from its upgrade to its close. | Gateway, Session, Messaging |
 | sign-in session | A sign-in session is the server-side record that links a browser cookie to the connection token of an account. | Gateway, Web app |
-| signature key | A signature key is the Ed25519 key pair that a member uses to sign its key packages, its commits, its messages and its proofs of possession. | Session, Groups |
-| signature proof | A signature proof is the proof of possession that a member signs with its signature key. | Gateway, Session |
-| token exchange | A token exchange is the request at the path `/v1/token` that turns a token pair of a listed issuer and two proofs of possession into a minted token. | Gateway, Session |
+| signature key | A signature key is the Ed25519 key pair that a member uses to sign its key packages, its commits, its messages and its proofs of possession. | Session, Groups, Web app |
+| signature proof | A signature proof is the proof of possession that a member signs with its signature key. | Gateway, Web app |
+| token exchange | A token exchange is the request at the path `/v1/token` that turns a token pair of a listed issuer and two proofs of possession into a minted token. | Gateway, Session, Web app |
 | token issuer | The token issuer is the OpenID Connect provider that signs the connection tokens. | Session, Web app |
-| token pair | A token pair is the access token and the ID token of one token response of a token issuer. | Gateway, Session, Web app |
+| token pair | A token pair is the access token and the ID token of one token response of a token issuer. | Gateway, Web app |
 | tokenless device | A tokenless device is a device of the platform `none` that has no device token. | Push notifications |
 | topic | A topic is the name that separates the messages of a group into streams. | Groups, Messaging, Push notifications |
 | topic settings | Topic settings are the lifetime that an operator sets for one account and topic. | Groups, Messaging |

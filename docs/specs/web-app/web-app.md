@@ -25,17 +25,24 @@ This specification does not include:
 - the push payload and the sending of a push notification. Push notifications has them: PSH-17 to PSH-52.
 - the check of the connection token and the proof of possession. Session has them: SES-5 to SES-22.
 - the format, the queue and the delivery of messages. Messaging has them: MSG-1 to MSG-47.
+- the token exchange that gives the connection token of a bound sign-in. Gateway has it: GTW-43 to GTW-72.
 - a session, a message list and the reading of messages. No specification includes them.
 
 ## 3. Terms
 
 | Term | Definition |
 | --- | --- |
+| access token | An access token is the token that a token issuer gives to a client for access to a resource server. A connection token is one kind of access token. |
 | account | An account is the identity that owns devices and receives messages. |
+| binding proof | A binding proof is the proof of possession that the holder of a token pair signs with the bound key at the token exchange. |
+| bound key | A bound key is the key that a token issuer binds to a token pair and names in the `cnf` claim of the ID token. |
 | connection token | A connection token is the short-lived access token that a member presents to the gateway. |
 | device | A device is a client installation that is registered to an account. |
 | gateway | The gateway is the server process that accepts sessions and HTTP requests. |
+| ID token | An ID token is the token of a token response that tells who signed in and which key the token issuer bound. |
+| key thumbprint | A key thumbprint is the base64url of the SHA-256 hash of the canonical JSON of the required members of a public key, as RFC 7638 defines it. |
 | message alert | A message alert is the push notification that carries the message identifier, the topic and the sequence number of one message. |
+| minted token | A minted token is the connection token that the gateway signs itself at the token exchange with a key that lives only in memory. |
 | notifier | A notifier is a device that receives push notifications and holds no key. |
 | notification permission | The notification permission is the permission of a web app to show notifications on a device. |
 | offline alert | An offline alert is the generic push notification that tells a device of an account that a message waits for the account. |
@@ -44,7 +51,11 @@ This specification does not include:
 | push payload | A push payload is the data that the gateway sends to a provider for one push notification. |
 | service worker | A service worker is the background script of a web app that receives push messages and shows notifications. |
 | sign-in session | A sign-in session is the server-side record that links a browser cookie to the connection token of an account. |
+| signature key | A signature key is the Ed25519 key pair that a member uses to sign its key packages, its commits, its messages and its proofs of possession. |
+| signature proof | A signature proof is the proof of possession that a member signs with its signature key. |
+| token exchange | A token exchange is the request at the path `/v1/token` that turns a token pair of a listed issuer and two proofs of possession into a minted token. |
 | token issuer | The token issuer is the OpenID Connect provider that signs the connection tokens. |
+| token pair | A token pair is the access token and the ID token of one token response of a token issuer. |
 | VAPID | VAPID is the standard that identifies the sender of a Web Push notification with a key pair. |
 | web app | The web app is the page and the service worker that the gateway serves for push notifications on a phone. |
 | web app manifest | A web app manifest is the JSON file that tells a browser how a website runs as an app from the Home Screen. |
@@ -176,6 +187,32 @@ The logo of Tukyr in `docs/brand/logo.svg` gives the two icons of the manifest.
 The brand of Tukyr has a notification sound, and a service worker cannot play a sound.
 Thus the sound is not a part of the notification of the web app in this specification.
 
+### 4.9 The bound sign-in
+
+The scopes of the sign-in come from the setting `OIDC_SIGNIN_SCOPES`.
+The redirect of `/auth/login` carries them in its `scope` parameter.
+If the setting is absent, the scopes are `OIDC_SCOPE` alone, as in section 4.3.
+The scope `bound_key` among them turns on the bound sign-in.
+The setting `OIDC_SIGNIN_CODE_HASH_CLAIM` is absent or holds `c_s256`.
+Another value is not valid, and the gateway stops at start (GTW-2).
+
+In a bound sign-in the issuer asserts the binding in the ID token of the token response, and the connection token of the sign-in session is a minted token:
+
+- The redirect of `/auth/login` carries the parameter `dpop_jkt` with the key thumbprint of the public key of the proof of possession of the sign-in.
+  Thus the code is bound to that key.
+- The gateway sends a proof of possession of that key with the token request.
+  If `OIDC_SIGNIN_CODE_HASH_CLAIM` is `c_s256`, the proof carries the claim `c_s256` with the base64url of the SHA-256 hash of the code.
+- The gateway checks the ID token of the token response: its signature, its issuer, its audience, its validity times and its `nonce` claim.
+  The `nonce` claim must be the `nonce` of the sign-in request.
+- The gateway creates no sign-in session if the ID token has no `cnf` claim.
+- The gateway exchanges the access token and the ID token at its own token exchange (Gateway, section 4.11).
+  The binding proof is signed by the key of the `cnf` claim of the ID token, and the signature proof is signed by an Ed25519 signature key of the sign-in.
+- The sign-in session keeps the minted token of the exchange.
+  That token names the signature key in its `cnf.jkt` claim, so the sign-in session holds a bound connection token as WEB-12 demands.
+- If the exchange refuses the pair, the gateway creates no sign-in session.
+
+The gateway sends no access token, no ID token and no proof to the browser.
+
 ## 5. Requirements
 
 ### The files of the web app
@@ -206,6 +243,16 @@ Thus the sound is not a part of the notification of the web app in this specific
 - **WEB-21** The gateway must tell the page at `/` whether the request has a valid sign-in session.
 - **WEB-22** The gateway must tell the page at `/` that the token request failed when the query holds `signin=failed`.
 - **WEB-23** The page must not store a connection token in the browser.
+- **WEB-42** The gateway must read the scopes of the sign-in from the setting `OIDC_SIGNIN_SCOPES`, and it must use `OIDC_SCOPE` alone if the setting is absent.
+- **WEB-43** The redirect of `/auth/login` must carry the scopes of the sign-in in its `scope` parameter.
+- **WEB-44** If the scopes of the sign-in contain `bound_key`, the redirect of `/auth/login` must carry the parameter `dpop_jkt` with the key thumbprint of the public key of the proof of possession of the sign-in.
+- **WEB-45** If the setting `OIDC_SIGNIN_CODE_HASH_CLAIM` is `c_s256`, the proof of possession of the token request of the sign-in must carry the claim `c_s256` with the base64url of the SHA-256 hash of the code.
+- **WEB-46** If the scopes of the sign-in contain `bound_key`, the gateway must create no sign-in session if the token response has no ID token or if the ID token is not valid for the token issuer.
+- **WEB-47** If the scopes of the sign-in contain `bound_key`, the gateway must create no sign-in session if the ID token has no `nonce` claim or if its `nonce` differs from the `nonce` of the sign-in request.
+- **WEB-48** If the scopes of the sign-in contain `bound_key`, the gateway must create no sign-in session if the ID token has no `cnf` claim.
+- **WEB-49** If the scopes of the sign-in contain `bound_key`, the gateway must get the connection token of the sign-in session from the token exchange, with a binding proof of the key of the `cnf` claim of the ID token and a signature proof of a signature key of the sign-in.
+- **WEB-50** If the scopes of the sign-in contain `bound_key` and the token exchange refuses the pair, the gateway must create no sign-in session.
+- **WEB-51** The gateway must not send an access token, an ID token or a proof of possession to the browser.
 
 ### The states of the page
 
@@ -278,3 +325,12 @@ Thus the sound is not a part of the notification of the web app in this specific
 | WEB-39 | Send a push message that is not JSON to the subscription of the web app. Make sure that the notification has the title `New message` and the body `You have a new message.` |
 | WEB-40 | On an iPhone with iOS 16.4 or later, send a push notification to the web app and tap it. Make sure that the web app opens or comes to the front. |
 | WEB-41 | Send a push payload with the fields `text`, `message_id` and `topic` to the web app. Make sure that the notification shows only the `text` field. |
+| WEB-42, WEB-43 | Start the gateway with `OIDC_SIGNIN_SCOPES=openid tukyr bound_key`. Follow the redirect of `/auth/login`. Make sure that its query holds `scope=openid tukyr bound_key`. Start the gateway without the setting. Make sure that the query holds `scope` with `OIDC_SCOPE` alone. |
+| WEB-44 | Start the gateway with `OIDC_SIGNIN_SCOPES=tukyr bound_key`. Follow the redirect of `/auth/login`. Make sure that its query holds `dpop_jkt` with the key thumbprint of the public key of the proof of possession of the sign-in. Start the gateway without `bound_key` in the scopes. Make sure that the query has no `dpop_jkt`. |
+| WEB-45 | Start the gateway with `OIDC_SIGNIN_CODE_HASH_CLAIM=c_s256` and complete a sign-in with a test issuer that records the token request. Decode the proof of possession of the `DPoP` header. Make sure that its `c_s256` claim is the base64url of the SHA-256 hash of the code of the callback. Start the gateway without the setting. Make sure that the proof has no `c_s256` claim. Start the gateway with `OIDC_SIGNIN_CODE_HASH_CLAIM=other`. Make sure that the gateway does not start. |
+| WEB-46 | Start the gateway with `bound_key` in the scopes of the sign-in. Complete a sign-in whose token response has no ID token. Make sure that the gateway creates no sign-in session. Repeat with an ID token that another key signed, and with an ID token of another issuer or another audience. Make sure that the gateway creates no sign-in session each time. |
+| WEB-47 | Complete a bound sign-in whose ID token has the `nonce` of the sign-in request. Make sure that the gateway creates a sign-in session. Repeat with an ID token without `nonce` and with an ID token with another `nonce`. Make sure that the gateway creates no sign-in session. |
+| WEB-48 | Complete a bound sign-in whose ID token has no `cnf` claim. Make sure that the gateway creates no sign-in session. |
+| WEB-49 | Complete a bound sign-in with a test issuer that gives a token pair. Decode the connection token of the sign-in session in the memory of the gateway. Make sure that it is the minted token of the token exchange and that its `cnf.jkt` claim is the key thumbprint of the signature key of the sign-in. |
+| WEB-50 | Complete a bound sign-in whose token pair the token exchange refuses, for example a pair whose ID token has another `jti` than its access token. Make sure that the gateway creates no sign-in session. |
+| WEB-51 | Complete a bound sign-in and read every answer of the gateway and the page. Make sure that no answer holds an access token, an ID token or a proof of possession. |
