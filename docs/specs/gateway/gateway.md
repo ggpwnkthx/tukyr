@@ -208,10 +208,10 @@ The request has this wire format:
 - The body is a JSON object with exactly the keys `id_token`, `binding_proof` and optionally `device_id` and `purpose`.
 - A `device_id` that is absent or null asks for a token of a service.
 - The key `purpose` is absent for a connection token.
-  Its only value is `device_registration`, which asks for a registration token and needs a `device_id`.
+  Its only value is `device_registration`, which asks for a registration token and needs a `device_id` that holds no `/`.
 
 The binding proof is a JSON Web Token with the type `dpop+jwt` that the bound key signs.
-Its header carries the public key of the bound key.
+Its header carries the public key of the bound key, whose key thumbprint is the key thumbprint of the bound key.
 Its payload carries the claims `htm`, `htu`, `iat`, `jti`, `ath` and `signature_jkt`.
 The `htm` claim is `POST`, the `htu` claim is the URL of the exchange at the public origin of the gateway without its query, and the `ath` claim is the base64url of the SHA-256 hash of the access token.
 The `signature_jkt` claim is the key thumbprint of the Ed25519 signature key of the member.
@@ -228,6 +228,10 @@ The gateway checks a request in this order, and it stops at the first failed che
    The type of an ID token is exactly `dpop+id_token`.
    An ID token has no `scope` claim, so the scope check applies to the access token.
 2. It reads the `cnf` claim of the ID token and takes the key thumbprint of the bound key.
+   The claim may hold a `jwk`, a `jkt` or both for the same key.
+   A `jwk` gives the key thumbprint of its key, and a `jkt` is the key thumbprint that the issuer asserted.
+   A `jkt` alone is accepted, and the key of the binding proof must have that key thumbprint.
+   A `jwk` and a `jkt` of different keys are an unsupported binding key, and a `cnf` claim with neither member is an unbound token.
 3. It compares the `jti` claims of the two tokens and then their `sub` claims.
    A token without a `jti` claim is refused.
 4. It checks the binding proof with the bound key, and then the signature proof against the key thumbprint `signature_jkt`.
@@ -260,7 +264,7 @@ The gateway then mints a registration token:
 Only the path `POST /v1/devices` accepts a registration token, with a proof of possession as usual, and only for the `device_id` of its claim.
 A session and every other route refuse it, because its scope does not contain the configured scope.
 After the registration the client makes the normal exchange and gets its connection token.
-Another value of `purpose`, or the purpose `device_registration` without a `device_id`, is an invalid exchange request.
+Another value of `purpose`, or the purpose `device_registration` without a `device_id` or with a `device_id` that holds a `/`, is an invalid exchange request.
 
 The setting `token_types` of a listed issuer is the allowlist of the type `typ` of the access token at the exchange.
 Its default is `["at+jwt"]`.
@@ -275,11 +279,11 @@ Table 3: The refusals of the exchange
 | Status | Title | Reason |
 | --- | --- | --- |
 | 404 | `Not Found` | `TOKEN_EXCHANGE_ISSUERS` is absent, so the path is an unknown path (GTW-33). |
-| 400 | `Invalid exchange request` | The body is not a JSON object with exactly the keys `id_token` and `binding_proof` and optionally `device_id` and `purpose`, or `purpose` holds another value than `device_registration`, or `purpose` is `device_registration` and the body has no `device_id`. |
-| 401 | `Invalid access token` | The access token is absent or fails a check against the listed issuer. |
+| 400 | `Invalid exchange request` | The body is not a JSON object with exactly the keys `id_token` and `binding_proof` and optionally `device_id` and `purpose`, or `purpose` holds another value than `device_registration`, or `purpose` is `device_registration` and the body has no `device_id` or its `device_id` holds a `/`. |
+| 401 | `Invalid access token` | The access token is absent or fails a check against the listed issuer, or the token pair expires while the gateway handles the request. The detail of that last reason is `The token pair has expired.` |
 | 401 | `Invalid ID token` | The ID token fails a check against the listed issuer, or its type is not `dpop+id_token`. |
-| 401 | `Unbound token` | The ID token has no `cnf` claim. |
-| 401 | `Unsupported binding key` | The `cnf` claim of the ID token holds no public key of a supported type. |
+| 401 | `Unbound token` | The ID token has no `cnf` claim, or its `cnf` claim holds neither a `jwk` nor a `jkt`. |
+| 401 | `Unsupported binding key` | The `cnf` claim of the ID token holds a `jwk` that is not a public key of a supported type, a `jkt` that is not a key thumbprint, or a `jwk` and a `jkt` of different keys. |
 | 401 | `Unpaired tokens` | A token of the pair has no `jti` claim, or the two `jti` claims differ. |
 | 401 | `Subject mismatch` | The `sub` claims of the two tokens differ. |
 | 401 | `Invalid binding proof` | The binding proof is absent or fails a check. |
@@ -289,6 +293,7 @@ Table 3: The refusals of the exchange
 | 403 | `Service not permitted` | The request has no `device_id` and no rule of the publish policy names the subject of the pair. |
 | 429 | `Too Many Requests` | The account of the pair exceeds `TOKEN_EXCHANGE_REQUESTS_PER_MINUTE` in one minute. |
 | 503 | `Issuer unavailable` | The keys of the listed issuer cannot be read. |
+| 500 | `Internal Server Error` | A store of the gateway cannot tell whether the account of the pair is revoked or whether the device is a client device of the account. The gateway mints no token. |
 
 ## 5. Requirements
 
@@ -369,11 +374,11 @@ Table 3: The refusals of the exchange
 - **GTW-52** The gateway must accept at the exchange only a type `typ` of the access token that the `token_types` of the listed issuer names, whose default is `["at+jwt"]`.
 - **GTW-53** The gateway must check the ID token of an exchange request against the listed issuer of the access token: the type `dpop+id_token`, signature, algorithm, issuer, audience, lifetime and validity times.
 - **GTW-54** If the keys of the listed issuer cannot be read, the gateway must answer an exchange request with status 503 and the title `Issuer unavailable`.
-- **GTW-55** The gateway must answer an exchange request with status 401 and the title `Unbound token` if the ID token has no `cnf` claim.
-- **GTW-56** The gateway must answer an exchange request with status 401 and the title `Unsupported binding key` if the `cnf` claim of the ID token holds no public key of a supported type.
+- **GTW-55** The gateway must answer an exchange request with status 401 and the title `Unbound token` if the ID token has no `cnf` claim or if its `cnf` claim holds neither a `jwk` nor a `jkt`.
+- **GTW-56** The gateway must accept at the exchange a `cnf` claim of the ID token that holds a `jkt` alone or a `jwk` and a `jkt` of the same key, and it must answer an exchange request with status 401 and the title `Unsupported binding key` if the `cnf` claim holds a `jwk` that is not a public key of a supported type, a `jkt` that is not a key thumbprint, or a `jwk` and a `jkt` of different keys.
 - **GTW-57** The gateway must answer an exchange request with status 401 and the title `Unpaired tokens` if a token of the pair has no `jti` claim or if the two `jti` claims differ.
 - **GTW-58** The gateway must answer an exchange request with status 401 and the title `Subject mismatch` if the `sub` claims of the two tokens differ.
-- **GTW-59** The gateway must check the binding proof with the key of the `cnf` claim of the ID token, and it must answer with status 401 and the title `Invalid binding proof` if the proof is absent or fails a check.
+- **GTW-59** The gateway must check the binding proof with the bound key of the ID token, and it must answer with status 401 and the title `Invalid binding proof` if the proof is absent or fails a check.
 - **GTW-60** The gateway must check the signature proof with the check of the proof of possession of a request, against the key thumbprint `signature_jkt` of the binding proof, and it must answer with status 401 and the title `Invalid signature proof` if the proof is absent or fails a check.
 - **GTW-61** The gateway must stop at the first failed check of the order of section 4.11 and answer with the reason of that check.
 - **GTW-62** The gateway must answer an exchange request with status 429 and the title `Too Many Requests` if the account of the pair exceeds `TOKEN_EXCHANGE_REQUESTS_PER_MINUTE` in one minute.
@@ -390,7 +395,7 @@ Table 3: The refusals of the exchange
 - **GTW-73** If `TOKEN_EXCHANGE_ISSUERS` is set and `PUBLIC_ORIGIN` is absent, the gateway must refuse to start and print the name `PUBLIC_ORIGIN`.
 - **GTW-74** If `TOKEN_EXCHANGE_ISSUERS` lists the `PUBLIC_ORIGIN` of the gateway as an issuer, the gateway must refuse to start.
 - **GTW-75** The issuer of a minted token must be the `PUBLIC_ORIGIN` of the gateway.
-- **GTW-76** The gateway must answer an exchange request with status 400 and the title `Invalid exchange request` if `purpose` holds another value than `device_registration`, or if `purpose` is `device_registration` and the body has no `device_id`.
+- **GTW-76** The gateway must answer an exchange request with status 400 and the title `Invalid exchange request` if `purpose` holds another value than `device_registration`, or if `purpose` is `device_registration` and the body has no `device_id` or its `device_id` holds a `/`.
 - **GTW-77** For an exchange request with `purpose` `device_registration`, the gateway must not require that the `device_id` is registered to the account of the pair.
 - **GTW-78** For an exchange request with `purpose` `device_registration`, the gateway must mint a registration token whose scope is exactly `device_registration` and never contains the configured scope.
 - **GTW-79** The registration token must carry the claim `device_id` with the device identifier of the request and the `cnf.jkt` claim of the key thumbprint of the signature key.
@@ -398,6 +403,7 @@ Table 3: The refusals of the exchange
 - **GTW-81** The gateway must accept a registration token only at the path `POST /v1/devices`, with a valid proof of possession, and only for the `device_id` of its claim.
 - **GTW-82** The gateway must refuse a registration token at every route except `POST /v1/devices`.
 - **GTW-83** If `TOKEN_EXCHANGE_ISSUERS` is set and `OIDC_SCOPE` is `device_registration`, the gateway must refuse to start.
+- **GTW-84** The gateway must answer an exchange request with status 500 and the title `Internal Server Error`, and mint no token, if a store of the gateway cannot tell whether the account of the pair is revoked or whether the device is a client device of the account.
 
 ## 6. Verification
 
@@ -453,8 +459,8 @@ Table 3: The refusals of the exchange
 | GTW-52 | Send an exchange request whose access token has the type `JWT` to an issuer without `token_types`. Make sure that the answer has status 401 and the title `Invalid access token`. Repeat with `token_types` `["JWT"]`. Make sure that the gateway accepts the access token. |
 | GTW-53 | Send an exchange request whose ID token has the type `JWT`, another issuer, another audience, another signature, an expired time or a lifetime of 2 hours. Make sure that each answer has status 401 and the title `Invalid ID token`. |
 | GTW-54 | Start the gateway with a listed issuer that does not answer. Send an exchange request. Make sure that the answer has status 503 and the title `Issuer unavailable`. |
-| GTW-55 | Send an exchange request whose ID token has no `cnf` claim. Make sure that the answer has status 401 and the title `Unbound token`. |
-| GTW-56 | Send an exchange request whose ID token has a `cnf` claim with a key of a type that the gateway does not support. Make sure that the answer has status 401 and the title `Unsupported binding key`. |
+| GTW-55 | Send an exchange request whose ID token has no `cnf` claim. Make sure that the answer has status 401 and the title `Unbound token`. Repeat with a `cnf` claim that holds neither a `jwk` nor a `jkt`. Make sure that the answer has status 401 and the title `Unbound token`. |
+| GTW-56 | Send an exchange request whose ID token has a `cnf` claim with a key of a type that the gateway does not support. Make sure that the answer has status 401 and the title `Unsupported binding key`. Repeat with a `jkt` that is not a key thumbprint, and with a `jwk` and a `jkt` of different keys. Make sure that each answer has status 401 and the title `Unsupported binding key`. Send an exchange request whose ID token has a `cnf` claim with a `jkt` alone and whose binding proof is signed by the key of that key thumbprint. Make sure that the answer has status 200. Repeat with a binding proof of another key. Make sure that the answer has status 401 and the title `Invalid binding proof`. |
 | GTW-57 | Send an exchange request whose access token has no `jti` claim. Make sure that the answer has status 401 and the title `Unpaired tokens`. Repeat with an ID token without `jti` and with an ID token that has another `jti`. |
 | GTW-58 | Send an exchange request whose ID token has the subject `a2` and whose access token has the subject `a1`. Make sure that the answer has status 401 and the title `Subject mismatch`. |
 | GTW-59 | Send an exchange request whose binding proof is signed by another key. Make sure that the answer has status 401 and the title `Invalid binding proof`. Repeat with a wrong `htm`, a wrong `htu`, a wrong `ath`, an `iat` of 61 seconds, a used `jti` and a proof without `signature_jkt`. |
@@ -474,7 +480,7 @@ Table 3: The refusals of the exchange
 | GTW-73 | Start the gateway with `TOKEN_EXCHANGE_ISSUERS` and without `PUBLIC_ORIGIN`. Make sure that the gateway does not start and the output names the setting `PUBLIC_ORIGIN`. |
 | GTW-74 | Start the gateway with `PUBLIC_ORIGIN=https://gateway.example` and a `TOKEN_EXCHANGE_ISSUERS` whose issuer is `https://gateway.example`. Make sure that the gateway does not start. |
 | GTW-75 | Make an exchange and decode the minted token. Make sure that its `iss` claim is the `PUBLIC_ORIGIN` of the gateway. |
-| GTW-76 | Send an exchange request with `purpose` `other`. Make sure that the answer has status 400 and the title `Invalid exchange request`. Repeat with `purpose` `device_registration` and no `device_id`. |
+| GTW-76 | Send an exchange request with `purpose` `other`. Make sure that the answer has status 400 and the title `Invalid exchange request`. Repeat with `purpose` `device_registration` and no `device_id`, and with `purpose` `device_registration` and a `device_id` that holds a `/`. Make sure that each answer has status 400 and the title `Invalid exchange request`. |
 | GTW-77 | Send an exchange request for account `a1` with `device_id` `d9`, which is not registered, and `purpose` `device_registration`. Make sure that the answer has status 200. |
 | GTW-78 | Make an exchange with `purpose` `device_registration`. Decode the registration token. Make sure that its `scope` claim is exactly `device_registration`. |
 | GTW-79 | Make an exchange with `purpose` `device_registration` for `device_id` `d9` and a signature key. Decode the registration token. Make sure that its `device_id` claim is `d9` and that its `cnf.jkt` claim is the key thumbprint of the public key of the signature key. |
@@ -482,3 +488,4 @@ Table 3: The refusals of the exchange
 | GTW-81 | Make an exchange with `purpose` `device_registration` for `device_id` `d9`. Send a device registration for `d9` with the registration token and a valid proof of possession. Make sure that the gateway registers `d9`. Send a device registration for `d10` with the same token. Make sure that the answer has status 403. Send a device registration for `d9` without a `DPoP` header. Make sure that the answer has status 401. |
 | GTW-82 | Make an exchange with `purpose` `device_registration`. Send a publish request, a key package request and a device removal with the registration token and a valid proof of possession. Make sure that each answer has status 401. |
 | GTW-83 | Start the gateway with `TOKEN_EXCHANGE_ISSUERS` and `OIDC_SCOPE=device_registration`. Make sure that the gateway does not start and the output names the setting `OIDC_SCOPE`. |
+| GTW-84 | Make the record of the revocation of account `a1` unreadable and send a valid exchange request for `a1`. Make sure that the answer has status 500, the title `Internal Server Error` and no token. Repeat with an unreadable record of the device that the request names. Make sure that the answer has status 500 and the title `Internal Server Error`. |

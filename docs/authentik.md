@@ -22,7 +22,7 @@ This guide includes:
 This guide does not include:
 
 - the installation of authentik and the flows of its users. The documentation of authentik has them.
-- the checks of the exchange. `docs/specs/gateway/gateway.md` has them: GTW-43 to GTW-83.
+- the checks of the exchange. `docs/specs/gateway/gateway.md` has them: GTW-43 to GTW-84.
 - the sign-in of the web app. `docs/specs/web-app/web-app.md` has it: WEB-7 to WEB-51.
 
 ## 2. What the gateway expects from the issuer
@@ -33,7 +33,7 @@ The table below gives the shape of the two tokens in authentik 2026.11.1.
 | Token | Header | Claims |
 | --- | --- | --- |
 | Access token | `typ` is `JWT`, `alg` is `RS256` | `iss`, `sub`, `aud` (a string), `azp`, `scope`, `exp`, `iat`, `auth_time`, `acr`, `jti`, `uid`, and `nonce` in the authorization code grant. It has no `cnf` claim. |
-| ID token | `typ` is `dpop+id_token` | `cnf` with a `jwk` member that holds the canonical public key of the bound key. It has the same `jti` and the same `sub` as the access token. It has no `scope` claim. |
+| ID token | `typ` is `dpop+id_token` | `cnf` with a `jwk` member that holds the canonical public key of the bound key. The gateway also accepts a `jkt` member, the key thumbprint of the bound key, alone or beside the `jwk` of the same key. It has the same `jti` and the same `sub` as the access token. It has no `scope` claim. |
 
 The gateway depends on three facts:
 
@@ -43,9 +43,13 @@ The gateway depends on three facts:
   If a later version of authentik drops the pairing, the gateway refuses every pair of that version.
 - **The scope of the access token.** The gateway checks that the `scope` claim of the access token contains the scope `OIDC_SCOPE`.
   An ID token has no `scope` claim, so the gateway cannot check the scope on the ID token.
-- **The type of the ID token.** The gateway accepts only the type `dpop+id_token`.
+- **The type and the `cnf` claim of the ID token.** The gateway accepts only the type `dpop+id_token`.
   A pair that was made without the scope `bound_key` has an ID token of the type `JWT`, and the gateway refuses it as `Invalid ID token`.
-  A token of the type `dpop+id_token` without a usable `cnf` claim is refused as `Unbound token`.
+  The `cnf` claim may hold a `jwk`, a `jkt` or both for the same key.
+  A `jkt` is the key thumbprint that the issuer asserted, and the key of the binding proof must have that key thumbprint.
+  authentik sends the `jwk`.
+  A token of the type `dpop+id_token` without a `cnf` claim, or with a `cnf` claim that holds neither member, is refused as `Unbound token`.
+  A `jwk` that is not a public key of a supported type, a `jkt` that is not a key thumbprint, and a `jwk` and a `jkt` of different keys are refused as `Unsupported binding key`.
 
 The access token of authentik is never a connection token.
 A session and a route of the gateway accept only a connection token of the type `at+jwt` that names the Ed25519 signature key of its member.
@@ -83,7 +87,7 @@ The names are those of the administration interface of authentik; check them in 
 | Encryption key | None. | The gateway cannot read an encrypted ID token. |
 | Scopes | The scope mappings of section 3.3. | The gateway needs the scope `tukyr`, the binding and, for a service, a refresh token. |
 | Subject mode | A readable and stable mode, the same for every provider. | Section 3.4. |
-| Access token validity | 30 minutes, which is at most `TOKEN_MAX_LIFETIME_SECONDS` of the gateway (3600 seconds by default). | The gateway refuses an access token whose lifetime is longer. A service exchanges a fresh pair about every half hour. |
+| Access token validity | 30 minutes, which is a recommendation and is at most `TOKEN_MAX_LIFETIME_SECONDS` of the gateway (3600 seconds by default). The default of authentik is one hour (`hours=1`), which equals the default of `TOKEN_MAX_LIFETIME_SECONDS`. | The gateway refuses an access token whose lifetime is longer. A service exchanges a fresh pair about every half hour. |
 | Refresh token validity | The time after which a service needs a new bootstrap. | Section 3.5. |
 | Redirect URI | `https://gateway.example/auth/callback`, for the provider of the web sign-in. | The gateway receives the code of the sign-in at this address. |
 
@@ -358,7 +362,7 @@ The order for a new device is this:
 The registration token is void after a restart of the gateway, like every minted token: the app then exchanges again.
 A device that is registered makes the normal exchange only.
 A normal exchange for a device that is not registered, or for a notifier, is refused with `Device not permitted`.
-Another value of `purpose`, or the purpose `device_registration` without a `device_id`, is refused with `Invalid exchange request`.
+Another value of `purpose`, or the purpose `device_registration` without a `device_id` or with a `device_id` that holds a `/`, is refused with `Invalid exchange request`.
 
 ## 7. When the gateway refuses
 
@@ -368,11 +372,11 @@ The gateway answers with a problem document whose `title` is the title of the ta
 | Status | Title | What to check |
 | --- | --- | --- |
 | 404 | `Not Found` | `TOKEN_EXCHANGE_ISSUERS` is absent or the path is wrong. |
-| 400 | `Invalid exchange request` | The body has other keys than `id_token`, `binding_proof`, `device_id` and `purpose`, or a key is missing, or `purpose` holds another value than `device_registration`, or `purpose` is `device_registration` without a `device_id`. |
-| 401 | `Invalid access token` | The `issuer` or the `audience` of the entry, the type in `token_types`, the scope `tukyr`, the lifetime, the signature or the validity times. |
+| 400 | `Invalid exchange request` | The body has other keys than `id_token`, `binding_proof`, `device_id` and `purpose`, or a key is missing, or `purpose` holds another value than `device_registration`, or `purpose` is `device_registration` without a `device_id` or with a `device_id` that holds a `/`. |
+| 401 | `Invalid access token` | The `issuer` or the `audience` of the entry, the type in `token_types`, the scope `tukyr`, the lifetime, the signature or the validity times. The token pair can also expire while the gateway handles the request: the detail is `The token pair has expired.`, and a fresh pair is needed. |
 | 401 | `Invalid ID token` | The type of the ID token is not `dpop+id_token`, or the issuer, the audience, the signature, the lifetime or the validity times are wrong. A pair that was made without the scope `bound_key` has the type `JWT`. |
-| 401 | `Unbound token` | The ID token has the type `dpop+id_token` and no `cnf` claim. |
-| 401 | `Unsupported binding key` | The `cnf` claim holds a key of a type that the gateway does not support. Use an EC or RSA bound key. |
+| 401 | `Unbound token` | The ID token has the type `dpop+id_token` and no `cnf` claim, or its `cnf` claim holds neither a `jwk` nor a `jkt`. |
+| 401 | `Unsupported binding key` | The `cnf` claim holds a `jwk` that is not a public key of a supported type, a `jkt` that is not a key thumbprint, or a `jwk` and a `jkt` of different keys. Use an EC or RSA bound key. |
 | 401 | `Unpaired tokens` | The two tokens have no `jti` claim or different `jti` claims. The version of authentik does not pair them. |
 | 401 | `Subject mismatch` | The two tokens have different `sub` claims. |
 | 401 | `Invalid binding proof` | The binding proof is not signed by the bound key of the ID token, or its `htm`, `htu`, `iat`, `jti`, `ath` or `signature_jkt` is wrong. Check the clocks. |
@@ -382,6 +386,7 @@ The gateway answers with a problem document whose `title` is the title of the ta
 | 403 | `Service not permitted` | No rule of `PUBLISH_POLICY` names the subject of the pair. |
 | 429 | `Too Many Requests` | The account sends more than `TOKEN_EXCHANGE_REQUESTS_PER_MINUTE` requests in one minute. |
 | 503 | `Issuer unavailable` | The gateway cannot read the metadata or the keys of the listed issuer. Check the network, the address and the certificate. |
+| 500 | `Internal Server Error` | A store of the gateway cannot tell whether the account of the pair is revoked or whether the device is a client device of the account. The gateway mints no token. |
 | 403 | — | A device registration at `POST /v1/devices` with a registration token whose `device_id` claim names another device. |
 
 The gateway does not start, and it names the setting, when `TOKEN_EXCHANGE_ISSUERS` is set without `PUBLIC_ORIGIN`, when `PUBLIC_ORIGIN` is a listed issuer, or when `OIDC_SCOPE` is `device_registration`.
