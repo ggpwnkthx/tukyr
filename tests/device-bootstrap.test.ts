@@ -14,7 +14,7 @@
  */
 
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { IssuerKeys } from "../src/auth/issuer.ts";
 import { createGatewayKey } from "../src/auth/minted.ts";
@@ -174,6 +174,8 @@ interface Harness {
   authenticate(live: Live, token: string, key: MemberKey | null, deviceId?: string | null): Promise<Record<string, unknown>>;
   /** The names of the records of the devices in the data directory. */
   deviceRecords(): string[];
+  /** The directory of the data of the gateway. */
+  dataDir(): string;
   /** Stops the gateway and keeps its log lines, without closing the issuer and the files of the test. */
   finish(): Promise<void>;
   /** Stops the gateway and closes everything that the test opened. */
@@ -443,6 +445,11 @@ async function harness(
       const directory = join(dataDir, "device");
       return existsSync(directory) ? readdirSync(directory).sort() : [];
     },
+    dataDir(): string {
+      const directory = environment.env.DATA_DIR;
+      if (directory === undefined) throw new Error("The test environment has no data directory.");
+      return directory;
+    },
     finish(): Promise<void> {
       finished ??= gateway.stop().then(() => {
         const lines = logged.mock.calls.map((args: unknown[]) => args.map(String).join(" "));
@@ -693,6 +700,44 @@ describe("the first registration of a device", () => {
     // The token registers the device it names.
     expect((await h.register(token, member.member, clientDevice("d2"))).status).toBe(201);
     expect(h.deviceRecords().length).toBe(2);
+  });
+
+  test("a registration token follows the rule of the takeover of POST /v1/devices", async () => {
+    const h = await harness();
+    const holderKey = await createMemberKey();
+    // The account `a2` holds the device `d1`, whose token is the subscription of `d1`.
+    expect((await registerWithIssuer(h, "a2", "d1", holderKey)).status).toBe(201);
+    const records = h.deviceRecords();
+    expect(records).toEqual(["a2%2Fd1"]);
+    const holder = readFileSync(join(h.dataDir(), "device", "a2%2Fd1"), "utf8");
+
+    // The account `a1` holds a registration token for the device of `a2`.
+    const member = await memberOf(h);
+    const token = await registrationToken(h, member, "d1");
+
+    // A registration with another push token is refused as it is with a connection token, and nothing is written.
+    const refused = await h.register(token, member.member, clientDevice("d1", subscription("other")));
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toEqual({
+      type: "about:blank",
+      title: "Conflict",
+      status: 409,
+      detail: "The device identifier belongs to another account.",
+    });
+    expect(h.deviceRecords()).toEqual(records);
+    expect(readFileSync(join(h.dataDir(), "device", "a2%2Fd1"), "utf8")).toBe(holder);
+
+    // A registration with the push token of the holder takes the device over, as it does with a connection token.
+    const taken = await h.register(token, member.member, clientDevice("d1"));
+    expect(taken.status).toBe(201);
+    expect(await taken.json()).toEqual({ status: 201, kind: "client", device_id: "d1" });
+    expect(h.deviceRecords()).toEqual(["a1%2Fd1"]);
+
+    // The new holder exchanges its pair for a connection token of the device, which opens a session.
+    const connection = await minted(await h.exchange({ ...member, deviceId: "d1" }));
+    const live = await h.connect();
+    expect(await h.authenticate(live, connection.token, member.member, "d1")).toMatchObject({ type: "authenticated", account: "a1", device_id: "d1" });
+    live.close();
   });
 
   test("a registration token needs the proof of possession of its key", async () => {
