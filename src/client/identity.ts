@@ -8,9 +8,12 @@
  * which is the member `x` of its JSON Web Key.
  *
  * `loadIdentity` reads the two key pairs from the encrypted storage of the
- * library and makes two new key pairs if the storage holds none. The private
- * identity key stays inside this module: it signs the device certificate of
- * its own device and nothing else, and no exported function gives it.
+ * library and makes two new key pairs if the storage holds none. Reading,
+ * making and storing take one turn on the storage (see `inTurn` in
+ * `store.ts`), so two starts at the same moment give the same keys. The
+ * private identity key stays inside this module: it signs the device
+ * certificate of its own device and nothing else, and no exported function
+ * gives it.
  *
  * ## The device certificate
  *
@@ -35,7 +38,7 @@
 
 import { failure, success, type Failure, type Outcome } from "../result.ts";
 import { fromBase64Url, isBytes, isPublicKey, toBase64Url } from "./keys.ts";
-import type { SealedStore } from "./store.ts";
+import { inTurn, type SealedStore } from "./store.ts";
 
 /** The identity of one client device of one account. */
 export interface Identity {
@@ -112,31 +115,42 @@ const encoder = new TextEncoder();
  * certificate. A storage that holds the identity of another account gives the
  * failure `account`, and a stored value that is no identity gives the failure
  * `identity`.
+ *
+ * The read, the making and the write take one turn on the storage, also for
+ * two sealed storages over one storage of bytes. Two calls that start at the
+ * same moment on an empty storage therefore give the same keys: the second
+ * call reads the keys that the first call stored, and no caller holds a key
+ * that the storage does not hold.
  */
 export async function loadIdentity(store: SealedStore, account: string, deviceId: string): Promise<Outcome<Identity>> {
+  const record = await inTurn(store, () => loadRecord(store, account));
+  if (!record.ok) return record;
+  return success(await openIdentity(record.value, deviceId));
+}
+
+/** Reads the stored keys of the identity, or makes two key pairs and stores them if the storage holds none. */
+async function loadRecord(store: SealedStore, account: string): Promise<Outcome<StoredIdentity>> {
   const stored = await store.read(STORAGE_KEY);
   if (!stored.ok) return stored;
 
-  let record: StoredIdentity;
-  if (stored.value === null) {
-    record = {
-      account,
-      identityKey: await generateKey(),
-      signatureKey: await generateKey(),
-    };
-    const written = await store.write(
-      STORAGE_KEY,
-      JSON.stringify({ account, identity_key: record.identityKey, signature_key: record.signatureKey }),
-    );
-    if (!written.ok) return written;
-  } else {
+  if (stored.value !== null) {
     const parsed = parseStored(stored.value);
     if (parsed === null) return refused("identity");
     if (parsed.account !== account) return refused("account");
-    record = parsed;
+    return success(parsed);
   }
 
-  return success(await openIdentity(record, deviceId));
+  const record: StoredIdentity = {
+    account,
+    identityKey: await generateKey(),
+    signatureKey: await generateKey(),
+  };
+  const written = await store.write(
+    STORAGE_KEY,
+    JSON.stringify({ account, identity_key: record.identityKey, signature_key: record.signatureKey }),
+  );
+  if (!written.ok) return written;
+  return success(record);
 }
 
 /**

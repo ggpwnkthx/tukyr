@@ -465,3 +465,68 @@ test("IDN-44: a key of small order is refused", async () => {
     signatureKey: x,
   });
 });
+
+test("IDN-1: two first starts at the same moment give one identity key", async () => {
+  const store = memoryStore();
+  const key = await storageKey();
+  const sealed = openSealedStore(store, key);
+
+  // Three starts of a client on an empty storage at the same moment: two over one sealed storage, one over
+  // a second sealed storage of the same storage of bytes.
+  const [first, second, third] = await Promise.all([
+    loadIdentity(sealed, "a1", "d1"),
+    loadIdentity(sealed, "a1", "d2"),
+    loadIdentity(openSealedStore(store, key), "a1", "d3"),
+  ]);
+  const d1 = expectValue(first);
+  const d2 = expectValue(second);
+  const d3 = expectValue(third);
+  const signatureKey = await publicKey(d1.signatureKeys.publicKey);
+
+  // Every start got the same identity key and the same signature key, and the certificate of its own device.
+  expect(d2.identityKey).toBe(d1.identityKey);
+  expect(d3.identityKey).toBe(d1.identityKey);
+  expect(await publicKey(d2.signatureKeys.publicKey)).toBe(signatureKey);
+  expect(await publicKey(d3.signatureKeys.publicKey)).toBe(signatureKey);
+  expect(expectValue(await readCertificate(d1.certificate))).toEqual({ account: "a1", deviceId: "d1", identityKey: d1.identityKey, signatureKey });
+  expect(expectValue(await readCertificate(d2.certificate))).toEqual({ account: "a1", deviceId: "d2", identityKey: d1.identityKey, signatureKey });
+  expect(expectValue(await readCertificate(d3.certificate))).toEqual({ account: "a1", deviceId: "d3", identityKey: d1.identityKey, signatureKey });
+
+  // The storage holds the keys that every caller uses: a later start reads them, and the device of a later
+  // start signs with the identity key of the first start.
+  const later = expectValue(await loadIdentity(openSealedStore(store, key), "a1", "d1"));
+  expect(later.identityKey).toBe(d1.identityKey);
+  expect(later.certificate).toBe(d1.certificate);
+  const bytes = new TextEncoder().encode("a message of the device");
+  const leafKey = await crypto.subtle.importKey("jwk", { kty: "OKP", crv: "Ed25519", x: signatureKey }, { name: "Ed25519" }, false, ["verify"]);
+  expect(await crypto.subtle.verify({ name: "Ed25519" }, leafKey, decode(await later.sign(bytes)), bytes)).toBe(true);
+
+  // The certificate that a start gives is valid for the identity key of the storage: a leaf of another
+  // device with the signature key of this identity passes the check of the stored key.
+  const identityKey = await crypto.subtle.importKey("jwk", { kty: "OKP", crv: "Ed25519", x: later.identityKey }, { name: "Ed25519" }, false, ["verify"]);
+  const { payload, signature } = partsOf(d3.certificate);
+  const prefix = Buffer.from("tukyr device certificate v1");
+  const signed = Buffer.concat([prefix, Buffer.from([0]), decode(payload)]);
+  expect(await crypto.subtle.verify({ name: "Ed25519" }, identityKey, decode(signature), signed)).toBe(true);
+
+  // A start whose storage fails does not hold up the next start: the next start makes the identity.
+  let fails = true;
+  const flaky = openSealedStore(
+    {
+      ...memoryStore(),
+      read: async (name: string): Promise<Uint8Array | null> => {
+        if (fails) {
+          fails = false;
+          throw new Error("The storage of the test fails.");
+        }
+        return store.read(name);
+      },
+    },
+    key,
+  );
+  const [failed, made] = await Promise.all([loadIdentity(flaky, "a1", "d1"), loadIdentity(flaky, "a1", "d2")]);
+  expect(failed.ok).toBe(false);
+  if (failed.kind !== "unknown") throw new Error("The result is not an unknown outcome.");
+  expect(made.ok).toBe(true);
+  expect(expectValue(await loadIdentity(openSealedStore(store, key), "a1", "d1")).identityKey).toBe(d1.identityKey);
+});
