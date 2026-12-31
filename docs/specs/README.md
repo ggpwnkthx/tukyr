@@ -34,7 +34,7 @@ The decisions in `decisions.md` refer to these rules by number.
 | Number | Rule | Reason |
 | --- | --- | --- |
 | 1 | A feature that needs a decision of the project owner stays off until the configuration turns it on. | A gateway with an empty configuration then accepts no session and no message. |
-| 2 | A secret stays out of URLs, logs, audit events, metrics and answers. | These places outlive the request, and other systems copy them. |
+| 2 | A secret stays out of URLs, logs, audit events, metrics and answers. The one exception is the minted token in the answer of the token exchange to its owner (D-24). | These places outlive the request, and other systems copy them. |
 | 3 | The content of a message stays out of push payloads and logs. | A provider and a log are outside the control of the product. |
 | 4 | Every limit has a number, a unit and a configured default. | An operator can then change a limit without a new build. |
 | 5 | Every call to another system has a defined result and a defined retry. | A network call can fail in the middle, and the gateway needs to know what to do next. |

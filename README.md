@@ -26,18 +26,19 @@ Every other setting is optional and has a default. `src/config.ts` lists them al
 - A service can publish only when a rule of `PUBLISH_POLICY` permits it.
 - The routes of an operator need `OPERATOR_KEYS`.
 - The path `/readyz` answers 503 until the keys of the token issuer can be read.
-- The token exchange `POST /v1/token` exists only when `TOKEN_EXCHANGE_ISSUERS` lists an issuer. Without the setting the path answers 404.
+- The token exchange `POST /v1/token` exists only when `TOKEN_EXCHANGE_ISSUERS` lists an issuer. Without the setting the path answers 404. The setting needs `PUBLIC_ORIGIN`, which is the issuer of the minted tokens, and it must not list `PUBLIC_ORIGIN` as an issuer.
 
 ### The token exchange
 
 A token issuer such as authentik gives an access token that names no key, so the gateway cannot use it as a connection token.
 The token exchange turns the access token and the ID token of one token response, with two proofs of possession, into a short-lived connection token that the gateway mints itself.
+With `"purpose": "device_registration"` and a `device_id` in the body, it gives a registration token for the first registration of a device: it is valid for at most 60 seconds, only at `POST /v1/devices` and only for that device.
 Four optional settings belong to the exchange and to the sign-in of the web app.
 With none of them set, the gateway behaves as it does without them.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `TOKEN_EXCHANGE_ISSUERS` | absent | A JSON list of the issuers whose token pairs the exchange accepts, for example `[{"issuer":"https://auth.example/application/o/tukyr-app/","audience":"tukyr-app","token_types":["JWT"]}]`. `issuer` is the exact value of the `iss` claim, and `audience` is the value that the `aud` claim of the access token must contain. `token_types` is the allowlist of the `typ` header of the access token at the exchange; its default is `["at+jwt"]`, and authentik needs `["JWT"]`. If the setting is absent, the exchange does not exist and `POST /v1/token` answers 404. |
+| `TOKEN_EXCHANGE_ISSUERS` | absent | A JSON list of the issuers whose token pairs the exchange accepts, for example `[{"issuer":"https://auth.example/application/o/tukyr-app/","audience":"tukyr-app","token_types":["JWT"]}]`. `issuer` is the exact value of the `iss` claim, and `audience` is the value that the `aud` claim of the access token must contain. `token_types` is the allowlist of the `typ` header of the access token at the exchange; its default is `["at+jwt"]`, and authentik needs `["JWT"]`. If the setting is absent, the exchange does not exist and `POST /v1/token` answers 404. If it is set, `PUBLIC_ORIGIN` is required and must not be a listed issuer, and `OIDC_SCOPE` must not be `device_registration`. |
 | `TOKEN_EXCHANGE_REQUESTS_PER_MINUTE` | 10 | The maximum number of exchange requests of one account in one minute. |
 | `OIDC_SIGNIN_SCOPES` | absent, which means `OIDC_SCOPE` alone | The space separated scopes of the web sign-in. `bound_key` among them turns on the issuer-asserted binding of the sign-in. |
 | `OIDC_SIGNIN_CODE_HASH_CLAIM` | absent | The name of the claim that carries the hash of the code in the token request of the sign-in. The only value is `c_s256`. |

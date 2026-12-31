@@ -15,13 +15,14 @@ This guide includes:
 - the providers of authentik and their settings
 - the environment of the gateway
 - the connection of a service, from its bootstrap to its offboarding
+- the first registration of the device of an app
 - the refusals of the gateway and their causes
 - the order of a migration
 
 This guide does not include:
 
 - the installation of authentik and the flows of its users. The documentation of authentik has them.
-- the checks of the exchange. `docs/specs/gateway/gateway.md` has them: GTW-43 to GTW-72.
+- the checks of the exchange. `docs/specs/gateway/gateway.md` has them: GTW-43 to GTW-83.
 - the sign-in of the web app. `docs/specs/web-app/web-app.md` has it: WEB-7 to WEB-51.
 
 ## 2. What the gateway expects from the issuer
@@ -34,7 +35,7 @@ The table below gives the shape of the two tokens in authentik 2026.11.1.
 | Access token | `typ` is `JWT`, `alg` is `RS256` | `iss`, `sub`, `aud` (a string), `azp`, `scope`, `exp`, `iat`, `auth_time`, `acr`, `jti`, `uid`, and `nonce` in the authorization code grant. It has no `cnf` claim. |
 | ID token | `typ` is `dpop+id_token` | `cnf` with a `jwk` member that holds the canonical public key of the bound key. It has the same `jti` and the same `sub` as the access token. It has no `scope` claim. |
 
-The gateway depends on two facts:
+The gateway depends on three facts:
 
 - **The pairing by `jti`.** The gateway pairs the access token and the ID token by their `jti` claim, and it refuses a pair whose `jti` claims are absent or differ (`Unpaired tokens`).
   authentik does not document this pairing.
@@ -42,6 +43,9 @@ The gateway depends on two facts:
   If a later version of authentik drops the pairing, the gateway refuses every pair of that version.
 - **The scope of the access token.** The gateway checks that the `scope` claim of the access token contains the scope `OIDC_SCOPE`.
   An ID token has no `scope` claim, so the gateway cannot check the scope on the ID token.
+- **The type of the ID token.** The gateway accepts only the type `dpop+id_token`.
+  A pair that was made without the scope `bound_key` has an ID token of the type `JWT`, and the gateway refuses it as `Invalid ID token`.
+  A token of the type `dpop+id_token` without a usable `cnf` claim is refused as `Unbound token`.
 
 The access token of authentik is never a connection token.
 A session and a route of the gateway accept only a connection token of the type `at+jwt` that names the Ed25519 signature key of its member.
@@ -79,7 +83,7 @@ The names are those of the administration interface of authentik; check them in 
 | Encryption key | None. | The gateway cannot read an encrypted ID token. |
 | Scopes | The scope mappings of section 3.3. | The gateway needs the scope `tukyr`, the binding and, for a service, a refresh token. |
 | Subject mode | A readable and stable mode, the same for every provider. | Section 3.4. |
-| Access token validity | At most `TOKEN_MAX_LIFETIME_SECONDS` of the gateway, which is 3600 seconds by default. | The gateway refuses an access token whose lifetime is longer. |
+| Access token validity | 30 minutes, which is at most `TOKEN_MAX_LIFETIME_SECONDS` of the gateway (3600 seconds by default). | The gateway refuses an access token whose lifetime is longer. A service exchanges a fresh pair about every half hour. |
 | Refresh token validity | The time after which a service needs a new bootstrap. | Section 3.5. |
 | Redirect URI | `https://gateway.example/auth/callback`, for the provider of the web sign-in. | The gateway receives the code of the sign-in at this address. |
 
@@ -99,6 +103,7 @@ Attach these scope mappings to each provider:
 
 | Scope mapping | Scope name | Why |
 | --- | --- | --- |
+| `goauthentik.io/providers/oauth2/scope-openid` (managed) | `openid` | The web sign-in asks for `openid`, and the provider returns an ID token for it. |
 | `goauthentik.io/providers/oauth2/scope-bound_key` (managed) | `bound_key` | A client that asks for this scope gets a token pair whose ID token names the bound key in its `cnf` claim. |
 | `goauthentik.io/providers/oauth2/scope-offline_access` (managed) | `offline_access` | A client that asks for this scope gets a refresh token. A service needs it; the web sign-in does not. |
 | A scope mapping of your own | `tukyr` | The gateway checks that the `scope` claim of the access token contains `OIDC_SCOPE`, which is `tukyr` in this guide. |
@@ -116,7 +121,7 @@ The `sub` claim of a token pair is the account of Tukyr.
 The subject mode of the provider decides which value the `sub` claim has.
 Choose a mode with these three properties:
 
-- **Readable.** An operator reads the account in the logs, in the publish policy and in the revocation.
+- **Readable.** An operator reads the account in the publish policy and in the revocation.
   The mode `username` is readable; the guide uses it in its examples.
 - **Stable.** The value of a user never changes.
   Never rename a user: a new username is a new account in Tukyr, and the groups and the grants of the old account stay with the old account.
@@ -132,7 +137,8 @@ The subject of the user of a service is the identifier of the service in `PUBLIS
 
 The access token validity of a provider is the lifetime of its access tokens.
 The gateway refuses an access token whose lifetime `exp` minus `iat` is longer than `TOKEN_MAX_LIFETIME_SECONDS`, which is 3600 seconds by default.
-Set the validity to 60 minutes, or lower it and let the services refresh and exchange more often.
+Set the validity to 30 minutes: a service exchanges a fresh pair about every half hour, and a pair of 30 minutes is renewed at each exchange.
+A lower value is possible, and the service then refreshes and exchanges more often.
 
 The `refresh_token_validity` of a provider is the time during which a service refreshes its token pair without a person.
 A shorter value means that a person approves a new bootstrap more often.
@@ -142,7 +148,7 @@ A longer value means that a stolen refresh token stays useful longer, although i
 
 - A person has one user in authentik.
 - Every service has a user of its own.
-  Two services never share one user: the publish policy and the logs could not tell them apart, and the offboarding of one service would cut the other.
+  Two services never share one user: the publish policy could not tell them apart, and the offboarding of one service would cut the other.
 - A service user has no interactive sign-in, and its password is not a secret of the service: the service authenticates with its key and its tokens.
 
 ### 3.7 The clocks
@@ -194,12 +200,16 @@ The settings of the exchange:
 - `OIDC_ISSUER`, `OIDC_AUDIENCE` and `OIDC_SCOPE` name the provider of the web sign-in.
   The `audience` of an entry of `TOKEN_EXCHANGE_ISSUERS` is the value of the `aud` claim of the access token of that issuer, which is the client identifier of its provider in authentik 2026.11.1.
   Read it from a decoded access token of the test installation.
-- The provider of the web sign-in is in `TOKEN_EXCHANGE_ISSUERS` as well: the sign-in of a person exchanges its own token pair.
+- The provider of the web sign-in is in `TOKEN_EXCHANGE_ISSUERS` as well: the bound sign-in checks its token pair with the entry whose issuer is `OIDC_ISSUER`, and it runs no exchange (`docs/specs/web-app/web-app.md` section 4.9).
 - `token_types` is `["JWT"]` for both providers, because the access token of authentik has the type `JWT`.
   The default of `token_types` is `["at+jwt"]`, which authentik does not use.
 - `OIDC_SIGNIN_SCOPES` holds `openid`, so that the provider returns an ID token, `tukyr`, which the exchange checks, and `bound_key`, which turns on the binding of the sign-in.
-- `OIDC_SIGNIN_CODE_HASH_CLAIM=c_s256` makes the sign-in send the hash of its code in the token request.
-  Set it when the token endpoint of the provider requires that claim, as the device code flow of section 5.2 does.
+- `OIDC_SIGNIN_CODE_HASH_CLAIM=c_s256` makes the sign-in put the claim `c_s256` with the hash of its code into the proof of possession of the token request.
+  authentik requires that claim for a bound authorization code grant and for the device code grant, and not for a refresh.
+  The claim is in the proof, and it is not a parameter of the body.
+- `PUBLIC_ORIGIN` is necessary when `TOKEN_EXCHANGE_ISSUERS` is set: it is the issuer of the minted tokens and the address of the `htu` claim of the proofs.
+  The gateway does not start without it, and it must not be a listed issuer.
+  `OIDC_SCOPE` must not be `device_registration`.
 
 With one public provider for everything, the environment has one entry in `TOKEN_EXCHANGE_ISSUERS`, `OIDC_ISSUER` and `OIDC_AUDIENCE` name that provider, and `OIDC_CLIENT_SECRET_FILE` is absent.
 
@@ -247,7 +257,8 @@ It gives the service its first token pair and its refresh token.
 5. The answer holds the access token, the ID token and the refresh token.
    The service stores the refresh token in its secret store.
 
-A refresh request carries the proof of the bound key and no `c_s256`, because it has no code.
+A refresh request carries the proof of the bound key.
+authentik requires no `c_s256` for a refresh.
 
 ### 5.3 The exchange and the session
 
@@ -298,7 +309,58 @@ After a restart of the gateway every minted token is void: the service exchanges
    The gateway closes the sessions of the account and refuses its exchanges with `Account revoked`.
    Remove the revocation only after the service has a new bound key and a new bootstrap.
 
-## 6. When the gateway refuses
+## 6. An app registers a new device
+
+An app is a client device: it holds a signature key and can be a member of a group.
+A new device has no connection token, and the gateway registers a device only for a member that presents a token.
+The registration token of the exchange closes that circle.
+It is valid for at most 60 seconds, only at `POST /v1/devices`, and only for the device identifier of its claim.
+
+The order for a new device is this:
+
+1. The app creates its two key pairs (section 5.1): the bound key and the Ed25519 signature key.
+2. The app gets a token pair from the provider of the apps with the authorization code flow and PKCE.
+   - The redirect address of the app is in the redirect URIs of the provider.
+   - The authorization request carries `client_id`, `response_type=code`, `redirect_uri`, `code_challenge`, `code_challenge_method=S256`, `scope=openid tukyr bound_key` and `dpop_jkt=<key thumbprint of the bound key>`.
+   - A person signs in, and the app receives the code at its redirect address.
+   - The token request carries `grant_type=authorization_code`, `code`, `code_verifier`, `client_id` and `redirect_uri`, and the header `DPoP`.
+     The proof is signed by the bound key and carries the claim `c_s256` with the base64url of the SHA-256 hash of the code.
+   - The answer holds the access token and the ID token.
+3. The app exchanges the pair for a registration token:
+
+   ```
+   POST /v1/token
+   Authorization: DPoP <access token>
+   DPoP: <signature proof>
+   Content-Type: application/json
+
+   {"id_token":"<ID token>","binding_proof":"<binding proof>","device_id":"<device identifier>","purpose":"device_registration"}
+   ```
+
+   The tokens, the proofs and the order of the checks are the same as in section 5.3.
+   Only the last check differs: the device need not be registered.
+4. The app registers its device with the registration token:
+
+   ```
+   POST /v1/devices
+   Authorization: DPoP <registration token>
+   DPoP: <proof of possession of the signature key>
+   Content-Type: application/json
+
+   {"device_id":"<device identifier>","platform":"<platform>","token":"<device token>","key_packages":[...]}
+   ```
+
+   The `device_id` must be the device identifier of the registration token.
+   The gateway answers 403 for another device, 201 for a new device and 200 for a known device.
+5. The app makes the normal exchange of section 5.3, without `purpose`, and gets its connection token.
+6. The app opens a session at `/v1/connect` and sends an `authenticate` frame with the connection token, the device identifier and a proof of possession of the signature key.
+
+The registration token is void after a restart of the gateway, like every minted token: the app then exchanges again.
+A device that is registered makes the normal exchange only.
+A normal exchange for a device that is not registered, or for a notifier, is refused with `Device not permitted`.
+Another value of `purpose`, or the purpose `device_registration` without a `device_id`, is refused with `Invalid exchange request`.
+
+## 7. When the gateway refuses
 
 The table below gives the cause of each refusal of the exchange.
 The gateway answers with a problem document whose `title` is the title of the table.
@@ -306,22 +368,25 @@ The gateway answers with a problem document whose `title` is the title of the ta
 | Status | Title | What to check |
 | --- | --- | --- |
 | 404 | `Not Found` | `TOKEN_EXCHANGE_ISSUERS` is absent or the path is wrong. |
-| 400 | `Invalid exchange request` | The body has other keys than `id_token`, `binding_proof` and `device_id`, or a key is missing. |
+| 400 | `Invalid exchange request` | The body has other keys than `id_token`, `binding_proof`, `device_id` and `purpose`, or a key is missing, or `purpose` holds another value than `device_registration`, or `purpose` is `device_registration` without a `device_id`. |
 | 401 | `Invalid access token` | The `issuer` or the `audience` of the entry, the type in `token_types`, the scope `tukyr`, the lifetime, the signature or the validity times. |
-| 401 | `Invalid ID token` | The issuer, the audience, the signature, the lifetime or the validity times of the ID token. |
-| 401 | `Unbound token` | The ID token has no `cnf` claim. The request did not ask for the scope `bound_key`, or the provider has no scope mapping for it. |
+| 401 | `Invalid ID token` | The type of the ID token is not `dpop+id_token`, or the issuer, the audience, the signature, the lifetime or the validity times are wrong. A pair that was made without the scope `bound_key` has the type `JWT`. |
+| 401 | `Unbound token` | The ID token has the type `dpop+id_token` and no `cnf` claim. |
 | 401 | `Unsupported binding key` | The `cnf` claim holds a key of a type that the gateway does not support. Use an EC or RSA bound key. |
 | 401 | `Unpaired tokens` | The two tokens have no `jti` claim or different `jti` claims. The version of authentik does not pair them. |
 | 401 | `Subject mismatch` | The two tokens have different `sub` claims. |
 | 401 | `Invalid binding proof` | The binding proof is not signed by the bound key of the ID token, or its `htm`, `htu`, `iat`, `jti`, `ath` or `signature_jkt` is wrong. Check the clocks. |
 | 401 | `Invalid signature proof` | The signature proof is not signed by the key of `signature_jkt`, or one of its claims is wrong, or its `jti` was used before. |
 | 403 | `Account revoked` | The account is revoked at the gateway. |
-| 403 | `Device not permitted` | The `device_id` is not registered to the account of the pair. |
+| 403 | `Device not permitted` | The request has no `purpose`, and the `device_id` names a device that is not registered to the account of the pair or names a notifier. |
 | 403 | `Service not permitted` | No rule of `PUBLISH_POLICY` names the subject of the pair. |
 | 429 | `Too Many Requests` | The account sends more than `TOKEN_EXCHANGE_REQUESTS_PER_MINUTE` requests in one minute. |
 | 503 | `Issuer unavailable` | The gateway cannot read the metadata or the keys of the listed issuer. Check the network, the address and the certificate. |
+| 403 | — | A device registration at `POST /v1/devices` with a registration token whose `device_id` claim names another device. |
 
-## 7. Migration
+The gateway does not start, and it names the setting, when `TOKEN_EXCHANGE_ISSUERS` is set without `PUBLIC_ORIGIN`, when `PUBLIC_ORIGIN` is a listed issuer, or when `OIDC_SCOPE` is `device_registration`.
+
+## 8. Migration
 
 Without `TOKEN_EXCHANGE_ISSUERS`, `OIDC_SIGNIN_SCOPES` and `OIDC_SIGNIN_CODE_HASH_CLAIM`, and with the default of `TOKEN_EXCHANGE_REQUESTS_PER_MINUTE`, the gateway behaves as it does without these settings.
 The path `/v1/token` answers 404, and the web sign-in uses `OIDC_SCOPE` alone.
@@ -330,14 +395,15 @@ A migration to authentik follows this order:
 
 1. Configure authentik: the providers of section 3, the scope mappings, the users and the service users.
 2. Decode a token pair of each provider and compare it with section 2.
-3. Set `OIDC_ALGORITHMS=RS256`, `OIDC_ISSUER`, `OIDC_AUDIENCE` and `OIDC_SCOPE` for the provider of the web sign-in.
+3. Set `PUBLIC_ORIGIN` if it is not set, then `OIDC_ALGORITHMS=RS256`, `OIDC_ISSUER`, `OIDC_AUDIENCE` and `OIDC_SCOPE` for the provider of the web sign-in.
 4. Set `OIDC_SIGNIN_SCOPES` with `bound_key`, and `OIDC_SIGNIN_CODE_HASH_CLAIM=c_s256`.
-5. Set `TOKEN_EXCHANGE_ISSUERS` for both providers.
+5. Set `TOKEN_EXCHANGE_ISSUERS` for both providers. The gateway then needs `PUBLIC_ORIGIN`, and it must not list `PUBLIC_ORIGIN` as an issuer.
 6. Set `TOKEN_EXCHANGE_REQUESTS_PER_MINUTE` if the default of 10 does not fit.
 7. Restart the gateway.
    Every sign-in session ends with the restart, and every minted token of the earlier process is void.
 8. Sign in with a person and check the session of the web app.
-9. Bootstrap one service and check its exchange, its session and its refresh.
+9. Register a new device of an app with the registration token (section 6).
+10. Bootstrap one service and check its exchange, its session and its refresh.
 
 The way back is the same order without step 1 and step 2: remove `TOKEN_EXCHANGE_ISSUERS`, then the settings of the sign-in.
 The gateway then needs a token issuer whose access token is a connection token of the type `at+jwt` with a `cnf.jkt` claim; the access token of authentik is not one.

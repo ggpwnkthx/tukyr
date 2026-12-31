@@ -11,7 +11,7 @@ The column "Status" has one of these values:
 - "Needs the project owner". Only the project owner can decide the question. The row names the requirement that holds until then.
 
 If a decision changes, change the requirements that the row names, then write the new date in the last column.
-A number in this file does not change. The next free number is D-25.
+A number in this file does not change. The next free number is D-26.
 
 The column "Basis" gives the reason of each decision:
 
@@ -76,7 +76,7 @@ The decisions of this section give that way.
 
 | Number | Decision | Basis | Requirements | Status |
 | --- | --- | --- | --- | --- |
-| D-17 | The gateway exchanges a token pair of a listed issuer and two proofs of possession for a connection token that the gateway mints itself, at the path `POST /v1/token`. The access token of a listed issuer is never a connection token. | Statement of the project owner, because authentik 2026.11.1 puts no `cnf` claim into its access token and binds no Ed25519 key, so the gateway cannot check that access token as a connection token. | GTW-43 to GTW-72 of Gateway, SES-42 to SES-44 of Session and WEB-42 to WEB-51 of Web app. | Decided 2026-12-31 |
+| D-17 | The gateway exchanges a token pair of a listed issuer and two proofs of possession for a connection token that the gateway mints itself, at the path `POST /v1/token`. The access token of a listed issuer is never a connection token. | Statement of the project owner, because authentik 2026.11.1 puts no `cnf` claim into its access token and binds no Ed25519 key, so the gateway cannot check that access token as a connection token. | GTW-43 to GTW-83 of Gateway, SES-42 to SES-45 of Session, PSH-53 of Push notifications and WEB-42 to WEB-51 of Web app. | Decided 2026-12-31 |
 | D-18 | The member does not present the ID token with every request. Rejected. | Statement of the project owner, because an ID token has no `scope` claim and is not an access token, and a token in every request is a token that can be stolen in more places. | GTW-51 and GTW-53 of Gateway. | Decided 2026-12-31 |
 | D-19 | The gateway does not accept the type `JWT` of an access token as a connection token. Rejected. | Statement of the project owner, because the access token of authentik names no key, and a token without a `cnf` claim is a bearer token. | GTW-52 of Gateway, SES-9 and SES-12 of Session. | Decided 2026-12-31 |
 | D-20 | The `cnf` claim of the ID token is not optional at the exchange. Rejected. | Statement of the project owner, because a pair without a binding lets its holder name any signature key, which is trust on first use. | GTW-55 and GTW-56 of Gateway. | Decided 2026-12-31 |
@@ -84,6 +84,7 @@ The decisions of this section give that way.
 | D-22 | The minted token names the Ed25519 signature key of the member in its `cnf.jkt` claim, and not the bound key. | Statement of the project owner, because a session and a route accept only a proof of possession that the signature key signs, and authentik binds an EC or RSA key, never an Ed25519 key. | GTW-60 and GTW-68 of Gateway, SES-42 of Session. | Decided 2026-12-31 |
 | D-23 | The allowlist of the type `typ` in `token_types` applies only at the exchange, and only together with a verified binding. A session and a route keep the type `at+jwt`. | Statement of the project owner, because the type `JWT` says nothing about the binding of a token, and the exchange accepts it only with the `cnf` claim of the ID token, the binding proof and the signature proof. | GTW-52 of Gateway, SES-9 of Session. | Decided 2026-12-31 |
 | D-24 | Design rule 2 has one exception: the answer of the exchange carries the minted token to the member that proved possession of both keys. | Statement of the project owner, because the member cannot get the minted token in another way. | GTW-66 and GTW-71 of Gateway. | Decided 2026-12-31 |
+| D-25 | The exchange mints a registration token for the first registration of a device. The body of the request may hold `purpose` with the value `device_registration` together with a `device_id`. The tokens, the proofs and the order of the checks are the same, and only the last check differs: the device need not be registered. The registration token has the scope `device_registration`, the claim `device_id`, the `cnf.jkt` of the signature key and a lifetime of at most 60 seconds. Only `POST /v1/devices` accepts it, with a proof of possession and only for that device. The client then makes the normal exchange. | Statement of the project owner, because the exchange needs a registered device and the registration of a device needs a connection token, so a new device could not start without a registration token. | GTW-76 to GTW-83 of Gateway, SES-45 of Session and PSH-53 of Push notifications. | Decided 2026-12-31 |
 
 ### 7.1 The properties that the exchange keeps
 
@@ -100,7 +101,8 @@ It changes none of the properties of the table below.
 | An ID token is never an access token and never a connection token. | The exchange checks the type allowlist and the scope on the access token. A session and a route accept only the type `at+jwt`. |
 | No proof is skipped. | The exchange checks the binding proof and then the signature proof, and a missing proof is a refusal. |
 | No relaxation of issuer, audience, scope or lifetime. | The exchange checks the issuer, the audience, the scope and the lifetime of the access token against the listed issuer. A minted token passes the same checks as a connection token of the token issuer. |
-| No token, claim, proof, key or secret in a log or in an error message. | The exchange logs the event and the result, and its error answers hold a title and a fixed detail. The only secret in an answer is the minted token, which goes to the member that asked for it. |
+| No token, claim, proof, key or secret in a log or in an error message. | The exchange writes no log line about a request, and its error answers hold a title and a fixed detail. The only secret in an answer is the minted token, which goes to the member that asked for it. |
+| A registration token is never a connection token. | Its scope is exactly `device_registration`, so a session and every route except `POST /v1/devices` refuse it. |
 
 ### 7.2 The threats
 
@@ -116,8 +118,10 @@ The table below names each threat that the project owner has considered for the 
 | A thief presents the ID token as an access token. | The type allowlist and the scope check apply to the access token. An ID token has no `scope` claim, so it fails the scope check. |
 | A listed issuer is malicious. | Every listed issuer can assert any `sub`: it can sign a pair for any account with a key of its choice, and the exchange then mints a token for that account. Listing an issuer is a decision to trust it for every account, like the token issuer of the sessions. |
 | The gateway restarts. | The lists of used `jti` values are empty, so a proof that was used before the restart can be used again. A replayed exchange then gives a token that is bound to the signature key of the original request, and only the holder of that key can use it. The key of the gateway is gone, so every minted token of the earlier process is void. |
+| A thief holds the bound key of an account. | The exchange lets the holder of the bound key register a device for its own account, which a connection token of that account could do already. A registration token opens no session and passes no other route. |
+| A thief steals a registration token. | It is valid for at most 60 seconds, only at `POST /v1/devices`, only for the `device_id` of its claim, and only with a proof of possession of the signature key. |
 
-### 7.3 Two facts about authentik 2026.11.1
+### 7.3 Three facts about authentik 2026.11.1
 
 The gateway pairs the access token and the ID token of a token response by their `jti` claim.
 authentik does not document this pairing.
@@ -126,3 +130,7 @@ The gateway refuses a pair whose `jti` claims are absent or differ, so an authen
 
 The gateway checks the scope on the access token.
 An ID token has no `scope` claim, so the gateway cannot check the scope on the ID token.
+
+The gateway accepts only the type `dpop+id_token` for an ID token.
+An authentik pair that was made without the scope `bound_key` has an ID token of the type `JWT`, and the gateway refuses it as `Invalid ID token`.
+A token of the type `dpop+id_token` without a usable `cnf` claim is refused as `Unbound token`.
