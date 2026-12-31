@@ -11,6 +11,7 @@ import { markGroupBroken, openGroupStore, type GroupRecord, type GroupStore } fr
 import { openKeyPackagePool, type KeyPackagePool } from "../src/groups/keypackages.ts";
 import { createRouter, type Router } from "../src/http/router.ts";
 import { openGrantStore, type GrantStore } from "../src/messaging/grants.ts";
+import { openIdempotencyStore } from "../src/messaging/idempotency.ts";
 import {
   acceptPublishRequest,
   checkChannel,
@@ -19,6 +20,7 @@ import {
   type PublishRequest,
   type PublishStores,
 } from "../src/messaging/publish.ts";
+import { createRateLimiter } from "../src/messaging/ratelimit.ts";
 import { openTopicStore, type TopicStore } from "../src/messaging/topics.ts";
 import { failure, success, type Outcome } from "../src/result.ts";
 import { openDeviceStore, type DeviceStore } from "../src/store/devices.ts";
@@ -209,6 +211,8 @@ function gateway(rules: string = RULES, store: RevocationStore = revocations): R
     revocations: store,
     grants,
     clock,
+    idempotency: openIdempotencyStore(records),
+    limiter: createRateLimiter(120, 60, clock),
     maxChars: MAX_CHARS,
   });
   return router;
@@ -216,7 +220,19 @@ function gateway(rules: string = RULES, store: RevocationStore = revocations): R
 
 /** The stores that `acceptPublishRequest` reads in the tests. */
 function stores(): PublishStores {
-  return { policy, devices, groups, records, topics, revocations, grants, clock, maxChars: MAX_CHARS };
+  return {
+    policy,
+    devices,
+    groups,
+    records,
+    topics,
+    revocations,
+    grants,
+    clock,
+    idempotency: openIdempotencyStore(records),
+    limiter: createRateLimiter(120, 60, clock),
+    maxChars: MAX_CHARS,
+  };
 }
 
 /** A request that carries the connection token of an account and a valid proof of possession. */

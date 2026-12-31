@@ -12,6 +12,7 @@ import { openGroupStore, type GroupStore } from "../src/groups/groups.ts";
 import { openKeyPackagePool, type KeyPackagePool } from "../src/groups/keypackages.ts";
 import { createRouter, type Router } from "../src/http/router.ts";
 import { openGrantStore, type GrantStore } from "../src/messaging/grants.ts";
+import { openIdempotencyStore } from "../src/messaging/idempotency.ts";
 import { pendingEventsOf, type PendingEvent } from "../src/messaging/queue.ts";
 import {
   checkPublishRequest,
@@ -20,6 +21,7 @@ import {
   type MessageRecord,
   type PublishRequest,
 } from "../src/messaging/publish.ts";
+import { createRateLimiter } from "../src/messaging/ratelimit.ts";
 import { openTopicStore, type TopicStore } from "../src/messaging/topics.ts";
 import { failure, success, type Outcome } from "../src/result.ts";
 import { openDeviceStore, type DeviceStore } from "../src/store/devices.ts";
@@ -195,6 +197,8 @@ function gateway(policy: string = RULE, store: RevocationStore = revocations): R
     revocations: store,
     grants,
     clock,
+    idempotency: openIdempotencyStore(records),
+    limiter: createRateLimiter(120, 60, clock),
     maxChars: MAX_CHARS,
   });
   return router;
@@ -406,9 +410,12 @@ test("MSG-5 MSG-6: the answer carries the identifier and the sequence", async ()
   // The first 48 bits of the identifier are the time of the acceptance in milliseconds.
   expect(Number.parseInt(messageId.replaceAll("-", "").slice(0, 12), 16)).toBe(NOW * 1000);
 
-  // The next message of the topic gets the next number, and another topic of the group starts at 1.
-  expect((await accepted(await router.handle(await tokenRequest(first, "a1", publishBody())))).sequence).toBe(2);
-  const news = await accepted(await router.handle(await tokenRequest(first, "a1", publishBody({ topic: "news" }))));
+  // The next message of the topic gets the next number, and another topic of the group starts at 1. Every message of
+  // this test has its own idempotency key: a repeated key gives the first message (M2-S2-T07).
+  expect((await accepted(await router.handle(await tokenRequest(first, "a1", publishBody({ idempotency_key: "k2" }))))).sequence).toBe(2);
+  const news = await accepted(
+    await router.handle(await tokenRequest(first, "a1", publishBody({ topic: "news", idempotency_key: "k3" }))),
+  );
   expect(news.sequence).toBe(1);
 
   // The record of the message holds the text of the application message and no key of the group.
@@ -519,37 +526,39 @@ test("MSG-23: a topic without settings gives a lifetime of 24 hours", async () =
   expect(event?.expiresAt).toBe(NOW + 86_400);
   expect((await messageOf(DEVICE_GROUP, withoutSettings.message_id)).expiresAt).toBe(NOW + 86_400);
 
-  // The settings of the topic of the recipient apply to the message.
+  // The settings of the topic of the recipient apply to the message. Every message of this test has its own
+  // idempotency key: a repeated key gives the first message (M2-S2-T07).
   expect((await topics.set({ account: "a1", topic: "alerts", ttlSeconds: 3600 })).ok).toBe(true);
-  const withSettings = await accepted(await router.handle(await tokenRequest(first, "a1", publishBody())));
+  const withSettings = await accepted(await router.handle(await tokenRequest(first, "a1", publishBody({ idempotency_key: "k2" }))));
   expect(value(await pendingEventsOf(records, "a1", "d1"))[1]?.expiresAt).toBe(NOW + 3600);
   expect((await messageOf(DEVICE_GROUP, withSettings.message_id)).expiresAt).toBe(NOW + 3600);
 
   // The settings of the topic of another account do not apply.
   expect((await topics.set({ account: "a2", topic: "alerts", ttlSeconds: 60 })).ok).toBe(true);
-  await router.handle(await tokenRequest(first, "a1", publishBody()));
+  await router.handle(await tokenRequest(first, "a1", publishBody({ idempotency_key: "k3" })));
   expect(value(await pendingEventsOf(records, "a1", "d1"))[2]?.expiresAt).toBe(NOW + 3600);
 });
 
 test("MSG-24: the shorter time to live wins", async () => {
   const router = gateway();
 
-  // A topic without settings has a lifetime of 24 hours, and the time to live of the sender is shorter.
+  // A topic without settings has a lifetime of 24 hours, and the time to live of the sender is shorter. Every message
+  // of this test has its own idempotency key: a repeated key gives the first message (M2-S2-T07).
   const short = await accepted(await router.handle(await tokenRequest(first, "a1", publishBody({ ttl_seconds: 60 }))));
   expect(value(await pendingEventsOf(records, "a1", "d1"))[0]?.expiresAt).toBe(NOW + 60);
   expect((await messageOf(DEVICE_GROUP, short.message_id)).expiresAt).toBe(NOW + 60);
 
   // The lifetime of the topic is shorter than the time to live of the sender.
   expect((await topics.set({ account: "a1", topic: "alerts", ttlSeconds: 3600 })).ok).toBe(true);
-  await router.handle(await tokenRequest(first, "a1", publishBody({ ttl_seconds: 7200 })));
+  await router.handle(await tokenRequest(first, "a1", publishBody({ ttl_seconds: 7200, idempotency_key: "k2" })));
   expect(value(await pendingEventsOf(records, "a1", "d1"))[1]?.expiresAt).toBe(NOW + 3600);
 
   // The time to live of the sender is shorter than the lifetime of the topic.
-  await router.handle(await tokenRequest(first, "a1", publishBody({ ttl_seconds: 60 })));
+  await router.handle(await tokenRequest(first, "a1", publishBody({ ttl_seconds: 60, idempotency_key: "k3" })));
   expect(value(await pendingEventsOf(records, "a1", "d1"))[2]?.expiresAt).toBe(NOW + 60);
 
   // Without a time to live, the lifetime of the topic is the lifetime of the message.
-  await router.handle(await tokenRequest(first, "a1", publishBody({ ttl_seconds: null })));
+  await router.handle(await tokenRequest(first, "a1", publishBody({ ttl_seconds: null, idempotency_key: "k4" })));
   expect(value(await pendingEventsOf(records, "a1", "d1"))[3]?.expiresAt).toBe(NOW + 3600);
 });
 
@@ -566,8 +575,11 @@ test("an application message above the limit gets 413", async () => {
   const sequences = value(await records.list("topic-sequence"));
   expect(events).toHaveLength(2);
 
-  // One character more is too large: the answer is 413 and nothing is written.
-  const tooLarge = await router.handle(await tokenRequest(first, "a1", publishBody({ message: "A".repeat(MAX_CHARS + 1) })));
+  // One character more is too large: the answer is 413 and nothing is written. Every message of this test has its own
+  // idempotency key: a repeated key with another message gets 409 (M2-S2-T07).
+  const tooLarge = await router.handle(
+    await tokenRequest(first, "a1", publishBody({ message: "A".repeat(MAX_CHARS + 1), idempotency_key: "k2" })),
+  );
   expect(tooLarge.status).toBe(413);
   expect(await tooLarge.json()).toEqual({
     type: "about:blank",
@@ -581,8 +593,8 @@ test("an application message above the limit gets 413", async () => {
   expect(value(await records.list("topic-sequence"))).toEqual(sequences);
 
   // The size of a message is the length of its base64url text, whatever its characters are.
-  expect(await statusOf(router, publishBody({ message: `-${"_".repeat(MAX_CHARS - 1)}` }))).toBe(202);
-  expect(await statusOf(router, publishBody({ message: `-${"_".repeat(MAX_CHARS)}` }))).toBe(413);
+  expect(await statusOf(router, publishBody({ message: `-${"_".repeat(MAX_CHARS - 1)}`, idempotency_key: "k3" }))).toBe(202);
+  expect(await statusOf(router, publishBody({ message: `-${"_".repeat(MAX_CHARS)}`, idempotency_key: "k4" }))).toBe(413);
 });
 
 test("GTW-30: a message for a revoked account gets 403", async () => {
