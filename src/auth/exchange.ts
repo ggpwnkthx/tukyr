@@ -89,9 +89,9 @@ import { bindMember } from "../session/handshake.ts";
 import type { DeviceStore } from "../store/devices.ts";
 import type { RevocationStore } from "../store/revocations.ts";
 import { verifyBindingProof } from "./binding.ts";
-import { decodePart, proofFailure, verifyProof } from "./dpop.ts";
+import { proofFailure, verifyProof } from "./dpop.ts";
 import type { GatewayKey } from "./minted.ts";
-import { verifyTokenPair, type ExchangeIssuerKeys } from "./pair.ts";
+import { unverifiedIssuer, verifyTokenPair, type ExchangeIssuerKeys } from "./pair.ts";
 import type { TokenClaims } from "./tokens.ts";
 
 /** What the token exchange needs. */
@@ -332,21 +332,6 @@ function requestFailure(): Failure {
 /** The message of an outcome that is not a success. */
 function detail(outcome: Failure | Unknown): string {
   return outcome.kind === "failure" ? outcome.message : outcome.cause;
-}
-
-/**
- * The `iss` claim of a token, read before the signature of the token is
- * checked, or `null` if the token is not a JSON Web Token whose payload is a
- * JSON object with a string `iss` claim.
- */
-function unverifiedIssuer(token: string): string | null {
-  const parts = token.split(".");
-  const payloadPart = parts.length === 3 ? parts[1] : undefined;
-  if (payloadPart === undefined) return null;
-  const payload = decodePart(payloadPart);
-  if (payload === null) return null;
-  const issuer = payload.iss;
-  return typeof issuer === "string" ? issuer : null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

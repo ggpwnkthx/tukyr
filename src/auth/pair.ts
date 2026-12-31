@@ -248,8 +248,11 @@ async function boundThumbprint(confirmation: unknown): Promise<Outcome<string>> 
  * The `iss` claim of a token, read before the signature of the token is
  * checked, or `null` if the token is not a JSON Web Token whose header and
  * payload are JSON objects and whose `iss` claim is a string.
+ *
+ * A caller reads the claim to choose the issuer whose keys it asks for. The
+ * claim decides nothing else, because it is not authenticated.
  */
-function unverifiedIssuer(token: string): string | null {
+export function unverifiedIssuer(token: string): string | null {
   const parts = token.split(".");
   if (parts.length !== 3) return null;
   const headerPart = parts[0];
