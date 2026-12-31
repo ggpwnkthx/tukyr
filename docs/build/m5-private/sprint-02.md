@@ -3,7 +3,7 @@
 Milestone: M5 private messages
 Sprint: M5-S2
 Depends on: M5-S1
-Requirements: IDN 4, 12, 35; LIB 1, 3-24, 26-35
+Requirements: IDN 4, 12, 35, 40-41; LIB 1, 3-24, 26-35
 Specifications: docs/specs/identity/identity.md, docs/specs/client/client-library.md
 Tasks: 9
 New dependencies: ts-mls (group encryption of RFC 9420 in the exact version 2.0.0)
@@ -131,7 +131,7 @@ Expected: `4 pass`, `0 fail`; exit code 0.
 
 - Size: medium
 - Depends on: M5-S1-T07
-- Implements: IDN-4, IDN-12, LIB-1, LIB-4
+- Implements: IDN-4, IDN-12, IDN-41, LIB-1, LIB-4
 - Read: docs/specs/identity/identity.md section 4.2 "The device certificate"; docs/specs/client/client-library.md section 4.2 "What the gateway can see"
 - Files: create `src/client/mls.ts`; change `package.json`; change `bun.lock`; create `tests/client-mls.test.ts`
 - Gives:
@@ -143,7 +143,7 @@ Expected: `4 pass`, `0 fail`; exit code 0.
   - `openGroupEngine` in `src/client/mls.ts`: `openGroupEngine(identity: Identity, book: ContactBook, store: SealedStore): GroupEngine & GroupCrypto`
 - Uses:
   - `Identity` in `src/client/identity.ts`: `interface Identity { account: string; deviceId: string; identityKey: string; signatureKeys: CryptoKeyPair; certificate: string; sign(bytes: Uint8Array): Promise<string> }` (M5-S1-T03)
-  - `ContactBook` in `src/client/contacts.ts`: `interface ContactBook { read(account: string): Promise<Outcome<Contact | null>>; pin(account: string, identityKey: string, state: string): Promise<Outcome<Contact>>; verify(account: string): Promise<Outcome<Contact>>; present(account: string, identityKey: string): Promise<Outcome<Contact>> }` (M5-S1-T07)
+  - `ContactBook` in `src/client/contacts.ts`: `interface ContactBook { read(account: string): Promise<Outcome<Contact | null>>; pin(account: string, identityKey: string, state: string): Promise<Outcome<Contact>>; verify(account: string, key: string): Promise<Outcome<Contact>>; present(account: string, key: string): Promise<Outcome<Contact>> }` (M5-S1-T07)
   - `checkMember` in `src/client/contacts.ts`: `checkMember(book: ContactBook, credential: string, signatureKey: string): Promise<Outcome<Contact>>` (M5-S1-T07)
   - `SealedStore` in `src/client/store.ts`: `interface SealedStore { read(key: string): Promise<Outcome<string | null>>; write(key: string, value: string): Promise<Outcome<void>>; remove(key: string): Promise<Outcome<void>>; list(prefix: string): Promise<Outcome<string[]>> }` (M5-S1-T02)
 
@@ -153,10 +153,11 @@ Expected: `4 pass`, `0 fail`; exit code 0.
 1. Add `ts-mls` in the exact version `2.0.0` to `package.json`. Use the cipher suite 1, which is the suite of the gateway.
 2. Create `src/client/mls.ts`. The credential of each leaf is a basic credential whose identity is the device certificate.
 3. Give the package an authentication service that calls `checkMember` for each credential. Never use the test service of the package that accepts each credential.
-4. `change` makes one commit with its adds and removes and gives the ratchet tree beside the welcome. The welcome does not hold the tree.
-5. `process` calls `CommitRule` before it applies a commit. For `false` give `failure("commit_refused", "The commit breaks a rule of the group.")`.
-6. For a payload that does not decrypt give `failure("decrypt", "The message does not decrypt.")`. For a key package without `mls` give `failure("key_package", "The key package has no protocol part.")`.
-7. Overwrite each used key that the package reports, and keep only the newest state of a group.
+4. Each entry of `add` is the JSON of a taken key package with the requested `account`. If its certificate names another account, give `failure("other_account", "The key package belongs to another account.")`.
+5. `change` makes one commit with its adds and removes and gives the ratchet tree beside the welcome. The welcome does not hold the tree.
+6. `process` calls `CommitRule` before it applies a commit. For `false` give `failure("commit_refused", "The commit breaks a rule of the group.")`.
+7. For a payload that does not decrypt give `failure("decrypt", "The message does not decrypt.")`. For a key package without `mls` give `failure("key_package", "The key package has no protocol part.")`.
+8. Overwrite each used key that the package reports, and keep only the newest state of a group.
 
 **Tests**
 
@@ -167,6 +168,7 @@ Expected: `4 pass`, `0 fail`; exit code 0.
 | `LIB-4: a used message key is gone` | same | The second `process` of one message with the stored state gives the failure `decrypt`. |
 | `LIB-1: the library builds for a browser` | same | A build for the target `browser` succeeds, and its output has `0` imports of `bun:` or `node:`. |
 | `IDN-4: two members exchange a message` | same | `a1` creates a group and adds `a2`, and `a2` decrypts the text `hello`. |
+| `IDN-41: a key package of another account is refused` | same | A request for `a2` with the key package of the contact `a3` gives the failure `other_account`. |
 | `IDN-4: a member with an unknown identity is refused` | same | `change` with the key package of an account that is no contact gives the failure `unknown_member`. |
 
 **Acceptance**
@@ -176,7 +178,7 @@ bun test tests/client-mls.test.ts
 bun run check
 ```
 
-Expected: `6 pass`, `0 fail`; exit code 0.
+Expected: `7 pass`, `0 fail`; exit code 0.
 
 **Done when**
 - [ ] Only `src/client/mls.ts` imports `ts-mls`.
@@ -293,7 +295,7 @@ Expected: `4 pass`, `0 fail`; exit code 0.
   - `Inbox` in `src/client/inbox.ts`: `interface Inbox { handle(frame: object): Promise<Outcome<void>>; state(groupId: string): Promise<Outcome<GroupState | null>> }` (M5-S2-T05)
   - `encodeContent` in `src/client/content.ts`: `encodeContent(content: Content): Outcome<string>` (M5-S2-T04)
   - `SealedStore` in `src/client/store.ts`: `interface SealedStore { read(key: string): Promise<Outcome<string | null>>; write(key: string, value: string): Promise<Outcome<void>>; remove(key: string): Promise<Outcome<void>>; list(prefix: string): Promise<Outcome<string[]>> }` (M5-S1-T02)
-  - `ContactBook` in `src/client/contacts.ts`: `interface ContactBook { read(account: string): Promise<Outcome<Contact | null>>; pin(account: string, identityKey: string, state: string): Promise<Outcome<Contact>>; verify(account: string): Promise<Outcome<Contact>>; present(account: string, identityKey: string): Promise<Outcome<Contact>> }` (M5-S1-T07)
+  - `ContactBook` in `src/client/contacts.ts`: `interface ContactBook { read(account: string): Promise<Outcome<Contact | null>>; pin(account: string, identityKey: string, state: string): Promise<Outcome<Contact>>; verify(account: string, key: string): Promise<Outcome<Contact>>; present(account: string, key: string): Promise<Outcome<Contact>> }` (M5-S1-T07)
   - `unknown` in `src/result.ts`: `unknown(cause: string): Unknown` (M1-S1-T01)
 
 **Goal.** A message has one key for each attempt, so a retry never gives two messages. A commit that loses a race starts again on the new epoch.
@@ -342,7 +344,7 @@ Expected: `6 pass`, `0 fail`; exit code 0.
   - `openConversations` in `src/client/conversations.ts`: `openConversations(tokens: ConnectionTokens, book: ContactBook, inbox: Inbox, outbox: Outbox, store: SealedStore): Conversations`
 - Uses:
   - `ConnectionTokens` in `src/client/token.ts`: `interface ConnectionTokens { current(): Promise<Outcome<{ token: string; expiresAt: number }>>; proof(method: string, url: string, token: string): Promise<string> }` (M5-S2-T01)
-  - `ContactBook` in `src/client/contacts.ts`: `interface ContactBook { read(account: string): Promise<Outcome<Contact | null>>; pin(account: string, identityKey: string, state: string): Promise<Outcome<Contact>>; verify(account: string): Promise<Outcome<Contact>>; present(account: string, identityKey: string): Promise<Outcome<Contact>> }` (M5-S1-T07)
+  - `ContactBook` in `src/client/contacts.ts`: `interface ContactBook { read(account: string): Promise<Outcome<Contact | null>>; pin(account: string, identityKey: string, state: string): Promise<Outcome<Contact>>; verify(account: string, key: string): Promise<Outcome<Contact>>; present(account: string, key: string): Promise<Outcome<Contact>> }` (M5-S1-T07)
   - `checkMember` in `src/client/contacts.ts`: `checkMember(book: ContactBook, credential: string, signatureKey: string): Promise<Outcome<Contact>>` (M5-S1-T07)
   - `openAcceptance` in `src/client/invites.ts`: `openAcceptance(link: InviteLink, redeemer: string, acceptance: string): Promise<Outcome<DeviceCertificate>>` (M5-S1-T06)
   - `Inbox` in `src/client/inbox.ts`: `interface Inbox { handle(frame: object): Promise<Outcome<void>>; state(groupId: string): Promise<Outcome<GroupState | null>> }` (M5-S2-T05)
@@ -434,7 +436,7 @@ Expected: `5 pass`, `0 fail`; exit code 0.
 
 - Size: medium
 - Depends on: M5-S2-T07, M5-S2-T08, M5-S1-T08
-- Implements: none
+- Implements: IDN-40
 - Secondary: LIB-2, LIB-20, LIB-30
 - Read: docs/specs/client/client-library.md section 4.1 "The role of the client library"
 - Files: create `src/client/client.ts`; create `scripts/demo-m5-s2.ts`; create `tests/demo-m5-s2.test.ts`
@@ -461,7 +463,7 @@ Expected: `5 pass`, `0 fail`; exit code 0.
 **Steps**
 1. Create `src/client/client.ts`. `createClient` calls `openSealedStore`, `loadIdentity`, `openContactBook`, `openConnectionTokens`, `openGroupEngine`, `ensureDevice`, `openConnection`, `openInbox`, `openOutbox`, `openConversations` and `openTimers` in this order.
 2. If one step gives no success, close each part that is open and give the result of that step.
-3. `invite` creates an invite and gives its link. `redeem` pins the identity key of the link and sends the acceptance.
+3. `invite` creates an invite and gives its link. `redeem` sends the acceptance. It pins the identity key of the link only if the answer names the account of the link, else give `failure("link", "The invite link is not valid.")`.
 4. Create `scripts/demo-m5-s2.ts` with `runConversationDemo`. Two clients trade a link, exchange two texts and set a timer.
 5. Read the data directory of the gateway during the run and search for the two texts.
 6. Write the five lines of the section Demonstration and stop each process.
@@ -471,6 +473,7 @@ Expected: `5 pass`, `0 fail`; exit code 0.
 | Test name | File | Asserts |
 | --- | --- | --- |
 | `LIB-20 LIB-30: two persons exchange disappearing messages` | `tests/demo-m5-s2.test.ts` | The first line is `message request from a2` and the last line is `message deleted after 60 seconds`. |
+| `IDN-40: a link that names another account pins nothing` | same | A link of `a3` that names `a2` gives the failure `link`, and the pinned key of `a2` is the same. |
 | `LIB-2: the gateway holds no text` | same | The count of files that contain `hello from a1` is `0`. |
 
 **Acceptance**
@@ -480,7 +483,7 @@ bun test tests/demo-m5-s2.test.ts
 bun run check
 ```
 
-Expected: `2 pass`, `0 fail`; exit code 0.
+Expected: `3 pass`, `0 fail`; exit code 0.
 
 **Done when**
 - [ ] `src/client/client.ts` is the only module that an application imports.
@@ -500,7 +503,7 @@ bun run check
 bun test tests/client-token.test.ts tests/client-connection.test.ts tests/client-mls.test.ts tests/client-content.test.ts tests/client-inbox.test.ts tests/client-outbox.test.ts tests/client-conversations.test.ts tests/client-timers.test.ts tests/demo-m5-s2.test.ts
 ```
 
-Expected: exit code 0; `41 pass`, `0 fail`.
+Expected: exit code 0; `43 pass`, `0 fail`.
 
 ## Demonstration
 

@@ -109,6 +109,8 @@ Table 2: The states of a contact
 | `changed` | The account presents an identity key that is not the pinned key. |
 
 After the first contact, the pinned key identifies the person.
+A key that an account only presents never becomes a pinned key by itself, also for an account that is no contact.
+The application confirms a safety number for one identity key, because the presented key can change during the comparison.
 A person who loses the device gets a new identity key and must trade a new invite link.
 
 ### 4.6 The safety number
@@ -175,6 +177,8 @@ The digits of an account come from 5200 rounds of SHA-512 over the version, the 
 - **IDN-36** The client library must replace a pinned key only after a new invite link or a confirmed safety number.
 - **IDN-37** The client library must compute one safety number of 60 digits for the two accounts of a conversation.
 - **IDN-38** The client library must set a contact to `verified` only when the application confirms the safety number.
+- **IDN-40** The client library must not pin the key of an invite link whose account is not the creator at the gateway.
+- **IDN-41** The client library must refuse a taken key package whose device certificate names another account than requested.
 
 ## 6. Verification
 
@@ -219,3 +223,5 @@ The digits of an account come from 5200 rounds of SHA-512 over the version, the 
 | IDN-36 | Present a new identity key five times. Make sure that the pinned key stays the same. Trade a new invite link. Make sure that the pinned key is the new key. |
 | IDN-37 | Compute the safety number on both clients. Make sure that the two results have 60 digits and are equal. Change one identity key. Make sure that the result differs. |
 | IDN-38 | Trade an invite link. Make sure that the state is `invited`. Confirm the safety number. Make sure that the state is `verified`. |
+| IDN-40 | Redeem a link of `a3` that names the account `a2`. Make sure that the pinned key of `a2` stays the same. |
+| IDN-41 | Ask for a key package of `a2` and answer with a key package of the contact `a3`. Make sure that the library adds no member. |

@@ -241,7 +241,7 @@ Expected: `7 pass`, `0 fail`; exit code 0.
 2. Check in this order: the rate limit, the existence, the own account, the hash of `key` in constant time, and the state.
 3. Answer `problem(429, "Too Many Requests", "The account exceeds 10 redemptions per minute.")` and `problem(404, "Not Found", "There is no such invite.")` for the first two checks.
 4. Answer `problem(400, "Invalid redemption", "The invite belongs to this account.")`, `problem(403, "Forbidden", "The redemption key is not valid.")` and `problem(409, "Conflict", "The invite is used.")` for the others.
-5. Hold one lock for each invite during the check and the write. An accepted redemption sets the state `waiting`, the redeemer and the acceptance, and sets the grant of the redeemer for the creator.
+5. Hold one lock for each invite during the check and the write. An accepted redemption sets the state `waiting`, the redeemer and the acceptance, and sets the grant of the redeemer for the creator. The answer names the creator in `account`.
 6. `PUT /v1/invites/{invite}/decision` of the creator takes `accepted` or `declined` for the state `waiting`. Answer another state with `problem(409, "Conflict", "The invite waits for no decision.")`.
 7. `accepted` sets the grant of the creator for the redeemer. `declined` puts the grant of the redeemer back to its state before the redemption, unless another invite between the two accounts is `waiting` or `accepted`.
 8. If a grant is not written, answer status 500 and keep the earlier state of the invite.
@@ -330,7 +330,7 @@ Expected: `5 pass`, `0 fail`; exit code 0.
 - Files: create `src/client/contacts.ts`; create `tests/client-contacts.test.ts`
 - Gives:
   - `Contact` in `src/client/contacts.ts`: `interface Contact { account: string; identityKey: string; state: string; presentedKey: string | null }`
-  - `ContactBook` in `src/client/contacts.ts`: `interface ContactBook { read(account: string): Promise<Outcome<Contact | null>>; pin(account: string, identityKey: string, state: string): Promise<Outcome<Contact>>; verify(account: string): Promise<Outcome<Contact>>; present(account: string, identityKey: string): Promise<Outcome<Contact>> }`
+  - `ContactBook` in `src/client/contacts.ts`: `interface ContactBook { read(account: string): Promise<Outcome<Contact | null>>; pin(account: string, identityKey: string, state: string): Promise<Outcome<Contact>>; verify(account: string, key: string): Promise<Outcome<Contact>>; present(account: string, key: string): Promise<Outcome<Contact>> }`
   - `openContactBook` in `src/client/contacts.ts`: `openContactBook(store: SealedStore): ContactBook`
   - `checkMember` in `src/client/contacts.ts`: `checkMember(book: ContactBook, credential: string, signatureKey: string): Promise<Outcome<Contact>>`
 - Uses:
@@ -344,9 +344,9 @@ Expected: `5 pass`, `0 fail`; exit code 0.
 
 **Steps**
 1. Create `src/client/contacts.ts`. One contact is one stored value with the state `invited`, `introduced`, `verified` or `changed`.
-2. `pin` with the state `invited` replaces an earlier key, because its source is a new invite link. `pin` with the state `introduced` never replaces a key and never lowers a state.
-3. `present` keeps a contact with the same key. For another key it sets the state `changed`, stores the new key as `presentedKey` and keeps the pinned key.
-4. `verify` sets `verified`. For a contact in the state `changed` it first makes `presentedKey` the pinned key, because the person compared the number of that key.
+2. `pin` with the state `invited` replaces an earlier key, and it keeps the state `verified` for the same key. `pin` with the state `introduced` never replaces a key and never lowers a state.
+3. `present` gives the failure `unknown_member` for an account without a contact and stores nothing. It keeps a contact with the same key. For another key it sets the state `changed`, stores the new key as `presentedKey` and keeps the pinned key.
+4. `verify` takes the key that the person compared, pins it and sets `verified`. If it is neither the pinned key nor `presentedKey`, give `failure("changed_key", "The identity key of the contact changed.")`.
 5. `checkMember` calls `readCertificate` and gives `failure("certificate", "The device certificate is not valid.")` or `failure("leaf_key", "The certificate names another signature key.")`.
 6. For an account without a contact give `failure("unknown_member", "The account is not a contact.")`. For another identity key call `present` and give `failure("changed_key", "The identity key of the contact changed.")`.
 
@@ -360,6 +360,7 @@ Expected: `5 pass`, `0 fail`; exit code 0.
 | `IDN-8: a token that the gateway signed is no evidence` | same | A valid minted connection token for `a2` as credential gives the failure `certificate`. |
 | `IDN-33: one link gives both identity keys` | same | After `parseInviteLink` and `openAcceptance`, each book holds the key of the other with the state `invited`. |
 | `IDN-36: a pinned key changes only after a link or a confirmation` | same | After 5 calls of `present` the pinned key is the same, and after `pin` with `invited` it is the new key. |
+| `IDN-36: a key that arrives during the comparison is not confirmed` | same | After `present` of a second new key, `verify` with the first new key gives the failure `changed_key`, and the pinned key is the same. |
 | `IDN-38: only a confirmation gives the state verified` | same | The state is `invited` after the link and `verified` after `verify`. |
 
 **Acceptance**
@@ -369,7 +370,7 @@ bun test tests/client-contacts.test.ts
 bun run check
 ```
 
-Expected: `7 pass`, `0 fail`; exit code 0.
+Expected: `8 pass`, `0 fail`; exit code 0.
 
 **Done when**
 - [ ] `checkMember` sends no request to the gateway.
@@ -441,7 +442,7 @@ bun run check
 bun test tests/keypackages-mls.test.ts tests/client-store.test.ts tests/client-identity.test.ts tests/invites.test.ts tests/redemptions.test.ts tests/client-invites.test.ts tests/client-contacts.test.ts tests/demo-m5-s1.test.ts
 ```
 
-Expected: exit code 0; `41 pass`, `0 fail`.
+Expected: exit code 0; `42 pass`, `0 fail`.
 
 ## Demonstration
 
