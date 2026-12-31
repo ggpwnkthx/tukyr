@@ -198,6 +198,7 @@ import {
   finishSignin,
   openSigninSessions,
   signinAnswer,
+  signinThumbprint,
   startSignin,
   type SigninRequest,
   type SigninSessions,
@@ -819,10 +820,12 @@ function registerRoutes(router: Router, parts: RouteParts): void {
   sessionRoutes(router, config, stores.devices, revocations, keys, clock, registry);
 
   // The sign-in of the web app. Its key pair signs the proof of possession of
-  // the token request, and the issuer binds the connection token to that key.
+  // the token request. The issuer binds the connection token to that key, and
+  // the token pair of a bound sign-in as well: the redirect of such a sign-in
+  // names the thumbprint of the key, which `signinThumbprint` computes.
   const pending = new Map<string, SigninRequest>();
   router.add("GET", SIGNIN_PATH, async (): Promise<Response> => {
-    const started = startSignin(config, clock, signinKeys, pending);
+    const started = startSignin(config, clock, signinKeys, pending, await signinThumbprint(config, signinKeys));
     if (started.ok) return started.value;
     return problem(503, "Sign-in unavailable", detail(started));
   });
