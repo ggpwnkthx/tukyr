@@ -441,3 +441,87 @@ test("PSH-29: the reason rate_limited waits for the header", async () => {
   expect(timesSince(always, 0)).toEqual([0, 1, 3, 7, 15, 31]);
   expect(stopped).toEqual(success({ result: "rejected", reason: "rate_limited", status: 429, retryAfter: null }));
 });
+
+test("MSG-30: no retry after the expiry of the message", async () => {
+  const device = clientDevice("a1", "d1");
+  await save(device);
+  const service = testPushService([{ status: 503, retryAfter: null }]);
+  const options: PushOptions = { ttlSeconds: 10, urgency: "high", topic: "alerts" };
+  const plan = createRetryPlan();
+
+  const outcome = await sendWithRetries(service.sender, device, PAYLOAD, options, plan, sleep, stores);
+
+  // The next wait of 8 seconds would pass the expiry at 10 seconds: the function waits no longer and sends no request.
+  expect(timesOf(service)).toEqual([0, 1, 3, 7]);
+  expect(sleeps).toEqual([1, 2, 4]);
+  expect(outcome).toEqual(success({ result: "rejected", reason: "error", status: 503, retryAfter: null }));
+  expect(plan.attempt).toBe(0);
+
+  // 60 seconds later the test push service has received no further request.
+  now += 60;
+  await tick();
+  expect(service.requests).toHaveLength(4);
+
+  // The first attempt is always sent: a message that expires at once gets one request and no wait.
+  sleeps = [];
+  const atOnce = testPushService([{ status: 503, retryAfter: null }]);
+  const first = await sendWithRetries(atOnce.sender, device, PAYLOAD, { ...options, ttlSeconds: 0 }, createRetryPlan(), sleep, stores);
+
+  expect(atOnce.requests).toHaveLength(1);
+  expect(sleeps).toEqual([]);
+  expect(first).toEqual(success({ result: "rejected", reason: "error", status: 503, retryAfter: null }));
+});
+
+test("a Retry-After beyond the expiry ends the retries", async () => {
+  const device = clientDevice("a1", "d1");
+  await save(device);
+  const options: PushOptions = { ttlSeconds: 10, urgency: "high", topic: "alerts" };
+
+  // A day, and a value above 2147483 seconds, for which a timer fires at once.
+  for (const retryAfter of [86_400, 2_147_484]) {
+    const service = testPushService([{ status: 429, retryAfter }]);
+    let called = 0;
+    const counting = async (seconds: number): Promise<void> => {
+      called += 1;
+      await sleep(seconds);
+    };
+
+    const outcome = await sendWithRetries(service.sender, device, PAYLOAD, options, createRetryPlan(), counting, stores);
+
+    // The wait is not made, and the function gives the last answer.
+    expect(called).toBe(0);
+    expect(sleeps).toEqual([]);
+    expect(service.requests).toHaveLength(1);
+    expect(outcome).toEqual(success({ result: "rejected", reason: "rate_limited", status: 429, retryAfter }));
+  }
+});
+
+test("each retry carries the seconds that are left", async () => {
+  const device = clientDevice("a1", "d1");
+  await save(device);
+  const service = testPushService([{ status: 503, retryAfter: null }]);
+  const options: PushOptions = { ttlSeconds: 10, urgency: "high", topic: "alerts" };
+
+  const outcome = await sendWithRetries(service.sender, device, PAYLOAD, options, createRetryPlan(), sleep, stores);
+
+  // The first request carries the 10 seconds of the caller, and each retry the 10 seconds less the waits so far.
+  expect(service.requests.map((request) => request.options.ttlSeconds)).toEqual([10, 9, 7, 3]);
+  // The other options are the options of the caller.
+  for (const request of service.requests) {
+    expect(request.options.urgency).toBe("high");
+    expect(request.options.topic).toBe("alerts");
+  }
+  // The object of the caller is not changed.
+  expect(options).toEqual({ ttlSeconds: 10, urgency: "high", topic: "alerts" });
+  expect(outcome).toEqual(success({ result: "rejected", reason: "error", status: 503, retryAfter: null }));
+
+  // A retry after a `Retry-After` of 2 seconds carries the seconds that are left as well.
+  const limited = testPushService([
+    { status: 429, retryAfter: 2 },
+    { status: 201, retryAfter: null },
+  ]);
+  const sent = await sendWithRetries(limited.sender, device, PAYLOAD, options, createRetryPlan(), sleep, stores);
+
+  expect(limited.requests.map((request) => request.options.ttlSeconds)).toEqual([10, 8]);
+  expect(sent).toEqual(success({ result: "sent", reason: null, status: 201, retryAfter: null }));
+});
