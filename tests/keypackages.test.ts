@@ -172,6 +172,7 @@ test("GRP-1: a key package is accepted only at its path and method", async () =>
     signatureKey: d1.signatureKey,
     state: "available",
     taker: null,
+    mls: null,
   });
   expect(stored.includes(d1.token)).toBe(false);
   expect(expectValue(await pool.available("a1")).map((item) => item.id)).toEqual(["kp1"]);

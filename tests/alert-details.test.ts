@@ -291,6 +291,7 @@ async function bind(account: string, deviceId: string, key: MemberKey): Promise<
     signatureKey: key.jwk.x,
     state: "available",
     taker: null,
+    mls: null,
   });
   expect(added.ok).toBe(true);
 }

@@ -4,13 +4,14 @@
  * A key package is the signed public key material that a member publishes so
  * that a group can add it. One key package is one record of the `RecordStore`
  * with the kind `key-package` and the identifier `<account>/<id>`. The record
- * holds the leaf and the signature key of the key package, its state and its
- * taker. It holds no private key of a member and no connection token.
+ * holds the leaf and the signature key of the key package, its state, its
+ * taker and its member `mls`. It holds no private key of a member and no
+ * connection token.
  *
  * ## The key package of a request
  *
  * The body of `POST /v1/services/{service}/key-packages` is a JSON object
- * with exactly these members:
+ * with exactly these members, of which `mls` is the only optional one:
  *
  * | Member | Value |
  * | --- | --- |
@@ -19,6 +20,7 @@
  * | `protocol_version` | The protocol version: `mls10`. |
  * | `cipher_suite` | The cipher suite: `0x0001`. |
  * | `leaf` | An object with exactly the members `signature_key` and `credential`. |
+ * | `mls` | Optional. The base64url text of the encoded key package of the Messaging Layer Security protocol, of at most 8192 characters. |
  * | `signature` | The base64url of the Ed25519 signature of the key package. |
  *
  * `signature_key` is the base64url of the 32 raw bytes of the Ed25519 public
@@ -32,7 +34,9 @@
  * without its `signature` member, with the members in the order of the table
  * and the members of the leaf in the order `signature_key`, `credential`.
  * That text is the output of `JSON.stringify` for this order, so it holds no
- * white space.
+ * white space. A body with the member `mls` has it in that text after `leaf`,
+ * so the signature covers it; a body without the member has the text of the
+ * format that came before.
  *
  * ## What the gateway keeps
  *
@@ -40,6 +44,11 @@
  * no copy of it, because a connection token is a secret. The leaf of the
  * record is therefore the JSON text `{"signature_key":"…"}`, and the account
  * of the record is the subject of the credential.
+ *
+ * The gateway does not decode the member `mls`: it checks that the member is
+ * base64url text of at most 8192 characters and keeps the text as it is. The
+ * record of a key package without the member holds `mls` equal to `null`, and
+ * a record of an earlier format, which has no member, reads as `null` as well.
  *
  * The segment `{service}` of the path names the service at whose path the key
  * packages are published. This module binds no rule to that segment: the
@@ -57,8 +66,10 @@
  * `{"signature_key":"…"}`.
  *
  * `POST /v1/accounts/{account}/key-packages/{package_id}/take` gives a key
- * package to a device. The body of the request is the JSON object
- * `{"device_id":"…"}`. The device identifier comes from that body, because a
+ * package to a device. Its answer is the entry of the directory with the
+ * member `mls` in addition, so the member that takes the key package gets the
+ * protocol part of the key package. The body of the request is the JSON
+ * object `{"device_id":"…"}`. The device identifier comes from that body, because a
  * connection token names the account of a member and its key, and no device:
  * the route checks the token and takes the device of the body as the taker
  * without a check against the device store. A key package that exists and is
@@ -84,6 +95,7 @@ export interface KeyPackage {
   signatureKey: string;
   state: string;
   taker: string | null;
+  mls: string | null;
 }
 
 export interface KeyPackagePool {
@@ -108,6 +120,9 @@ const CIPHER_SUITE = "0x0001";
 /** The bytes of a raw Ed25519 public key. */
 const SIGNATURE_KEY_BYTES = 32;
 
+/** The largest number of characters of the member `mls` of a key package. */
+const MLS_MAX_CHARACTERS = 8192;
+
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
 
 /**
@@ -130,6 +145,9 @@ const takes = new Map<string, Promise<void>>();
 /** The members of the body of a request, in the order of the signature. */
 const BODY_MEMBERS = ["id", "device_id", "protocol_version", "cipher_suite", "leaf", "signature"];
 
+/** The optional member of the body of a request, which follows the leaf in the order of the signature. */
+const MLS_MEMBER = "mls";
+
 /** The members of the leaf of a request, in the order of the signature. */
 const LEAF_MEMBERS = ["signature_key", "credential"];
 
@@ -140,7 +158,26 @@ interface PublishedKeyPackage {
   protocolVersion: string;
   cipherSuite: string;
   leaf: { signatureKey: string; credential: string };
+  /** The member `mls` as the body gives it, before it is read. */
+  mls: unknown;
   signature: string;
+}
+
+/**
+ * Reads the member `mls` of a key package.
+ *
+ * The value `undefined` is a key package without the member and gives
+ * `success(null)`. Base64url text of at most 8192 characters gives
+ * `success(text)`, and every other value gives
+ * `failure("invalid", "The member mls is not valid.")`. The function does not
+ * decode the text: the gateway carries the member and does not read it.
+ */
+function parseMls(value: unknown): Outcome<string | null> {
+  if (value === undefined) return success(null);
+  if (typeof value !== "string" || value.length > MLS_MAX_CHARACTERS || !BASE64URL.test(value)) {
+    return failure("invalid", "The member mls is not valid.");
+  }
+  return success(value);
 }
 
 /**
@@ -190,8 +227,8 @@ export function openKeyPackagePool(records: RecordStore): KeyPackagePool {
       const stored = await readKeyPackage(records, key);
       if (!stored.ok) return stored;
       // Only the state and the taker of the record change: the leaf, the
-      // signature key and the device of a key package stay as they were
-      // accepted.
+      // signature key, the device and the member `mls` of a key package stay
+      // as they were accepted.
       return records.write(RECORD_KIND, key, JSON.stringify({ ...stored.value, state: item.state, taker: item.taker }));
     },
   };
@@ -204,11 +241,13 @@ export function openKeyPackagePool(records: RecordStore): KeyPackagePool {
  *
  * A request without a valid connection token gets status 401. The key package
  * of the body is then checked in this order: its shape and its names, its
- * protocol version and its cipher suite, its signature, the credential of its
- * leaf, and the number of key packages in the state `available` that its
- * device holds. A key package that passes every check is stored in the state
- * `available` without a taker, and the answer has status 201 and an empty
- * body.
+ * protocol version and its cipher suite, its member `mls`, its signature, the
+ * credential of its leaf, and the number of key packages in the state
+ * `available` that its device holds. A member `mls` that is not base64url
+ * text of at most 8192 characters gets status 400 with the detail "The member
+ * mls is not valid.". A key package that passes every check is stored in the
+ * state `available` without a taker, and the answer has status 201 and an
+ * empty body.
  *
  * `check` checks the connection token of the caller of the request, which is
  * a bound check when the gateway wires one. `credentialCheck` checks the
@@ -242,7 +281,11 @@ export function serviceKeyPackages(
     if (published.protocolVersion !== PROTOCOL_VERSION || published.cipherSuite !== CIPHER_SUITE) {
       return problem(400, "Invalid key package", "The protocol version or the cipher suite is not valid.");
     }
-    if (!(await signatureVerifies(published))) {
+    // The member `mls` is read before the signature, so a body whose member is
+    // not valid gets the answer of the member whatever its signature is.
+    const mls = parseMls(published.mls);
+    if (!mls.ok) return problem(400, "Invalid key package", "The member mls is not valid.");
+    if (!(await signatureVerifies(published, mls.value))) {
       return problem(400, "Invalid key package", "The signature of the key package is not valid.");
     }
 
@@ -272,6 +315,7 @@ export function serviceKeyPackages(
       signatureKey: published.leaf.signatureKey,
       state: "available",
       taker: null,
+      mls: mls.value,
     });
     if (!added.ok) {
       if (added.kind === "failure" && added.reason === "conflict") {
@@ -331,7 +375,8 @@ export function takeKeyPackage(
  * `available`, read from the pool at the time of the request.
  *
  * The take route reads the device of the body of the request and gives the
- * key package to that device: status 200 and the entry of the key package,
+ * key package to that device: status 200 and the entry of the key package
+ * with the member `mls`, which is `null` for a key package without it,
  * status 400 if the body is not `{"device_id":"…"}` with a device identifier
  * that is not empty and holds no `/`, status 404 if the key package does not
  * exist, and status 409 if it exists and is not available.
@@ -364,7 +409,7 @@ export function keyPackageRoutes(router: Router, pool: KeyPackagePool, check: To
       if (!isName(account) || !isName(packageId)) return problem(404, "Not Found", "The key package does not exist.");
 
       const taken = await takeKeyPackage(pool, account, packageId, deviceId);
-      if (taken.ok) return Response.json(directoryEntry(taken.value));
+      if (taken.ok) return Response.json(takenEntry(taken.value));
       if (taken.kind === "failure" && taken.reason === "conflict") {
         return (await keyPackageExists(pool, account, packageId))
           ? problem(409, "Key package not available", "The key package is not available.")
@@ -375,9 +420,14 @@ export function keyPackageRoutes(router: Router, pool: KeyPackagePool, check: To
   );
 }
 
-/** The entry of a key package in an answer: its identifier, its device, its leaf and its signature key. */
+/** The entry of a key package in the answer of the directory: its identifier, its device, its leaf and its signature key. */
 function directoryEntry(item: KeyPackage): { id: string; device_id: string; leaf: string; signature_key: string } {
   return { id: item.id, device_id: item.deviceId, leaf: item.leaf, signature_key: item.signatureKey };
+}
+
+/** The entry of a key package in the answer of the take route: the entry of the directory and the member `mls`. */
+function takenEntry(item: KeyPackage): { id: string; device_id: string; leaf: string; signature_key: string; mls: string | null } {
+  return { ...directoryEntry(item), mls: item.mls };
 }
 
 /** Reads the key package of the pool and sets its state to `taken` for the device. */
@@ -495,7 +545,11 @@ function parseKeyPackage(value: string): KeyPackage | null {
   if (typeof leaf !== "string" || typeof signatureKey !== "string") return null;
   if (typeof state !== "string" || !isState(state)) return null;
   if (taker !== null && typeof taker !== "string") return null;
-  return { id, account, deviceId, leaf, signatureKey, state, taker };
+  // A record of the format that came before has no member `mls`, and a record
+  // of a key package without the member holds `null`.
+  const mls = parsed.mls === undefined || parsed.mls === null ? success(null) : parseMls(parsed.mls);
+  if (!mls.ok) return null;
+  return { id, account, deviceId, leaf, signatureKey, state, taker, mls: mls.value };
 }
 
 /** Reads the key package of the body of a request, or `null` if the body is not one. */
@@ -506,14 +560,19 @@ async function readPublished(request: Request): Promise<PublishedKeyPackage | nu
   } catch {
     return null;
   }
-  if (!isRecord(parsed) || !hasExactMembers(parsed, BODY_MEMBERS)) return null;
+  if (!isRecord(parsed) || !hasBodyMembers(parsed)) return null;
   const { id, device_id: deviceId, protocol_version: protocolVersion, cipher_suite: cipherSuite, leaf, signature } = parsed;
   if (typeof id !== "string" || typeof deviceId !== "string") return null;
   if (typeof protocolVersion !== "string" || typeof cipherSuite !== "string" || typeof signature !== "string") return null;
   if (!isRecord(leaf) || !hasExactMembers(leaf, LEAF_MEMBERS)) return null;
   const { signature_key: signatureKey, credential } = leaf;
   if (typeof signatureKey !== "string" || typeof credential !== "string") return null;
-  return { id, deviceId, protocolVersion, cipherSuite, leaf: { signatureKey, credential }, signature };
+  return { id, deviceId, protocolVersion, cipherSuite, leaf: { signatureKey, credential }, mls: parsed.mls, signature };
+}
+
+/** Tells whether a body has the members of a key package, with or without the optional member `mls`. */
+function hasBodyMembers(value: Record<string, unknown>): boolean {
+  return hasExactMembers(value, BODY_MEMBERS) || hasExactMembers(value, [...BODY_MEMBERS, MLS_MEMBER]);
 }
 
 function hasExactMembers(value: Record<string, unknown>, members: string[]): boolean {
@@ -521,18 +580,21 @@ function hasExactMembers(value: Record<string, unknown>, members: string[]): boo
 }
 
 /** The text that the signature of a key package covers. */
-function signingInput(published: PublishedKeyPackage): string {
-  return JSON.stringify({
+function signingInput(published: PublishedKeyPackage, mls: string | null): string {
+  const body = {
     id: published.id,
     device_id: published.deviceId,
     protocol_version: published.protocolVersion,
     cipher_suite: published.cipherSuite,
     leaf: { signature_key: published.leaf.signatureKey, credential: published.leaf.credential },
-  });
+  };
+  // A body without the member `mls` has the text of the format that came
+  // before, without a change.
+  return JSON.stringify(mls === null ? body : { ...body, mls });
 }
 
 /** Tells whether the signature of a key package verifies with the signature key of its leaf. */
-async function signatureVerifies(published: PublishedKeyPackage): Promise<boolean> {
+async function signatureVerifies(published: PublishedKeyPackage, mls: string | null): Promise<boolean> {
   const key = decodeBase64url(published.leaf.signatureKey);
   if (key === null || key.length !== SIGNATURE_KEY_BYTES) return false;
   const signature = decodeBase64url(published.signature);
@@ -543,7 +605,7 @@ async function signatureVerifies(published: PublishedKeyPackage): Promise<boolea
       { name: "Ed25519" },
       publicKey,
       signature,
-      new TextEncoder().encode(signingInput(published)),
+      new TextEncoder().encode(signingInput(published, mls)),
     );
   } catch {
     return false;

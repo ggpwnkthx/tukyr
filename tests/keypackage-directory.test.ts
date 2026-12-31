@@ -237,6 +237,7 @@ test("GRP-5: a taken key package has the state taken", async () => {
     device_id: "d1",
     leaf: JSON.stringify({ signature_key: d1.signatureKey }),
     signature_key: d1.signatureKey,
+    mls: null,
   });
 
   // The record of the key package has the state `taken` and the taker `d1`, and nothing else of it changed.
@@ -251,6 +252,7 @@ test("GRP-5: a taken key package has the state taken", async () => {
     signatureKey: d1.signatureKey,
     state: "taken",
     taker: "d1",
+    mls: null,
   });
 
   // The taken list of `d1` holds the key package, and the taken list of `d2` does not.
@@ -338,6 +340,7 @@ test("GRP-8: the directory holds the available key packages of the account", asy
     signatureKey: d1.signatureKey,
     state: "available",
     taker: null,
+    mls: null,
   });
   expect(added.ok).toBe(true);
   expect((await directoryOf(d2.token)).entries.map((entry) => entry.id)).toEqual(["kp1", "kp2", "kp4"]);
@@ -389,10 +392,10 @@ test("GRP-10: the answer holds no device token, platform or subscription", async
   expect(text).not.toContain("webpush");
   expect(text).not.toContain("push.test");
 
-  // The answer of a take holds no more than an entry of the directory.
+  // The answer of a take holds an entry of the directory and the member `mls`, which is `null` for a key package without it.
   const taken = await router.handle(await take("kp2", "d1"));
   expect(taken.status).toBe(200);
   const answer = await taken.text();
-  expect(Object.keys(JSON.parse(answer) as object).sort()).toEqual(["device_id", "id", "leaf", "signature_key"]);
+  expect(Object.keys(JSON.parse(answer) as object).sort()).toEqual(["device_id", "id", "leaf", "mls", "signature_key"]);
   expect(answer).not.toContain(TOKEN_MARKER);
 });

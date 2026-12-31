@@ -211,6 +211,7 @@ function keyPackage(id: string, account: string, deviceId: string): KeyPackage {
     signatureKey,
     state: "available",
     taker: null,
+    mls: null,
   };
 }
 
