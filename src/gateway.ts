@@ -161,6 +161,7 @@ import { droppingMessageCopies } from "./groups/messages.ts";
 import { commitInvalidHandler, createGroupSync, syncingDevices, syncingRouter, type GroupSync } from "./groups/sync.ts";
 import { problem, readiness, type Readiness } from "./http/answers.ts";
 import { createRouter, type Handler, type Router } from "./http/router.ts";
+import { inviteRoutes, openInviteStore, type InviteStore } from "./invites/invites.ts";
 import { logEvent } from "./logger.ts";
 import { stopGateway, trackOpenSessions } from "./main.ts";
 import { deliverPendingEvents, receiptHandler, type DeliveryLimits } from "./messaging/delivery.ts";
@@ -304,6 +305,7 @@ interface Stores {
   eventLog: EventLog;
   confirmations: ConfirmationLog;
   grants: GrantStore;
+  invites: InviteStore;
   topics: TopicStore;
   idempotency: IdempotencyStore;
   /** The members for which a pending event was written since the last delivery, as `account/member`. */
@@ -474,7 +476,7 @@ export async function startGateway(
 
   const dataKey = await importDataKey(config.dataKey);
   if (!dataKey.ok) return dataKey;
-  const opened = await openStores(config, dataKey.value);
+  const opened = await openStores(config, dataKey.value, clock);
   if (!opened.ok) return opened;
   const stores = opened.value;
 
@@ -643,7 +645,7 @@ export async function startGateway(
  * removal of the expired events, the removal of a device, a take-over and the
  * removal of a device whose provider does not know it any more (GTW-19).
  */
-async function openStores(config: Config, dataKey: CryptoKey): Promise<Outcome<Stores>> {
+async function openStores(config: Config, dataKey: CryptoKey, clock: Clock): Promise<Outcome<Stores>> {
   const opened = await openRecordStore(config.dataDir, dataKey);
   if (!opened.ok) return opened;
   const touched = { members: new Set<string>() };
@@ -665,6 +667,7 @@ async function openStores(config: Config, dataKey: CryptoKey): Promise<Outcome<S
     eventLog: openEventLog(records),
     confirmations: openConfirmationLog(records),
     grants: openGrantStore(records),
+    invites: openInviteStore(records, clock),
     topics: openTopicStore(records, config.messageMaxTtlSeconds),
     idempotency: openIdempotencyStore(records, config.idempotencyKeyLifetimeSeconds),
     touched,
@@ -906,6 +909,7 @@ function registerRoutes(router: Router, parts: RouteParts): void {
   serviceKeyPackages(router, stores.pool, checks.bound, checks.plain, config.maxAvailableKeyPackages);
   keyPackageRoutes(router, stores.pool, checks.bound);
   grantRoutes(router, stores.grants, checks.bound, checks.operator);
+  inviteRoutes(router, stores.invites, checks.bound, clock);
   topicRoutes(router, stores.topics, checks.bound, checks.operator, config.messageMaxTtlSeconds);
   revocationRoutes(router, revocations, config, clock);
   // The alerts of a publish request over HTTP deliver the pending events that it wrote, and then request the push notifications.
