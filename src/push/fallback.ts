@@ -6,13 +6,18 @@
  * requests both kinds of push notification and records every request:
  *
  * - `requestMessageAlerts` requests a message alert for every member of the
- *   group of a message that has no session (MSG-37) and for a member whose
- *   receipt is late (MSG-47). A member gets one message alert for the newest
- *   pending message of the topic of the message (PSH-20).
+ *   group of a message that has no session (MSG-37) and for a member with a
+ *   session whose receipt is late (MSG-47). A member gets one message alert
+ *   for the newest pending message of the topic of the message (PSH-20).
  * - `requestOfflineAlerts` requests an offline alert for every device of the
  *   recipient account that is not a member of the group (MSG-38, PSH-52).
+ * - `requestLateAlerts` is a function of the periodic work: it reads the
+ *   events whose receipt is late from the receipt log and requests the
+ *   message alerts of their messages (MSG-47).
+ * - `removeStaleAlertRequests` is the other function of the periodic work: it
+ *   removes the records of the requests whose message expired or is gone.
  * - `createAlertPublisher` is the hook of the publish path: it reads the group
- *   of a new message and calls both functions.
+ *   of a new message and calls both request functions.
  *
  * ## The adapters
  *
@@ -26,62 +31,117 @@
  * number and the display text of its message, and an offline alert carries the
  * generic text and names no message, no topic and no sequence number. No
  * payload carries an application message: the functions of this module build
- * the payload from the identifiers of a message only, and the application
- * message is in no field that they read.
+ * the payload from the identifiers of a message and its display text only,
+ * and the application message is in no field that they read.
  *
  * The options of a request hold the time to live as the whole seconds until
  * the expiry time of the message and never below 0, the urgency `high`, and
  * the topic of a message alert as the collapse identifier. An offline alert
  * has no collapse identifier.
  *
+ * ## The display text
+ *
+ * The display text of an alert is the display text of the message that the
+ * alert names (PSH-18), and it is read from the record of the kind `message`
+ * of that message. The alert of a call names the newest pending message of
+ * its topic, which is not always the message of the call, so the text is
+ * never taken from the `message` argument of a request function.
+ *
+ * A message whose sender gave no display text has no display text in its
+ * record, and a record that was written before the display text was kept has
+ * none either: the alert of such a message carries the generic text (PSH-22).
+ * The record of a request holds no display text, so the text goes when the
+ * record of the message goes.
+ *
+ * ## The message that an alert names
+ *
+ * An alert is requested only for a message that waits: the record of the kind
+ * `message` of the message is in the record store and the message did not
+ * expire. That is read again in the turn of the request, right before the
+ * alert is sent, so that an expired message gets no push notification
+ * (MSG-30), that a message whose last pending event is gone gets none, and
+ * that the removal of the record of a request by `removeStaleAlertRequests`
+ * can never lead to a second alert for the same message.
+ *
  * ## The record of a request
  *
  * One request is one record of the `RecordStore` with the kind `alert-request`
  * and the identifier `<account>/<deviceId>/<messageId>`. The record holds the
  * device, the alert, the message, the options and the result of the provider,
- * and it holds no device token. A request whose record exists is not sent a
- * second time, so one message gives one alert of each kind to one device, and
- * two calls for the same alert run one after the other.
+ * and it holds no device token and no display text. A request whose record
+ * exists is not sent a second time, so one message gives one alert of each
+ * kind to one device, and two calls for the same alert run one after the
+ * other.
  *
  * The result of a request is the `PushResult` of the adapter. An adapter that
  * gives a failure or an unknown, or that throws, gave no answer of a provider,
  * so the record holds the result `unknown` with no reason.
  *
+ * A record goes when the message of the request expired or is gone.
+ * `removeStaleAlertRequests` removes those records and gives the number of
+ * the records that it removed; `requestLateAlerts` removes none, so that the
+ * periodic work calls both functions.
+ *
  * ## The late receipt
  *
- * A member with an open session receives the message on its session and gets a
- * message alert only when its receipt is late: the receipt log of
- * `src/messaging/delivery.ts` holds a send for the newest pending message of
- * the member and no receipt, and 30 seconds passed since that send.
+ * A member with an open session receives the message on its session and gets
+ * a message alert only when a receipt is late: the receipt log of
+ * `src/messaging/delivery.ts` holds a send for a pending message of the member
+ * and no receipt, and 30 seconds passed since that send.
  *
- * The module starts no timer. A caller requests the alerts of a message again
- * when the receipt of one of its events is late, for example for every
- * identifier of `openReceiptLog(records).due(clock.now())`, and the record of
- * the request keeps the alert from being sent a second time.
+ * The lateness of the newest pending message alone is not enough. When
+ * messages arrive more often than every 30 seconds to a session that hangs,
+ * the newest message is never late, and no alert would ever be sent. So a
+ * member with a session gets its alert for the newest pending message of the
+ * group and the topic as soon as any pending message of that group and topic
+ * is late.
+ *
+ * The receipt log counts the 30 seconds from the last send of an event: an
+ * event that the delivery sent again is not late until 30 seconds passed
+ * since that send. A caller that sends the pending events of the sessions
+ * again calls `requestLateAlerts` before it sends them again, so that the
+ * events whose receipt is late are read before their 30 seconds start again.
+ *
+ * The module starts no timer. The periodic work calls `requestLateAlerts`,
+ * which reads the late events of the receipt log and requests one alert for
+ * each device, group and topic that has a late message. A late event that is
+ * not a message, an expired message, a member that is no longer a member of
+ * its group and a revoked account get no alert.
+ *
+ * ## The devices side by side
+ *
+ * The devices of one call are served side by side: a push service that does
+ * not answer, with its retries of 31 seconds, delays no alert of another
+ * device. A failure of one device, or a store that throws for one device,
+ * stops no other device: the function serves every device and then gives the
+ * first failure, or the number of the alerts that it sent through an adapter.
+ * A failure that every device shares, such as the list of the devices or the
+ * answer of the store of the revocations, ends the function before it sends
+ * anything.
  *
  * ## What the module reads and writes
  *
  * The module reads the devices of the accounts of the group, the pending
- * events of the members, the receipt log and its own records. It writes the
- * records of its requests and no other record. No record holds a device token.
- * The only line that the module writes to a log is the failure of a request
- * function, and that line holds identifiers and no device token. A failure of
- * a store ends a function with that failure, and the requests that were sent
- * before it stay recorded.
+ * events of the members, the events of the group, the receipt log, the records
+ * of the messages and its own records. It writes the records of its requests
+ * and no other record. No record holds a device token. The only line that the
+ * module writes to a log is the failure of a request function, and that line
+ * holds identifiers and no device token.
  */
 
 import { systemClock, type Clock } from "../clock.ts";
+import { openEventLog } from "../groups/events.ts";
 import type { GroupRecord } from "../groups/groups.ts";
 import { logEvent } from "../logger.ts";
 import { openReceiptLog } from "../messaging/delivery.ts";
 import type { MessageRecord } from "../messaging/publish.ts";
-import { pendingEventsOf, type PendingEvent } from "../messaging/queue.ts";
-import { failure, success, type Outcome } from "../result.ts";
+import { pendingEventOf, pendingEventsOf, type PendingEvent } from "../messaging/queue.ts";
+import { failure, success, unknown, type Failure, type Outcome, type Unknown } from "../result.ts";
 import type { SessionRegistry } from "../session/registry.ts";
 import type { DeviceRecord, DeviceStore } from "../store/devices.ts";
 import type { RecordStore } from "../store/records.ts";
 import type { RevocationStore } from "../store/revocations.ts";
-import { checkDisplayText, messageAlertPayload, offlineAlertPayload, type PushPayload } from "./payload.ts";
+import { messageAlertPayload, offlineAlertPayload, type PushPayload } from "./payload.ts";
 
 /** The options of one request of a push notification. */
 export interface PushOptions {
@@ -106,6 +166,9 @@ export interface PushSender {
 /** The kind of the record of a request of a push notification in the record store. */
 const ALERT_REQUEST_RECORD_KIND = "alert-request";
 
+/** The kind of the record of a message in the record store, whose identifier is `<groupId>/<messageId>`. */
+const MESSAGE_RECORD_KIND = "message";
+
 /** The member of the session of a service: the word `service:`, a colon and the account of its token. */
 const SERVICE_MEMBER = "service:";
 
@@ -118,8 +181,14 @@ const MESSAGE_ALERT = "message";
 /** The kind of an alert that tells a device outside the group that a message waits. */
 const OFFLINE_ALERT = "offline";
 
+/** The kind of a group event that is a message. */
+const MESSAGE_EVENT = "message";
+
 /** The result of a request whose adapter gave no answer of a provider. */
 const NO_ANSWER: PushResult = Object.freeze({ result: "unknown", reason: null, status: null, retryAfter: null });
+
+/** The cause of an unknown outcome: a store or a function threw while one device was served. */
+const THREW = "A store or a function threw while an alert was requested.";
 
 /** The record of one request of a push notification. */
 interface AlertRequest {
@@ -147,10 +216,42 @@ interface Alert {
   device: DeviceRecord;
   groupId: string;
   messageId: string;
+  /** The topic of a message alert, and `null` for an offline alert. */
   topic: string | null;
+  /** The sequence number of a message alert, and `null` for an offline alert. */
   sequence: number | null;
-  payload: PushPayload;
   options: PushOptions;
+}
+
+/** A member of a group that is a client device of an account of the group. */
+interface Served {
+  member: string;
+  device: DeviceRecord;
+}
+
+/** What the fallback reads of the record of a message: its display text and its expiry time. */
+interface StoredMessage {
+  displayText: string | null;
+  expiresAt: number;
+}
+
+/** What one call of `requestLateAlerts` reads once for each group and for each account. */
+interface LateCall {
+  records: RecordStore;
+  devices: DeviceStore;
+  adapters: Map<string, PushSender>;
+  revocations: RevocationStore;
+  readGroup: (id: string) => Promise<Outcome<GroupRecord>>;
+  now: number;
+  /** The numbers of the events of a group that are messages. */
+  numbers: Map<string, Promise<Outcome<Set<number>>>>;
+  /** The record of a group, or `null` when the store holds no group of that identifier. */
+  groups: Map<string, Promise<Outcome<GroupRecord | null>>>;
+  /** The devices of the accounts of a group that are members of the group, by the names of the members. */
+  members: Map<string, Promise<Outcome<Map<string, DeviceRecord>>>>;
+  revoked: Map<string, Promise<Outcome<boolean>>>;
+  /** The devices, groups and topics for which the call requested an alert. */
+  served: Set<string>;
 }
 
 /** The requests of one alert that run at this moment, by record store and by identifier of the request. */
@@ -158,8 +259,8 @@ const running = new WeakMap<RecordStore, Map<string, Promise<void>>>();
 
 /**
  * Requests a message alert for every member of the group of a message that
- * has no session and for every member whose receipt is late, and gives the
- * number of the requests that it sent through an adapter.
+ * has no session and for every member with a session whose receipt is late,
+ * and gives the number of the requests that it sent through an adapter.
  *
  * A member is a client device of an account of the group. A member whose
  * device is not a device of an account of the group any more, a device without
@@ -170,8 +271,21 @@ const running = new WeakMap<RecordStore, Map<string, Promise<void>>>();
  *
  * A member gets one alert for the newest pending message of the topic of the
  * `message` in the group, and no alert for a message that is not in its queue
- * or that expired. A member with an open session gets an alert only when the
- * receipt of that newest message is late.
+ * or that expired. The newest pending message is the pending event of a
+ * message of the group and the topic whose sequence number is the greatest;
+ * a pending event of a commit or a welcome is not a message and is never the
+ * newest message. The alert carries the display text of that message, which
+ * is read from the record of the message and not from the `message` argument.
+ *
+ * A member with an open session gets an alert only when a receipt is late:
+ * when any pending message of that member in the group and on the topic is
+ * late, which the receipt log tells 30 seconds after the last send of that
+ * message. The alert then names the newest pending message of the group and
+ * the topic, whatever message is late.
+ *
+ * The members are served side by side. A failure of one member stops no
+ * other member: the function serves every member and then gives the first
+ * failure, or the number of the alerts that it sent through an adapter.
  *
  * A message whose group is not the `group` gives
  * `failure("invalid", "The message is not a message of the group.")`.
@@ -192,56 +306,39 @@ export async function requestMessageAlerts(
   const members = await memberDevices(devices, group);
   if (!members.ok) return members;
 
-  const revoked = new Map<string, boolean>();
-  let late: Set<string> | null = null;
-  let requested = 0;
+  const served: Served[] = [];
   for (const member of new Set(group.members)) {
     // A service holds no device and gets no push notification.
     if (member.startsWith(SERVICE_MEMBER)) continue;
     const device = members.value.get(member);
     if (device === undefined) continue;
-
-    const accountRevoked = await isRevoked(revocations, revoked, device.account);
-    if (!accountRevoked.ok) return accountRevoked;
-    if (accountRevoked.value) continue;
-
-    const newest = await newestPendingEvent(records, device.account, member, group.id, message.topic, now);
-    if (!newest.ok) return newest;
-    if (newest.value === null) continue;
-
-    if (registry.ofDevice(device.account, member).length > 0) {
-      if (late === null) {
-        const due = await lateEvents(records, now);
-        if (!due.ok) return due;
-        late = due.value;
-      }
-      if (!late.has(eventId(device.account, member, group.id, newest.value.number))) continue;
-    }
-
-    // The record of a message holds no display text, so the display text of every message of this build is `null`:
-    // the check accepts it, and the alert carries the generic text (PSH-22).
-    const display = checkDisplayText(null);
-    const displayText = display.ok ? display.value : null;
-
-    const alert: Alert = {
-      kind: MESSAGE_ALERT,
-      device,
-      groupId: group.id,
-      messageId: newest.value.messageId,
-      topic: newest.value.topic,
-      sequence: newest.value.sequence,
-      payload: messageAlertPayload(newest.value.messageId, newest.value.topic, newest.value.sequence, displayText),
-      options: {
-        ttlSeconds: secondsUntil(newest.value.expiresAt, now),
-        urgency: URGENCY,
-        topic: newest.value.topic,
-      },
-    };
-    const sent = await requestAlert(records, adapters, alert, now);
-    if (!sent.ok) return sent;
-    if (sent.value) requested += 1;
+    served.push({ member, device });
   }
-  return success(requested);
+  if (served.length === 0) return success(0);
+
+  // A device of a revoked account gets no push notification (PSH-23).
+  const revoked = new Map<string, boolean>();
+  const allowed: Served[] = [];
+  for (const entry of served) {
+    const accountRevoked = await isRevoked(revocations, revoked, entry.device.account);
+    if (!accountRevoked.ok) return accountRevoked;
+    if (!accountRevoked.value) allowed.push(entry);
+  }
+  if (allowed.length === 0) return success(0);
+
+  const numbers = await messageNumbers(records, group.id);
+  if (!numbers.ok) return numbers;
+
+  // The receipt log is read once, and only when a member has an open session.
+  let late: Set<string> | null = null;
+  if (allowed.some(({ member, device }) => registry.ofDevice(device.account, member).length > 0)) {
+    const due = await lateEvents(records, now);
+    if (!due.ok) return due;
+    late = due.value;
+  }
+
+  const outcomes = await Promise.all(allowed.map((entry) => messageAlert(records, adapters, entry, group.id, message.topic, numbers.value, late, now)));
+  return settle(outcomes);
 }
 
 /**
@@ -259,8 +356,18 @@ export async function requestMessageAlerts(
  * of the sessions is a parameter of this function for the symmetry with
  * `requestMessageAlerts`, and this function does not read it.
  *
- * The function takes no clock. It reads the clock of the process for the time
- * to live of an alert and for the time of its record.
+ * The function takes the clock of the gateway as an optional last parameter
+ * and reads it for the time to live of an alert and for the time of its
+ * record. Without that parameter it reads the clock of the process.
+ *
+ * An alert is requested only for a message that waits: the record of the
+ * message is in the record store and the message did not expire. So a message
+ * whose last pending event is gone, or whose record was removed by
+ * `removeStaleAlertRequests`, gets no second offline alert.
+ *
+ * The devices are served side by side. A failure of one device stops no other
+ * device: the function serves every device and then gives the first failure,
+ * or the number of the alerts that it sent through an adapter.
  *
  * A message whose group is not the `group` gives
  * `failure("invalid", "The message is not a message of the group.")`.
@@ -273,6 +380,7 @@ export async function requestOfflineAlerts(
   revocations: RevocationStore,
   message: MessageRecord,
   group: GroupRecord,
+  clock?: Clock,
 ): Promise<Outcome<number>> {
   if (message.groupId !== group.id) return mismatch();
 
@@ -284,30 +392,112 @@ export async function requestOfflineAlerts(
   if (!listed.ok) return listed;
 
   const members = new Set(group.members);
-  const now = systemClock().now();
-  let requested = 0;
-  for (const device of listed.value) {
-    if (members.has(device.deviceId)) continue;
+  const now = (clock ?? systemClock()).now();
+  const outside = listed.value.filter((device) => !members.has(device.deviceId));
+  const outcomes = await Promise.all(outside.map((device) => offlineAlert(records, adapters, device, message, group.id, now)));
+  return settle(outcomes);
+}
 
-    const alert: Alert = {
-      kind: OFFLINE_ALERT,
-      device,
-      groupId: group.id,
-      messageId: message.id,
-      topic: null,
-      sequence: null,
-      payload: offlineAlertPayload(),
-      options: {
-        ttlSeconds: secondsUntil(message.expiresAt, now),
-        urgency: URGENCY,
-        topic: null,
-      },
-    };
-    const sent = await requestAlert(records, adapters, alert, now);
-    if (!sent.ok) return sent;
-    if (sent.value) requested += 1;
+/**
+ * Requests the message alerts of the events whose receipt is late, and gives
+ * the number of the requests that it sent through an adapter.
+ *
+ * The function reads the identifiers of the late events from
+ * `openReceiptLog(records).due(clock.now())` and requests one alert for each
+ * device, group and topic that has a late message. The alert names the newest
+ * pending message of that device, group and topic, whatever message of them
+ * is late, and it carries the display text of that message.
+ *
+ * A late event gets no alert when it is not a message, which is a commit or a
+ * welcome, when its message expired, when its member is a service, when its
+ * member is not a member of the group any more or is not a device of an
+ * account of the group any more, and when its account is revoked. A device
+ * without a device token and a device whose platform has no adapter get no
+ * alert. A group that the store does not hold any more gets no alert.
+ *
+ * The function does not read the registry of the sessions: an event whose
+ * receipt is late gets its alert whatever the sessions of its member are. It
+ * takes the clock of the gateway and a function that reads the record of a
+ * group, like `createAlertPublisher`.
+ *
+ * The receipt log counts the 30 seconds from the last send of an event, so
+ * the periodic work calls this function before it sends the pending events of
+ * the sessions again: a send starts the 30 seconds of an event again, and an
+ * event that was sent again right before this call is not late.
+ *
+ * The function removes no record of a request: the periodic work calls
+ * `removeStaleAlertRequests` for that.
+ *
+ * The late events are served side by side. A failure of one late event stops
+ * no other: the function serves every late event and then gives the first
+ * failure, or the number of the alerts that it sent through an adapter. A
+ * failure of the receipt log ends the function before it sends anything.
+ */
+export async function requestLateAlerts(
+  records: RecordStore,
+  devices: DeviceStore,
+  adapters: Map<string, PushSender>,
+  revocations: RevocationStore,
+  clock: Clock,
+  readGroup: (id: string) => Promise<Outcome<GroupRecord>>,
+): Promise<Outcome<number>> {
+  const now = clock.now();
+  const due = await openReceiptLog(records).due(now);
+  if (!due.ok) return due;
+
+  const call: LateCall = {
+    records,
+    devices,
+    adapters,
+    revocations,
+    readGroup,
+    now,
+    numbers: new Map(),
+    groups: new Map(),
+    members: new Map(),
+    revoked: new Map(),
+    served: new Set(),
+  };
+  const outcomes = await Promise.all(due.value.map((id) => lateAlert(call, id)));
+  return settle(outcomes);
+}
+
+/**
+ * Removes the records of the alert requests whose message expired or is gone,
+ * and gives the number of the records that it removed.
+ *
+ * A record of a request goes when the record of the kind `message` of the
+ * message of the request is not in the record store any more, or when that
+ * message expired before the time of the clock. The record of a request whose
+ * message still waits stays.
+ *
+ * A record that is removed can never lead to a second alert for its message:
+ * a request function sends an alert only when the record of the message is
+ * in the record store and the message did not expire, and it reads that again
+ * in the turn of its request, which the removal of a record shares.
+ *
+ * The records are checked side by side. A record that cannot be read, or that
+ * is not the record of a request, and a store that fails stop no other
+ * record: the function checks every record and then gives the first failure,
+ * or the number of the records that it removed. The records that were removed
+ * before a failure stay removed.
+ */
+export async function removeStaleAlertRequests(records: RecordStore, clock: Clock): Promise<Outcome<number>> {
+  const now = clock.now();
+  const ids = await records.list(ALERT_REQUEST_RECORD_KIND);
+  if (!ids.ok) return ids;
+
+  const outcomes = await Promise.all(ids.value.map((id) => oneAtATime(records, id, () => removeStaleAlertRequest(records, id, now))));
+  let removed = 0;
+  let failed: Failure | Unknown | null = null;
+  for (const outcome of outcomes) {
+    if (outcome.ok) {
+      if (outcome.value) removed += 1;
+    } else if (failed === null) {
+      failed = outcome;
+    }
   }
-  return success(requested);
+  return failed === null ? success(removed) : failed;
 }
 
 /**
@@ -315,9 +505,9 @@ export async function requestOfflineAlerts(
  *
  * The hook reads the group of the message with `readGroup`. A message whose
  * group cannot be read gets no alert, and so a message that has no group.
- * Then the hook calls `requestMessageAlerts` and `requestOfflineAlerts`, and it
- * returns after both returned, so that the records of the requests and their
- * results are in the record store when the hook returns.
+ * Then the hook calls `requestMessageAlerts` and `requestOfflineAlerts` side
+ * by side, and it returns after both returned, so that the records of the
+ * requests and their results are in the record store when the hook returns.
  *
  * The hook gives no result and never rejects: a failure of a request function,
  * and a store or a function that throws, are written to the log with
@@ -337,8 +527,10 @@ export function createAlertPublisher(
       const group = await readGroup(message.groupId);
       if (!group.ok) return;
 
-      const messageAlerts = await requestMessageAlerts(records, registry, devices, adapters, revocations, clock, message, group.value);
-      const offlineAlerts = await requestOfflineAlerts(records, registry, devices, adapters, revocations, message, group.value);
+      const [messageAlerts, offlineAlerts] = await Promise.all([
+        requestMessageAlerts(records, registry, devices, adapters, revocations, clock, message, group.value),
+        requestOfflineAlerts(records, registry, devices, adapters, revocations, message, group.value, clock),
+      ]);
       report(message, MESSAGE_ALERT, messageAlerts);
       report(message, OFFLINE_ALERT, offlineAlerts);
     } catch {
@@ -354,12 +546,171 @@ export function createAlertPublisher(
 }
 
 /**
+ * Requests the message alert of one member of a group on one topic.
+ *
+ * The alert names the newest pending message of the member in the group and
+ * on the topic. A member with an open session, whose late events are the
+ * `late` set, gets the alert only when a pending message of the group and the
+ * topic is late.
+ */
+async function messageAlert(
+  records: RecordStore,
+  adapters: Map<string, PushSender>,
+  { member, device }: Served,
+  groupId: string,
+  topic: string,
+  numbers: Set<number>,
+  late: Set<string> | null,
+  now: number,
+): Promise<Outcome<boolean>> {
+  try {
+    const waiting = await waitingEvents(records, device.account, member, groupId, topic, now);
+    if (!waiting.ok) return waiting;
+
+    const newest = newestMessage(waiting.value, numbers);
+    if (newest === null) return success(false);
+    if (late !== null && !waiting.value.some((event) => numbers.has(event.number) && late.has(eventId(device.account, member, groupId, event.number)))) {
+      // The receipts of the member are not late: it receives the messages on its session.
+      return success(false);
+    }
+
+    const alert: Alert = {
+      kind: MESSAGE_ALERT,
+      device,
+      groupId,
+      messageId: newest.messageId,
+      topic: newest.topic,
+      sequence: newest.sequence,
+      options: {
+        ttlSeconds: secondsUntil(newest.expiresAt, now),
+        urgency: URGENCY,
+        topic: newest.topic,
+      },
+    };
+    return await requestAlert(records, adapters, alert, now);
+  } catch {
+    return unknown(THREW);
+  }
+}
+
+/** Requests the offline alert of one device of the recipient account that is not a member of the group. */
+async function offlineAlert(
+  records: RecordStore,
+  adapters: Map<string, PushSender>,
+  device: DeviceRecord,
+  message: MessageRecord,
+  groupId: string,
+  now: number,
+): Promise<Outcome<boolean>> {
+  try {
+    const alert: Alert = {
+      kind: OFFLINE_ALERT,
+      device,
+      groupId,
+      messageId: message.id,
+      topic: null,
+      sequence: null,
+      options: {
+        ttlSeconds: secondsUntil(message.expiresAt, now),
+        urgency: URGENCY,
+        topic: null,
+      },
+    };
+    return await requestAlert(records, adapters, alert, now);
+  } catch {
+    return unknown(THREW);
+  }
+}
+
+/**
+ * Requests the message alert of one late event of the receipt log.
+ *
+ * The identifier of a late event is the account, the name of the member, the
+ * group and the number of its pending event. The alert is requested once for
+ * each device, group and topic of the call.
+ */
+async function lateAlert(call: LateCall, id: string): Promise<Outcome<boolean>> {
+  try {
+    const parts = id.split("/");
+    const account = parts[0];
+    const member = parts[1];
+    const groupId = parts[2];
+    const number = parts[3];
+    if (parts.length !== 4 || account === undefined || member === undefined || groupId === undefined || number === undefined) return success(false);
+    if (!/^\d+$/.test(number) || member.startsWith(SERVICE_MEMBER)) return success(false);
+
+    const { records, devices, adapters, revocations, readGroup, now } = call;
+    const pending = await pendingEventOf(records, account, member, groupId, Number(number));
+    if (!pending.ok) {
+      // A receipt, the expiry or the removal of the device took the event out of the queue after the receipt log listed it.
+      if (pending.kind === "failure" && (pending.reason === "not_found" || pending.reason === "invalid")) return success(false);
+      return pending;
+    }
+    // An expired message asks for no alert (MSG-30).
+    if (pending.value.expiresAt < now) return success(false);
+
+    const numbers = await once(call.numbers, groupId, () => messageNumbers(records, groupId));
+    if (!numbers.ok) return numbers;
+    // A late commit or welcome is not a message and gets no alert.
+    if (!numbers.value.has(pending.value.number)) return success(false);
+
+    const key = `${account}/${member}/${groupId}/${pending.value.topic}`;
+    if (call.served.has(key)) return success(false);
+    call.served.add(key);
+
+    const group = await once(call.groups, groupId, () => readGroupOrNull(readGroup, groupId));
+    if (!group.ok) return group;
+    const record = group.value;
+    if (record === null) return success(false);
+
+    const members = await once(call.members, groupId, () => memberDevices(devices, record));
+    if (!members.ok) return members;
+    const device = members.value.get(member);
+    if (device === undefined || device.account !== account) return success(false);
+
+    const revoked = await once(call.revoked, account, () => revocations.isRevoked(account));
+    if (!revoked.ok) return revoked;
+    if (revoked.value) return success(false);
+
+    const waiting = await waitingEvents(records, account, member, groupId, pending.value.topic, now);
+    if (!waiting.ok) return waiting;
+    const newest = newestMessage(waiting.value, numbers.value);
+    if (newest === null) return success(false);
+
+    const alert: Alert = {
+      kind: MESSAGE_ALERT,
+      device,
+      groupId,
+      messageId: newest.messageId,
+      topic: newest.topic,
+      sequence: newest.sequence,
+      options: {
+        ttlSeconds: secondsUntil(newest.expiresAt, now),
+        urgency: URGENCY,
+        topic: newest.topic,
+      },
+    };
+    return await requestAlert(records, adapters, alert, now);
+  } catch {
+    return unknown(THREW);
+  }
+}
+
+/**
  * Sends one alert through the adapter of the platform of its device and
  * records the request with its result.
  *
  * The function gives `true` when it sent the alert through an adapter, and
- * `false` when the device gets no push notification or when the record of the
- * request exists already.
+ * `false` when the device gets no push notification, when the record of the
+ * request exists already, and when the message of the alert is gone or
+ * expired.
+ *
+ * The record of the message is read in the turn of the request, after the
+ * record of the request was found absent: the payload is built from the
+ * display text of that record, and an alert for a message that is gone or
+ * expired is not sent. `removeStaleAlertRequests` removes the record of a
+ * request in the same turn, so a record that it removed can never lead to a
+ * second alert.
  */
 async function requestAlert(
   records: RecordStore,
@@ -379,7 +730,12 @@ async function requestAlert(
     if (known.ok) return success(false);
     if (known.kind !== "failure" || known.reason !== "not_found") return known;
 
-    const result = await send(adapter, device, alert.payload, alert.options);
+    const stored = await readStoredMessage(records, alert.groupId, alert.messageId);
+    if (!stored.ok) return stored;
+    // The message is gone or expired: nothing waits, and the request gets no record.
+    if (stored.value === null || stored.value.expiresAt < requestedAt) return success(false);
+
+    const result = await send(adapter, device, payloadOf(alert, stored.value.displayText), alert.options);
     const request: AlertRequest = {
       account: device.account,
       deviceId: device.deviceId,
@@ -404,6 +760,33 @@ async function requestAlert(
   });
 }
 
+/**
+ * Removes the record of one request when the message of the request expired
+ * or is gone, and tells whether it removed the record.
+ */
+async function removeStaleAlertRequest(records: RecordStore, id: string, now: number): Promise<Outcome<boolean>> {
+  try {
+    const read = await records.read(ALERT_REQUEST_RECORD_KIND, id);
+    if (!read.ok) {
+      // Another call removed the record after the list.
+      if (read.kind === "failure" && read.reason === "not_found") return success(false);
+      return read;
+    }
+    const request = parseAlertRequest(read.value);
+    if (request === null) return corruptRequest();
+
+    const stored = await readStoredMessage(records, request.groupId, request.messageId);
+    if (!stored.ok) return stored;
+    if (stored.value !== null && stored.value.expiresAt >= now) return success(false);
+
+    const removed = await records.remove(ALERT_REQUEST_RECORD_KIND, id);
+    if (!removed.ok) return removed;
+    return success(true);
+  } catch {
+    return unknown(THREW);
+  }
+}
+
 /** Sends one alert and gives the result of the provider, or the result `unknown` when the adapter gives no answer. */
 async function send(
   adapter: PushSender,
@@ -418,6 +801,26 @@ async function send(
     // An adapter that throws cannot tell whether the provider got the request.
     return NO_ANSWER;
   }
+}
+
+/** The payload of an alert: a message alert with the display text of its message, or an offline alert. */
+function payloadOf(alert: Alert, displayText: string | null): PushPayload {
+  if (alert.topic === null || alert.sequence === null) return offlineAlertPayload();
+  return messageAlertPayload(alert.messageId, alert.topic, alert.sequence, displayText);
+}
+
+/**
+ * Reads the display text and the expiry time of the record of a message, and
+ * gives `null` when the record store holds no record of the message.
+ */
+async function readStoredMessage(records: RecordStore, groupId: string, messageId: string): Promise<Outcome<StoredMessage | null>> {
+  const read = await records.read(MESSAGE_RECORD_KIND, `${groupId}/${messageId}`);
+  if (!read.ok) {
+    if (read.kind === "failure" && read.reason === "not_found") return success(null);
+    return read;
+  }
+  const stored = parseStoredMessage(read.value);
+  return stored === null ? corruptMessage() : success(stored);
 }
 
 /** Reads the devices of the accounts of a group that are members of the group, by the names of the members. */
@@ -448,33 +851,50 @@ async function isRevoked(
 }
 
 /**
- * Reads the newest pending message of a member in a group and on a topic: the
- * pending event whose sequence number is the greatest.
+ * Reads the pending events of a member in a group and on a topic whose
+ * message did not expire before `now`, in the order of the queue.
  *
- * A message that expired before `now` is not a message that waits, so it is
- * not the newest message. A member without such event gives `null`.
+ * A message that expired before `now` is not a message that waits. A member
+ * without such event gives an empty list.
  */
-async function newestPendingEvent(
+async function waitingEvents(
   records: RecordStore,
   account: string,
   member: string,
   groupId: string,
   topic: string,
   now: number,
-): Promise<Outcome<PendingEvent | null>> {
+): Promise<Outcome<PendingEvent[]>> {
   const pending = await pendingEventsOf(records, account, member);
   if (!pending.ok) {
-    if (pending.kind === "failure" && pending.reason === "not_found") return success(null);
+    if (pending.kind === "failure" && pending.reason === "not_found") return success([]);
     return pending;
   }
+  return success(pending.value.filter((event) => event.groupId === groupId && event.topic === topic && event.expiresAt >= now));
+}
 
+/**
+ * The newest message of a list of pending events: the event of a message,
+ * whose number is in `numbers`, whose sequence number is the greatest.
+ */
+function newestMessage(events: PendingEvent[], numbers: Set<number>): PendingEvent | null {
   let newest: PendingEvent | null = null;
-  for (const event of pending.value) {
-    if (event.groupId !== groupId || event.topic !== topic) continue;
-    if (event.expiresAt < now) continue;
+  for (const event of events) {
+    if (!numbers.has(event.number)) continue;
     if (newest === null || event.sequence > newest.sequence) newest = event;
   }
-  return success(newest);
+  return newest;
+}
+
+/** The numbers of the events of a group that are messages. */
+async function messageNumbers(records: RecordStore, groupId: string): Promise<Outcome<Set<number>>> {
+  const listed = await openEventLog(records).of(groupId);
+  if (!listed.ok) return listed;
+  const numbers = new Set<number>();
+  for (const event of listed.value) {
+    if (event.kind === MESSAGE_EVENT) numbers.add(event.number);
+  }
+  return success(numbers);
 }
 
 /** The identifiers of the pending events whose receipt is late at a time. */
@@ -482,6 +902,39 @@ async function lateEvents(records: RecordStore, now: number): Promise<Outcome<Se
   const due = await openReceiptLog(records).due(now);
   if (!due.ok) return due;
   return success(new Set(due.value));
+}
+
+/** Reads the record of a group, and gives `null` when the store holds no group of that identifier. */
+async function readGroupOrNull(
+  readGroup: (id: string) => Promise<Outcome<GroupRecord>>,
+  groupId: string,
+): Promise<Outcome<GroupRecord | null>> {
+  const read = await readGroup(groupId);
+  if (!read.ok) return read.kind === "failure" && read.reason === "not_found" ? success(null) : read;
+  return read;
+}
+
+/** The answer of a read that a call does once for each key, whatever the number of the late events that name the key. */
+function once<T>(answers: Map<string, Promise<Outcome<T>>>, key: string, read: () => Promise<Outcome<T>>): Promise<Outcome<T>> {
+  const known = answers.get(key);
+  if (known !== undefined) return known;
+  const answer = read();
+  answers.set(key, answer);
+  return answer;
+}
+
+/** The number of the alerts that were sent through an adapter, or the first failure of the devices that were served. */
+function settle(outcomes: Outcome<boolean>[]): Outcome<number> {
+  let requested = 0;
+  let failed: Failure | Unknown | null = null;
+  for (const outcome of outcomes) {
+    if (outcome.ok) {
+      if (outcome.value) requested += 1;
+    } else if (failed === null) {
+      failed = outcome;
+    }
+  }
+  return failed === null ? success(requested) : failed;
 }
 
 /** The identifier of a pending event in the receipt log. */
@@ -537,4 +990,53 @@ function settled(): undefined {
 /** The failure of a message that is not a message of the group that a caller gave. */
 function mismatch(): ReturnType<typeof failure> {
   return failure("invalid", "The message is not a message of the group.");
+}
+
+/** The failure of a record of the kind `message` that is not the record of a message. */
+function corruptMessage(): ReturnType<typeof failure> {
+  return failure("corrupt", "A record of the kind message of the data directory is not the record of a message.");
+}
+
+/** The failure of a record of the kind `alert-request` that is not the record of a request. */
+function corruptRequest(): ReturnType<typeof failure> {
+  return failure("corrupt", "A record of the kind alert-request of the data directory is not the record of a request.");
+}
+
+/** The group and the message of a record of a request, or `null` if the record is not the record of a request. */
+function parseAlertRequest(value: string): { groupId: string; messageId: string } | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed)) return null;
+  const { groupId, messageId } = parsed;
+  if (typeof groupId !== "string" || typeof messageId !== "string") return null;
+  return isName(groupId) && isName(messageId) ? { groupId, messageId } : null;
+}
+
+/** The display text and the expiry time of a record of a message, or `null` if the record is not the record of a message. */
+function parseStoredMessage(value: string): StoredMessage | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed)) return null;
+  const { displayText, expiresAt } = parsed;
+  if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return null;
+  if (displayText !== undefined && displayText !== null && typeof displayText !== "string") return null;
+  // A record without the key, which is a record of a message of today or of a message whose sender gave no display text.
+  return { displayText: typeof displayText === "string" ? displayText : null, expiresAt };
+}
+
+/** A name that is a whole segment of the identifier of a record. */
+function isName(value: string): boolean {
+  return value !== "" && !value.includes("/");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

@@ -197,6 +197,15 @@
  * each member of the group. The identifier of a message is a UUID of version
  * 7, and its sequence number is the next number of its group and topic.
  *
+ * The record holds the display text of the message as well, when its sender
+ * gave one: the push fallback reads it for the message alert of the message
+ * (PSH-18). A message without a display text has no such key, so the record
+ * of a message of today keeps its form, and a record that was written before
+ * the key existed is read like a record of a message without a display text.
+ * The display text is in no other record: it goes when the record of the
+ * message goes, which is when the last pending event of the message leaves
+ * the queue.
+ *
  * ## The route over the services
  *
  * `publishRoutes` takes its steps from a `PublishServices`: `check` reads the
@@ -328,6 +337,16 @@ export interface MessageRecord {
   sequence: number;
   expiresAt: number;
   message: string;
+  /**
+   * The display text that the sender gave for the push notification of the
+   * message (PSH-18).
+   *
+   * The member is optional: a message whose sender gave no display text has
+   * no such key in its record, and a record that was written before this
+   * member existed has none either. A reader takes a missing key for a
+   * message without a display text.
+   */
+  displayText?: string | null;
 }
 
 /**
@@ -1318,6 +1337,8 @@ async function acceptInGroup(
     expiresAt,
     message: request.message,
   };
+  // A message without a display text keeps the record of a message of today: the key is absent.
+  if (request.displayText !== null) message.displayText = request.displayText;
 
   // The step of the caller runs before the first record of the message is written: nothing is written for a message it refuses.
   if (options.beforeQueue !== undefined) {
