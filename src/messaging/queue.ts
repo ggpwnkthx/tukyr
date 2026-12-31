@@ -22,8 +22,7 @@
  * numbers of each group, and the groups follow each other in the order of
  * their identifiers. A member without an event gets the failure `not_found`.
  * An event stays in the queue until a receipt removes it or the message
- * expires: no function of this module removes an event because of its expiry
- * time.
+ * expires.
  *
  * ## The sequence numbers
  *
@@ -34,8 +33,9 @@
  * whose events are gone keeps its number and a later message gets the next
  * one. A gap in the numbers shows a message that the queue no longer holds.
  *
- * `removePendingEventsOfDevice` is the only function that removes the pending
- * events of a device.
+ * `removePendingEventsOfDevice` removes the pending events of one device, and
+ * `removeExpiredEvents` removes the events whose message expired. No other
+ * function of this module removes a pending event.
  */
 
 import type { GroupRecord } from "../groups/groups.ts";
@@ -224,6 +224,58 @@ export async function removePendingEventsOfDevice(
     if (!outcome.ok) return outcome;
     removed += 1;
   }
+  return success(removed);
+}
+
+/**
+ * Removes every pending event whose message expired and gives the removed
+ * events.
+ *
+ * An event is expired when its expiry time is before `now`: an event whose
+ * expiry time is `now` is still in the queue. The removed events follow each
+ * other in the order of the account, the member, the group and the event
+ * number.
+ *
+ * The function writes no record besides the removals. It writes no record of
+ * the kind `alert-request`, so an expired message asks for no push
+ * notification (MSG-30).
+ *
+ * A record of the kind that cannot be read, or that is not a pending event,
+ * makes the result `unknown`: the function cannot tell whether the record is
+ * an expired event. A record that a receipt or another call removed after the
+ * list is no longer an event of the queue. A removal that fails ends the
+ * function with the failure of the store, and the events that were removed
+ * before it stay removed.
+ */
+export async function removeExpiredEvents(records: RecordStore, now: number): Promise<Outcome<PendingEvent[]>> {
+  if (!Number.isFinite(now)) return failure("invalid", "The time of the expiry check must be a number of seconds.");
+
+  const ids = await records.list(RECORD_KIND);
+  if (!ids.ok) return ids;
+
+  const removed: PendingEvent[] = [];
+  for (const id of ids.value) {
+    const read = await records.read(RECORD_KIND, id);
+    if (!read.ok) {
+      // A receipt or another call removed the record after the list.
+      if (read.kind === "failure" && read.reason === "not_found") continue;
+      return unknown("A record of the kind pending-event cannot be read.");
+    }
+    const event = parsePendingEvent(read.value);
+    if (event === null) return unknown("A record of the kind pending-event is not a pending event.");
+    if (event.expiresAt >= now) continue;
+    const outcome = await records.remove(RECORD_KIND, id);
+    if (!outcome.ok) return outcome;
+    removed.push(event);
+  }
+  // The list of the store is in the order of the texts of the identifiers,
+  // where the number 10 comes before the number 2.
+  removed.sort((first, second) => {
+    if (first.account !== second.account) return first.account < second.account ? -1 : 1;
+    if (first.deviceId !== second.deviceId) return first.deviceId < second.deviceId ? -1 : 1;
+    if (first.groupId !== second.groupId) return first.groupId < second.groupId ? -1 : 1;
+    return first.number - second.number;
+  });
   return success(removed);
 }
 
