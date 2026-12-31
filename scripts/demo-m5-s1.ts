@@ -21,9 +21,10 @@
  * 1. The client `a1` creates an invite link and the invite at the gateway. The
  *    gateway receives the identifier and the hash of the redemption key, and
  *    neither the invite secret nor the identity key of the link.
- * 2. The client `a2` opens the link and pins `a1`. It redeems the invite with
- *    the redemption key and its acceptance, which is its device certificate
- *    encrypted with the invite secret. The client `a1` reads the acceptance
+ * 2. The client `a2` opens the link. It redeems the invite with the
+ *    redemption key and its acceptance, which is its device certificate
+ *    encrypted with the invite secret. It pins `a1` when the gateway names
+ *    `a1` as the creator of the invite. The client `a1` reads the acceptance
  *    from the gateway, opens it, pins `a2` and accepts the redemption. Each
  *    book then accepts the leaf of the other.
  * 3. Each client computes the safety number from its own identity and the
@@ -132,10 +133,10 @@ export async function runTrustDemo(write: (line: string) => void): Promise<void>
     if (textOf(invite, "state") !== "open") throw new Error("The gateway holds no open invite of the first client.");
     write(`invite created by ${FIRST_ACCOUNT}`);
 
-    // The second client opens the link, pins the first client and redeems the invite with the redemption key
-    // and its acceptance.
+    // The second client opens the link and redeems the invite with the redemption key and its acceptance. The
+    // account of the link is the claim of whoever wrote it, so the client pins the key of the link only after
+    // the gateway named the same account as the creator of the invite.
     const link = check(parseInviteLink(created.link));
-    check(await a2.book.pin(link.account, link.identityKey, "invited"));
     const redemption = await json(
       call(base, clock, a2, "POST", `/v1/invites/${link.id}/redemption`, {
         key: await redemptionKey(link),
@@ -144,9 +145,10 @@ export async function runTrustDemo(write: (line: string) => void): Promise<void>
       200,
       "redemption of the invite",
     );
-    if (textOf(redemption, "account") !== FIRST_ACCOUNT || textOf(redemption, "state") !== "waiting") {
+    if (textOf(redemption, "account") !== link.account || textOf(redemption, "state") !== "waiting") {
       throw new Error("The gateway holds no waiting redemption of the second client for the invite of the first client.");
     }
+    check(await a2.book.pin(link.account, link.identityKey, "invited"));
 
     // The first client reads the acceptance from the gateway, opens it and pins the second client. Then it
     // accepts the redemption.

@@ -119,7 +119,11 @@ A person who loses the device gets a new identity key and must trade a new invit
 
 A safety number is the same 60 digits for both persons.
 It has 30 digits for each account, in ascending order.
-The digits of an account come from 5200 rounds of SHA-512 over the version, the identity key and the account.
+The digits of an account come from 5200 rounds of SHA-512.
+The first round takes the text `0001`, the 32 bytes of the identity key and the text of the account.
+Each later round takes the last hash and the 32 bytes of the identity key.
+The first 30 bytes of the last hash are six big-endian numbers of 5 bytes.
+Each number modulo 100000 gives 5 digits, with zeros in front.
 
 ## 5. Requirements
 
