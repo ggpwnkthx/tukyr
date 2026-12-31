@@ -14,5 +14,8 @@
   "devDependencies": {
     "@types/bun": "^1.5.0",
     "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "ts-mls": "2.0.0"
   }
 }
