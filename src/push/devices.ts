@@ -105,7 +105,6 @@ import type { ProofCheck } from "../auth/dpop.ts";
 import type { RegistrationChecks } from "../auth/registration.ts";
 import type { TokenCheck } from "../auth/tokens.ts";
 import type { Config } from "../config.ts";
-import { parseMls } from "../groups/keypackages.ts";
 import { problem } from "../http/answers.ts";
 import type { Router } from "../http/router.ts";
 import { removePendingEventsOfDevice } from "../messaging/queue.ts";
@@ -569,9 +568,8 @@ export function deviceAnswer(status: number, kind: string, deviceId: string): Re
  * platform is one of `apns`, `fcm`, `webpush` and `none`, and the token is a
  * string that is not empty. A device of the platform `none` sends no token and
  * no key package, and a device of another platform sends a token. The key
- * packages are a list whose entries are strings that are not empty or objects
- * with exactly the member `mls`, or the body has no key `key_packages`. An
- * empty list is a registration without key packages.
+ * packages are a list of strings that are not empty, or the body has no key
+ * `key_packages`. An empty list is a registration without key packages.
  */
 function parseRegistration(text: string): Outcome<DeviceRegistration> {
   let parsed: unknown;
@@ -601,49 +599,17 @@ function parseRegistration(text: string): Outcome<DeviceRegistration> {
 
   let packages: string[] = [];
   if (keyPackages !== undefined && keyPackages !== null) {
-    if (!Array.isArray(keyPackages)) return invalidKeyPackages();
-    const entries: string[] = [];
-    for (const entry of keyPackages as unknown[]) {
-      const text = keyPackageEntry(entry);
-      if (!text.ok) return text;
-      entries.push(text.value);
+    if (!isStringArray(keyPackages) || keyPackages.some((entry) => entry === "")) {
+      return invalid("The key packages of the registration are not valid.");
     }
     // A tokenless device holds no key: it is a notifier of the platform `none`.
-    if (platform === TOKENLESS_PLATFORM && entries.length > 0) {
+    if (platform === TOKENLESS_PLATFORM && keyPackages.length > 0) {
       return invalid("A device of the platform none sends no key package.");
     }
-    packages = entries;
+    packages = [...keyPackages];
   }
 
   return success({ deviceId, platform, token: deviceToken, keyPackages: packages });
-}
-
-/**
- * Reads an entry of `key_packages` of a registration.
- *
- * An entry is a string that is not empty, as before, or an object with
- * exactly the member `mls`. The member `mls` is read with `parseMls` of
- * `src/groups/keypackages.ts`, the parser of the key packages, so a
- * registration accepts the member that a key package carries and no other
- * text. The record of a device keeps its key packages as strings: an object
- * entry is kept as the JSON text `{"mls":"…"}`, which holds the protocol part
- * of the key package.
- */
-function keyPackageEntry(entry: unknown): Outcome<string> {
-  if (typeof entry === "string") return entry === "" ? invalidKeyPackages() : success(entry);
-  if (!isRecord(entry) || !hasExactMembers(entry, ["mls"])) return invalidKeyPackages();
-  const mls = parseMls(entry.mls);
-  if (!mls.ok) return invalid(detail(mls));
-  return success(JSON.stringify({ mls: mls.value }));
-}
-
-/** The refusal of a registration whose key packages are not a list of entries that are valid. */
-function invalidKeyPackages(): Failure {
-  return invalid("The key packages of the registration are not valid.");
-}
-
-function hasExactMembers(value: Record<string, unknown>, members: string[]): boolean {
-  return Object.keys(value).length === members.length && members.every((member) => Object.hasOwn(value, member));
 }
 
 /**
@@ -684,4 +650,8 @@ function detail(outcome: Failure | Unknown): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((entry: unknown) => typeof entry === "string");
 }

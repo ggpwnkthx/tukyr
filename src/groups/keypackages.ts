@@ -172,7 +172,7 @@ interface PublishedKeyPackage {
  * `failure("invalid", "The member mls is not valid.")`. The function does not
  * decode the text: the gateway carries the member and does not read it.
  */
-export function parseMls(value: unknown): Outcome<string | null> {
+function parseMls(value: unknown): Outcome<string | null> {
   if (value === undefined) return success(null);
   if (typeof value !== "string" || value.length > MLS_MAX_CHARACTERS || !BASE64URL.test(value)) {
     return failure("invalid", "The member mls is not valid.");

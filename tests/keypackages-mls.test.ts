@@ -3,7 +3,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createBoundTokenCheck } from "../src/auth/bound.ts";
-import { createProofCheck } from "../src/auth/dpop.ts";
 import { createIssuerKeys, type IssuerKeys } from "../src/auth/issuer.ts";
 import { createTokenCheck, type TokenCheck } from "../src/auth/tokens.ts";
 import type { Clock } from "../src/clock.ts";
@@ -11,26 +10,20 @@ import { loadConfig, type Config } from "../src/config.ts";
 import { keyPackageRoutes, openKeyPackagePool, serviceKeyPackages, type KeyPackagePool } from "../src/groups/keypackages.ts";
 import type { Readiness } from "../src/http/answers.ts";
 import { createRouter, type Router } from "../src/http/router.ts";
-import { registerDevice } from "../src/push/devices.ts";
-import { openDeviceStore, type DeviceStore } from "../src/store/devices.ts";
 import { openRecordStore, type RecordStore } from "../src/store/records.ts";
-import { createTestEnv, TEST_DATA_KEY, TEST_VAPID_PUBLIC_KEY, type TestEnv } from "./fixtures/env.ts";
+import { createTestEnv, TEST_DATA_KEY, type TestEnv } from "./fixtures/env.ts";
 import { createTestIssuer, type TestIssuer } from "./fixtures/issuer.ts";
 import { createMemberKey, type MemberKey } from "./fixtures/member.ts";
 
 const NOW = 1_700_000_000;
 const ORIGIN = "https://gateway.test";
 const PUBLISH_PATH = "/v1/services/p1/key-packages";
-const REGISTRATION_URL = `${ORIGIN}/v1/devices`;
 
 /** The text that a test publishes as the member `mls` of a key package. */
 const MLS = "bWxz";
 
 /** The largest number of characters of the member `mls` of a key package. */
 const MLS_LIMIT = 8192;
-
-/** The `auth` secret of a valid web push subscription: 16 bytes. */
-const AUTH_SECRET = Buffer.alloc(16, 0x2a).toString("base64url");
 
 /** A client device with its signature key and its connection token. */
 interface Member {
@@ -60,7 +53,6 @@ let check: TokenCheck;
 let directory: string;
 let dataKey: CryptoKey;
 let records: RecordStore;
-let devices: DeviceStore;
 let pool: KeyPackagePool;
 let router: Router;
 let d1: Member;
@@ -88,9 +80,6 @@ beforeEach(async () => {
   const opened = await openRecordStore(join(directory, "data"), dataKey);
   if (!opened.ok) throw new Error("The record store of the test cannot be opened.");
   records = opened.value;
-  const deviceStore = await openDeviceStore(records, dataKey);
-  if (!deviceStore.ok) throw new Error("The device store of the test cannot be opened.");
-  devices = deviceStore.value;
   pool = openKeyPackagePool(records);
   router = createRouter();
   // The routes take the check of the gateway: the token check that demands a
@@ -98,7 +87,6 @@ beforeEach(async () => {
   // and the plain token check verifies it.
   serviceKeyPackages(router, pool, createBoundTokenCheck(check, clock), check);
   keyPackageRoutes(router, pool, createBoundTokenCheck(check, clock));
-  registerDevice(router, devices, check, createProofCheck(check, clock), config, records);
 
   keysOfToken = new Map();
   d1 = await member("a1", "d1");
@@ -156,21 +144,6 @@ function take(packageId: string, deviceId: string, token: string, account: strin
 async function read(token: string, account: string): Promise<Request> {
   const url = `${ORIGIN}/v1/accounts/${account}/key-packages`;
   return new Request(url, { headers: await headersOf("GET", url, token) });
-}
-
-/** The device token of a valid web push subscription. */
-function subscription(endpoint: string): string {
-  return JSON.stringify({ endpoint, keys: { p256dh: TEST_VAPID_PUBLIC_KEY, auth: AUTH_SECRET } });
-}
-
-/** A registration of a device with the connection token of a member and a valid proof of possession. */
-async function registration(member: Member, body: unknown): Promise<Request> {
-  const proof = await member.key.proof({ method: "POST", url: REGISTRATION_URL, token: member.token }, clock);
-  return new Request(REGISTRATION_URL, {
-    method: "POST",
-    headers: { authorization: `DPoP ${member.token}`, dpop: proof, "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
 }
 
 /** The title, the status and the detail of the problem document of an answer. */
@@ -278,34 +251,4 @@ test("IDN-11: a key package without an mls member is accepted", async () => {
     ["kp0", null],
     ["kp1", null],
   ]);
-});
-
-test("IDN-9: a device registration accepts the mls member", async () => {
-  const accepted = await router.handle(
-    await registration(d1, {
-      device_id: "d1",
-      platform: "webpush",
-      token: subscription("https://push.test/e1"),
-      key_packages: [{ mls: MLS }],
-    }),
-  );
-  expect(accepted.status).toBe(201);
-  expect(await accepted.json()).toEqual({ status: 201, kind: "client", device_id: "d1" });
-
-  // The key packages of the device hold the text of the member.
-  const record = expectValue(await devices.read("a1/d1"));
-  expect(record.keyPackages).toEqual([`{"mls":"${MLS}"}`]);
-
-  // The registration reads the member with the parser of the key packages: a member that is not valid writes nothing.
-  const refused = await router.handle(
-    await registration(d1, {
-      device_id: "d2",
-      platform: "webpush",
-      token: subscription("https://push.test/e2"),
-      key_packages: [{ mls: "a+b" }],
-    }),
-  );
-  expect(refused.status).toBe(400);
-  expect((await problemOf(refused)).detail).toBe("The member mls is not valid.");
-  expect(expectValue(await devices.list("a1")).map((device) => device.deviceId)).toEqual(["d1"]);
 });
