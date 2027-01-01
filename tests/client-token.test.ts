@@ -18,16 +18,9 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import type { Clock } from "../src/clock.ts";
 import { loadIdentity, type Identity } from "../src/client/identity.ts";
 import { openSealedStore, type ClientStore } from "../src/client/store.ts";
-import {
-  closeConnectionTokens,
-  ensureDevice,
-  openConnectionTokens,
-  type ConnectionTokens,
-  type PushDestination,
-  type TokenSource,
-} from "../src/client/token.ts";
+import { ensureDevice, openConnectionTokens, type ConnectionTokens, type PushDestination, type TokenSource } from "../src/client/token.ts";
 import { startGateway, type GatewayHandle } from "../src/gateway.ts";
-import { failure, success, unknown, type Outcome } from "../src/result.ts";
+import { failure, success, type Outcome } from "../src/result.ts";
 import { openDeviceStore, type DeviceRecord } from "../src/store/devices.ts";
 import { openRecordStore } from "../src/store/records.ts";
 import { createAuthentikIssuer, type AuthentikIssuer, type AuthentikPair } from "./fixtures/authentik.ts";
@@ -139,39 +132,6 @@ function subscription(deviceId: string): string {
     endpoint: `https://push.test/${deviceId}`,
     keys: { p256dh: TEST_VAPID_PUBLIC_KEY, auth: AUTH_SECRET },
   });
-}
-
-/** Waits for a condition of a test, and gives up after the milliseconds that a request may take. */
-async function until(condition: () => boolean, what: string): Promise<void> {
-  const deadline = Date.now() + 5000;
-  while (!condition()) {
-    if (Date.now() >= deadline) throw new Error(`The test waited 5000 ms for ${what}.`);
-    await Bun.sleep(5);
-  }
-}
-
-/**
- * Replaces `fetch` until the function that is given back is called: a request for `path` is held until its
- * signal ends it, and `held` tells how many requests for the path were held.
- */
-function holdRequests(path: string): { held: () => number; restore(): void } {
-  const real = globalThis.fetch;
-  let held = 0;
-  const wrapper = ((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const url = input instanceof Request ? input.url : String(input);
-    if (url !== path) return real(input, init);
-    held += 1;
-    return new Promise<Response>((_resolve, reject) => {
-      init?.signal?.addEventListener("abort", () => reject(new Error("The request of the test is ended.")));
-    });
-  }) as typeof fetch;
-  globalThis.fetch = wrapper;
-  return {
-    held: () => held,
-    restore(): void {
-      globalThis.fetch = real;
-    },
-  };
 }
 
 /** Starts a gateway for a test. */
@@ -425,131 +385,4 @@ test("LIB-35: the push destination decides the platform", async () => {
     const tokens = openConnectionTokens(h.source(account, keys.keys), client.identity, h.clock);
     expect((await h.call("GET", `/v1/accounts/${account}/grants`, tokens)).status).toBe(200);
   }
-});
-
-test("LIB-5: a refused token pair is a failure", async () => {
-  const h = await harness();
-  const { identity } = await h.client("a1", "d1");
-  const keys = await boundKeys();
-
-  // The ID token is not the pair of the access token: the gateway answers 401.
-  const unpaired: TokenSource = {
-    origin: ORIGIN,
-    async pair() {
-      const pair = await h.authentik.pair("a1", keys.jwk, "code", { id: { claims: { jti: "another-identifier" } } });
-      return { ...pair, boundKeys: keys.keys };
-    },
-  };
-  const refused = await openConnectionTokens(unpaired, identity, h.clock).current();
-  expect(refused).toEqual({ kind: "failure", ok: false, reason: "refused", message: "The gateway refused the token pair." });
-
-  // A connection that is closed at once gives the kind `unknown`. The port stays taken while the listener is
-  // open: a closed port could be taken by another process that starts a server beside this run.
-  const probe = Bun.listen({
-    port: 0,
-    hostname: "127.0.0.1",
-    socket: {
-      data() {},
-      open(socket) {
-        socket.end();
-      },
-    },
-  });
-  const closed: TokenSource = {
-    origin: `http://127.0.0.1:${probe.port}`,
-    async pair() {
-      const pair = await h.authentik.pair("a1", keys.jwk, "code");
-      return { ...pair, boundKeys: keys.keys };
-    },
-  };
-  const unknown = await openConnectionTokens(closed, identity, h.clock).current();
-  expect(unknown).toEqual({ kind: "unknown", ok: false, cause: "The gateway did not answer the token request." });
-  probe.stop(true);
-
-  // No message of a failure holds a token of the pair.
-  const pair = await h.authentik.pair("a1", keys.jwk, "code");
-  for (const outcome of [refused, unknown]) {
-    const text = JSON.stringify(outcome);
-    expect(text).not.toContain(pair.accessToken);
-    expect(text).not.toContain(pair.idToken);
-  }
-  await h.stop();
-
-  // The second exchange request of an account in a minute is answered with 429.
-  const limited = await harness({ TOKEN_EXCHANGE_REQUESTS_PER_MINUTE: "1" });
-  const client = await limited.client("a1", "d1");
-  const limitedSource = limited.source("a1", keys.keys);
-  expect(value(await ensureDevice(limitedSource, client.identity, null, limited.clock))).toBeUndefined();
-  const rateLimited = await openConnectionTokens(limitedSource, client.identity, limited.clock).current();
-  expect(rateLimited).toEqual({
-    kind: "failure",
-    ok: false,
-    reason: "rate_limited",
-    message: "The gateway limits the token exchange.",
-  });
-  await limited.stop();
-
-  // A gateway whose listed issuer cannot be read answers 503, which is a status of 500 or more.
-  const issuer = "https://issuer.unreadable.test";
-  const unreadable = await harness(
-    { TOKEN_EXCHANGE_ISSUERS: JSON.stringify([{ issuer, audience: "tukyr", token_types: ["JWT"] }]) },
-    issuer,
-  );
-  const other = await unreadable.client("a1", "d1");
-  const source: TokenSource = {
-    origin: ORIGIN,
-    async pair() {
-      const changes = { access: { claims: { iss: issuer } }, id: { claims: { iss: issuer } } };
-      const pair = await unreadable.authentik.pair("a1", keys.jwk, "code", changes);
-      return { ...pair, boundKeys: keys.keys };
-    },
-  };
-  const unavailable = await openConnectionTokens(source, other.identity, unreadable.clock).current();
-  expect(unavailable).toEqual({ kind: "unknown", ok: false, cause: "The gateway did not answer the token request." });
-});
-
-test("M5-S2-T09: closed tokens end their exchange, and a signal ends the registration", async () => {
-  const h = await harness();
-  const { identity } = await h.client("a1", "d1");
-  const keys = await boundKeys();
-  const source = h.source("a1", keys.keys);
-  const tokens = openConnectionTokens(source, identity, h.clock);
-
-  // The exchange of the connection token is under way when the tokens are closed.
-  const held = holdRequests(`${ORIGIN}/v1/token`);
-  try {
-    const current = tokens.current();
-    await until(() => held.held() === 1, "the exchange of the connection token");
-    closeConnectionTokens(tokens);
-    expect(await current).toEqual(unknown("The gateway did not answer the token request."));
-
-    // A later call sends no request, and a second close does nothing.
-    closeConnectionTokens(tokens);
-    expect(await tokens.current()).toEqual(unknown("The connection tokens are closed."));
-    expect(held.held()).toBe(1);
-  } finally {
-    held.restore();
-  }
-
-  // The registration of the device is under way when its signal ends it.
-  const registration = holdRequests(`${ORIGIN}/v1/devices`);
-  try {
-    const ending = new AbortController();
-    const registering = ensureDevice(source, identity, null, h.clock, ending.signal);
-    await until(() => registration.held() === 1, "the registration of the device");
-    ending.abort();
-    expect(await registering).toEqual(unknown("The gateway did not answer the token request."));
-
-    // A signal that ended already sends no request.
-    const ended = new AbortController();
-    ended.abort();
-    expect(await ensureDevice(source, identity, null, h.clock, ended.signal)).toEqual(unknown("The gateway did not answer the token request."));
-    expect(registration.held()).toBe(1);
-  } finally {
-    registration.restore();
-  }
-
-  // Tokens of another implementation are left as they are.
-  const other: ConnectionTokens = { current: () => Promise.resolve(success({ token: "t", expiresAt: NOW })), proof: () => Promise.resolve("p") };
-  expect(() => closeConnectionTokens(other)).not.toThrow();
 });

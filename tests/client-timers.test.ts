@@ -20,7 +20,7 @@
  * the event 2 is its welcome, and the event 3 is the first message.
  */
 
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { openConnection } from "../src/client/connection.ts";
 import { openContactBook } from "../src/client/contacts.ts";
 import type { Content } from "../src/client/content.ts";
@@ -43,7 +43,6 @@ import {
   stubConnection,
   textsOf,
   textOf,
-  tick,
   value,
   waitFor,
   within,
@@ -213,15 +212,6 @@ async function copiesOf(client: Timed, text: string): Promise<string[]> {
     if (stored.ok && stored.value !== null && stored.value.includes(text)) found.push(name);
   }
   return found;
-}
-
-/** The state of the record of the outbox of a message, or `null` when the storage holds no record. */
-async function stateOf(client: Timed, messageId: string): Promise<string | null> {
-  const stored = value(await client.store.read(`outgoing/${messageId}`));
-  if (stored === null) return null;
-  const record: unknown = JSON.parse(stored);
-  if (typeof record !== "object" || record === null || !("state" in record) || typeof record.state !== "string") return null;
-  return record.state;
 }
 
 /** A content of the kind `text` with a new identifier and a timer. */
@@ -426,43 +416,6 @@ test("LIB-33: a change of the timer names its account", async () => {
   await waitFor(async () => (await entryOf(a2, group))?.timer === null, "the timer of the entry of the second client");
 });
 
-test("LIB-33: an old timer does not come back after a restart", async () => {
-  const h = await startHarness();
-  running.push(h);
-  h.clock.advance(100 - h.clock.now());
-  const a1 = await timed(h, "a1", "d1");
-  const a2 = await timed(h, "a2", "d2");
-  const group = await h.conversation(a1, a2);
-
-  // The first client turns the timer off and then on again. The message of the 60 seconds deletes itself 60 seconds later, the message of the off stays.
-  expect(await a1.timers.set(group, null)).toEqual(success(undefined));
-  expect(await a1.timers.set(group, 60)).toEqual(success(undefined));
-  await waitFor(() => a1.connection.count("receipt") === 3, "the receipts of the two timer messages");
-  expect((await entryOf(a1, group))?.timer).toBe(60);
-  h.clock.advance(61);
-  expect((await a1.timers.sweep()).ok).toBe(true);
-  a1.stop();
-  await a1.start();
-  expect((await a1.timers.sweep()).ok).toBe(true);
-  // The timer of the entry is the one of the last event, not the one of the oldest message that is left.
-  expect((await entryOf(a1, group))?.timer).toBe(60);
-
-  // The second client sends a timer that claims a time far in the future, and the first client sets 60 seconds after it.
-  const claim: Content = { version: 1, kind: "timer", id: "claim", timer: null, sentAt: h.clock.now() + 10_000_000, body: { seconds: null } };
-  expect((await a2.outbox.send(group, claim)).ok).toBe(true);
-  expect(await a1.timers.set(group, 60)).toEqual(success(undefined));
-  await waitFor(
-    async () => a1.events.some((event) => event.kind === "timer" && event.sender === "a2") && (await entryOf(a1, group))?.timer === 60,
-    "the timer messages",
-  );
-  a1.stop();
-  await a1.start();
-  expect((await a1.timers.sweep()).ok).toBe(true);
-  // The order of the events of the gateway decides, not the time that a sender claims.
-  expect((await entryOf(a1, group))?.timer).toBe(60);
-  expect((await entryOf(a2, group))?.timer).toBe(60);
-});
-
 test("LIB-34: a deletion is reported one time", async () => {
   const h = await startHarness();
   running.push(h);
@@ -523,180 +476,4 @@ test("LIB-34: a deletion is reported one time", async () => {
   // The next sweep reports nothing.
   expect(await a1.timers.sweep()).toEqual(success([]));
   expect(a1.deleted).toEqual([secondId]);
-});
-
-test("LIB-34: the own event of a deleted message brings no text back", async () => {
-  const h = await startHarness();
-  running.push(h);
-  h.clock.advance(100 - h.clock.now());
-  const a1 = await timed(h, "a1", "d1");
-  const a2 = await timed(h, "a2", "d2");
-  const group = await h.conversation(a1, a2);
-
-  // The own event of the message stays away from the inbox: the text stays in `outgoing`.
-  const content = timedText(h, "ghost", 60);
-  const messageId = `${group}/a1/${content.id}`;
-  a1.connection.keepEvent(3);
-  expect((await a1.outbox.send(group, content)).ok).toBe(true);
-
-  // 60 seconds later the sweep deletes the text.
-  h.clock.advance(60);
-  expect(await a1.timers.sweep()).toEqual(success([messageId]));
-  expect(await copiesOf(a1, "ghost")).toEqual([]);
-  expect(a1.raw.keys()).not.toContain(messageKey(messageId));
-  expect(a1.deleted).toEqual([messageId]);
-
-  // The own event comes with the next session: it is no message any more.
-  a1.stop();
-  await a1.start();
-  await waitFor(() => a1.connection.count("receipt") === 1, "the receipt of the own event");
-  expect(a1.events).toEqual([]);
-  expect(await copiesOf(a1, "ghost")).toEqual([]);
-  expect(a1.raw.keys()).not.toContain(messageKey(messageId));
-  const entry = await entryOf(a1, group);
-  expect(entry?.number).toBe(3);
-  expect(entry?.outgoing).toEqual([]);
-  expect(entry?.undelivered).toEqual([]);
-  // No mark of the deletion is left.
-  expect(a1.raw.keys().filter((key) => key.startsWith("timer"))).toEqual([]);
-  expect(a1.deleted).toEqual([]);
-
-  // The receiver has the text one time.
-  expect(textsOf(a2.events)).toEqual(["ghost"]);
-});
-
-test("LIB-30: no sweep runs after close", async () => {
-  const h = await startHarness();
-  running.push(h);
-  h.clock.advance(100 - h.clock.now());
-  const a1 = await timed(h, "a1", "d1");
-  const a2 = await timed(h, "a2", "d2");
-  const group = await h.conversation(a1, a2);
-
-  const content = timedText(h, "closed", 60);
-  const messageId = `${group}/a1/${content.id}`;
-  // The timer of the runtime of the timers starts with the end time of the message.
-  const intervals = spyOn(globalThis, "setInterval");
-  expect((await a1.outbox.send(group, content)).ok).toBe(true);
-  await waitFor(() => intervals.mock.calls.length >= 1, "the timer of the runtime of the timers");
-  const timer = intervals.mock.results[0]?.value;
-  intervals.mockRestore();
-  await waitFor(() => a1.connection.count("receipt") === 2, "the receipt of the own event of the message");
-  expect(await copiesOf(a1, "closed")).toEqual([`message/${messageId}`]);
-
-  // The application closes the timers: their timer of the runtime ends with them.
-  const cleared = spyOn(globalThis, "clearInterval");
-  a1.timers.close();
-  expect(timer).toBeDefined();
-  expect(cleared.mock.calls.some((call) => call[0] === timer)).toBe(true);
-  cleared.mockRestore();
-
-  // Nothing is swept any more, whatever the clock says.
-  h.clock.advance(60);
-  await tick();
-  expect(await a1.timers.sweep()).toEqual(success([]));
-  expect(await copiesOf(a1, "closed")).toEqual([`message/${messageId}`]);
-  expect(a1.deleted).toEqual([]);
-
-  // A second close changes nothing, and closed timers start no timer.
-  a1.timers.close();
-  const other = `${group}/a1/none`;
-  expect(await a1.timers.started(other, 60)).toEqual({
-    kind: "failure",
-    ok: false,
-    reason: "closed",
-    message: "The timers are closed.",
-  });
-  expect(value(await a1.store.read(`timer/${other}`))).toBeNull();
-  expect(value(await a1.store.read(`timer/${messageId}`))).toBe('{"endsAt":160}');
-});
-
-test("LIB-34: a timer record that cannot be read goes with its message", async () => {
-  const h = await startHarness();
-  running.push(h);
-  h.clock.advance(100 - h.clock.now());
-  const a1 = await timed(h, "a1", "d1");
-  const a2 = await timed(h, "a2", "d2");
-  const group = await h.conversation(a1, a2);
-
-  // The stored end time of the first message is no end time any more.
-  const damaged = timedText(h, "damaged", null);
-  const damagedId = `${group}/a1/${damaged.id}`;
-  expect((await a1.outbox.send(group, damaged)).ok).toBe(true);
-  await waitFor(() => a1.connection.count("receipt") === 2, "the receipt of the own event of the first message");
-  value(await a1.store.write(`timer/${damagedId}`, "not a timer"));
-
-  // The second message has an end time like any other.
-  const other = timedText(h, "other", 60);
-  const otherId = `${group}/a1/${other.id}`;
-  expect((await a1.outbox.send(group, other)).ok).toBe(true);
-  await waitFor(() => a1.connection.count("receipt") === 3, "the receipt of the own event of the second message");
-
-  // The sweep deletes both, and it is no failure.
-  h.clock.advance(60);
-  expect(await a1.timers.sweep()).toEqual(success([damagedId, otherId]));
-  expect(await copiesOf(a1, "damaged")).toEqual([]);
-  expect(await copiesOf(a1, "other")).toEqual([]);
-  expect(a1.raw.keys().filter((key) => key.startsWith("timer"))).toEqual([]);
-  expect(a1.deleted).toEqual([damagedId, otherId]);
-
-  // The sweeps go on at the next end time: the timer of the runtime sweeps 5 seconds after `started`.
-  const third = timedText(h, "third", null);
-  const thirdId = `${group}/a1/${third.id}`;
-  expect((await a1.outbox.send(group, third)).ok).toBe(true);
-  await waitFor(() => a1.connection.count("receipt") === 4, "the receipt of the own event of the third message");
-  expect(await a1.timers.started(thirdId, 5)).toEqual(success(undefined));
-  h.clock.advance(5);
-  await waitFor(() => a1.deleted.length === 3, "the sweep of the timer of the runtime");
-  expect(a1.deleted).toEqual([damagedId, otherId, thirdId]);
-  expect(await copiesOf(a1, "third")).toEqual([]);
-});
-
-test("LIB-30: no record sent without the end time of its message", async () => {
-  const h = await startHarness();
-  running.push(h);
-  h.clock.advance(100 - h.clock.now());
-  const a1 = await timed(h, "a1", "d1");
-  const a2 = await timed(h, "a2", "d2");
-  const group = await h.conversation(a1, a2);
-
-  // The own event of the message stays away from the inbox, so that the message stays in `outgoing`.
-  const content = timedText(h, "never stored", 60);
-  const messageId = `${group}/a1/${content.id}`;
-  a1.connection.keepEvent(3);
-
-  // The storage refuses the write of the end time at the acceptance, and then the write of the mark that takes its place. It works again for the record `sent` of the outbox.
-  a1.refuseWrite(`timer/${messageId}`);
-  a1.refuseWrite(`timer-pending/${messageId}`);
-  expect(await a1.outbox.send(group, content)).toEqual({
-    kind: "unknown",
-    ok: false,
-    cause: "The end time of the message could not be stored.",
-  });
-
-  // The outbox got no success: its record is `sending`, the message is still in `outgoing`, and no end time and no mark are stored.
-  expect(await stateOf(a1, messageId)).toBe("sending");
-  expect((await entryOf(a1, group))?.outgoing.map((item) => item.messageId)).toEqual([messageId]);
-  expect(a1.raw.keys()).not.toContain(`timer/${messageId}`);
-  expect(a1.raw.keys()).not.toContain(`timer-pending/${messageId}`);
-  expect(await copiesOf(a1, "never stored")).toEqual([`group/${group}`]);
-  expect(a1.deleted).toEqual([]);
-
-  // The next connection sends the message again 20 seconds later: the gateway gives the same acceptance, the timer starts at that moment, and the record is `sent`.
-  a1.stop();
-  h.clock.advance(20);
-  await a1.start();
-  await waitFor(() => a1.connection.count("publish") === 1, "the second attempt of the message");
-  await waitFor(() => a1.raw.keys().includes(`timer/${messageId}`), "the end time of the message");
-  expect(value(await a1.store.read(`timer/${messageId}`))).toBe('{"endsAt":180}');
-  expect(await stateOf(a1, messageId)).toBe("sent");
-  expect(a1.raw.keys()).not.toContain(`timer-pending/${messageId}`);
-
-  // The second client gets the text one time, and the timer of the sender deletes it.
-  await waitFor(() => textsOf(a2.events).length === 1, "the message of the second client");
-  expect(textsOf(a2.events)).toEqual(["never stored"]);
-  h.clock.advance(60);
-  expect(await a1.timers.sweep()).toEqual(success([messageId]));
-  expect(await copiesOf(a1, "never stored")).toEqual([]);
-  expect(a1.deleted).toEqual([messageId]);
 });

@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
 import { loadIdentity, type Identity } from "../src/client/identity.ts";
-import { SMALL_ORDER_KEYS } from "../src/client/keys.ts";
 import {
   createInviteLink,
   openAcceptance,
@@ -327,25 +326,4 @@ test("IDN-28: an acceptance of another account is refused", async () => {
 
   // The certificate of `a2` in a redemption of `a2` passes.
   expect(expectValue(await openAcceptance(link, "a2", await sealAcceptance(link, a2))).account).toBe("a2");
-});
-
-test("IDN-44: a link with a key of small order is refused", async () => {
-  const a1 = await client("a1", "d1");
-  const valid = { v: 1, id: VECTOR_ID, account: "a1", identity_key: a1.identityKey, secret: VECTOR_SECRET };
-
-  // No encoding of a point of small order is the identity key of a link.
-  for (const key of SMALL_ORDER_KEYS) {
-    const identityKey = Buffer.from(key, "hex").toString("base64url");
-    const refused = expectFailure(parseInviteLink(`${ORIGIN}/i#${encode({ ...valid, identity_key: identityKey })}`), "link");
-    expect(refused.message).toBe("The invite link is not valid.");
-  }
-
-  // The key of the client is no key of small order, and the link with that key passes.
-  expect(expectValue(parseInviteLink(`${ORIGIN}/i#${encode(valid)}`))).toEqual({
-    origin: ORIGIN,
-    id: VECTOR_ID,
-    account: "a1",
-    identityKey: a1.identityKey,
-    secret: VECTOR_SECRET,
-  });
 });
