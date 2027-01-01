@@ -278,6 +278,26 @@ async function memberAccounts(records: RecordStore, record: GroupRecord, members
 }
 
 /**
+ * Gives the account of one member of a group, or `null` when the group holds
+ * no account for the member.
+ *
+ * The account is found as `addPendingEvent` finds it: a service gets the
+ * account of its name, a client device gets the one account of a group of one
+ * account, and in a group of several accounts the account of the device of
+ * the member. A member whose account cannot be found, a device that was
+ * removed from a group of several accounts, gives `null`. A member whose name
+ * is empty or holds the character `/` gives `failure("invalid", ...)`.
+ *
+ * The function reads the names of the records of the devices and no record of
+ * a device, and it writes nothing.
+ */
+export async function accountOfMember(records: RecordStore, record: GroupRecord, member: string): Promise<Outcome<string | null>> {
+  const accounts = await memberAccounts(records, record, [member]);
+  if (!accounts.ok) return accounts;
+  return success(accounts.value.get(member) ?? null);
+}
+
+/**
  * Reads the pending events of one member in the order of the event numbers of
  * each group.
  *
