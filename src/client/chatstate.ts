@@ -41,17 +41,18 @@
  * `sender`, and the caller makes sure that this sender is the account whose
  * commit added the device.
  *
- * A state that is accepted has a name and at least one admin. The function
+ * A state that is accepted has a name, at least one admin and a post policy of
+ * the specification. The function
  * checks the values that come from another person, although the type names
  * them: an `admins` value that is no list of accounts is a state without an
- * admin. It does not check the group identifier or the post policy.
+ * admin. It does not check the group identifier.
  *
  * ## The failures
  *
  * | Reason | Meaning |
  * | --- | --- |
  * | `forbidden` | `state` is not `null` and `sender` is no admin of it. |
- * | `chat_state` | `next` has no admin or its name is empty. |
+ * | `chat_state` | `next` has no admin, no name or an unknown post policy. |
  *
  * The module imports the result type of the gateway and the type of the
  * commit rule. It imports no module of Bun or of Node.
@@ -99,9 +100,10 @@ export function applyChatState(state: ChatState | null, sender: string, next: Ch
   return success(next);
 }
 
-/** Whether a state has a name and at least one admin that is an account. */
+/** Whether a state has a name, a known post policy and at least one admin that is an account. */
 function isValidState(state: ChatState): boolean {
   if (typeof state.name !== "string" || state.name.length === 0) return false;
+  if (state.postPolicy !== "everyone" && state.postPolicy !== "admins") return false;
   if (!Array.isArray(state.admins) || state.admins.length === 0) return false;
   return state.admins.every((admin) => typeof admin === "string" && admin.length > 0);
 }

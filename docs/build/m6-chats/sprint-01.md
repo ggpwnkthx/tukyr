@@ -281,8 +281,7 @@ Expected: `4 pass`, `0 fail`; exit code 0.
 
 | Test name | File | Asserts |
 | --- | --- | --- |
-| `CHT-20: a commit of a member that adds an account is refused` | `tests/client-chatstate.test.ts` | The rule gives `false` for the committer `a2` with `added` equal to `["a4"]` and `true` for `a1`. |
-| `CHT-20: a member can remove an account that left` | same | The rule gives `true` for `a2` with `removed` equal to `["a3"]` and `left` equal to `["a3"]`. |
+| `CHT-20: a commit of a member that adds or removes another account is refused` | `tests/client-chatstate.test.ts` | The rule gives `false` for `a2` with `added` equal to `["a4"]`, and `true` for `removed` equal to `["a3"]` after `a3` left. |
 | `CHT-21: a chat state of a member is refused` | same | A state from `a2` gives the failure `forbidden`, and the earlier name stays. |
 
 **Acceptance**
@@ -292,7 +291,7 @@ bun test tests/client-chatstate.test.ts
 bun run check
 ```
 
-Expected: `3 pass`, `0 fail`; exit code 0.
+Expected: `2 pass`, `0 fail`; exit code 0.
 
 **Done when**
 - [ ] The two functions read no storage and send no frame.
@@ -491,7 +490,7 @@ bun run check
 bun test tests/chats.test.ts tests/chat-members.test.ts tests/chat-roles.test.ts tests/chat-publish.test.ts tests/chat-tree.test.ts tests/client-chatstate.test.ts tests/client-chats.test.ts tests/demo-m6-s1.test.ts tests/blocks.test.ts
 ```
 
-Expected: exit code 0; `34 pass`, `0 fail`.
+Expected: exit code 0; `33 pass`, `0 fail`.
 
 ## Demonstration
 

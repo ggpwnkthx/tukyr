@@ -27,7 +27,7 @@ function failureOf<T>(outcome: Outcome<T>): Failure {
   throw new Error("The outcome is not a failure.");
 }
 
-test("CHT-20: a commit of a member that adds an account is refused", () => {
+test("CHT-20: a commit of a member that adds or removes another account is refused", () => {
   const rule = chatCommitRule(chat("Team"), []);
   expect(rule({ committer: "a2", added: ["a4"], removed: [] })).toBe(false);
   expect(rule({ committer: "a1", added: ["a4"], removed: [] })).toBe(true);
@@ -36,17 +36,16 @@ test("CHT-20: a commit of a member that adds an account is refused", () => {
   expect(rule({ committer: "a2", added: [], removed: [] })).toBe(true);
   // An admin removes each account.
   expect(rule({ committer: "a1", added: [], removed: ["a2"] })).toBe(true);
-});
 
-test("CHT-20: a member can remove an account that left", () => {
-  const rule = chatCommitRule(chat("Team"), ["a3"]);
-  expect(rule({ committer: "a2", added: [], removed: ["a3"] })).toBe(true);
+  // A member removes an account that left.
+  const left = chatCommitRule(chat("Team"), ["a3"]);
+  expect(left({ committer: "a2", added: [], removed: ["a3"] })).toBe(true);
 
   // Without the account in `left` the same commit is refused.
-  expect(chatCommitRule(chat("Team"), [])({ committer: "a2", added: [], removed: ["a3"] })).toBe(false);
+  expect(rule({ committer: "a2", added: [], removed: ["a3"] })).toBe(false);
   // A member removes its own account, and it removes no account that stayed.
-  expect(rule({ committer: "a2", added: [], removed: ["a2"] })).toBe(true);
-  expect(rule({ committer: "a2", added: [], removed: ["a3", "a4"] })).toBe(false);
+  expect(left({ committer: "a2", added: [], removed: ["a2"] })).toBe(true);
+  expect(left({ committer: "a2", added: [], removed: ["a3", "a4"] })).toBe(false);
 });
 
 test("CHT-21: a chat state of a member is refused", () => {
@@ -65,9 +64,10 @@ test("CHT-21: a chat state of a member is refused", () => {
   // An admin changes the state.
   expect(valueOf(applyChatState(state, "a1", { ...state, name: "Renamed" })).name).toBe("Renamed");
 
-  // A state without an admin or without a name is no state, whoever sends it.
+  // A state without an admin, without a name or with an unknown post policy is no state, whoever sends it.
   const invalid: Failure = { kind: "failure", ok: false, reason: "chat_state", message: "The state of the chat is not valid." };
   expect(applyChatState(state, "a1", { ...state, admins: [] })).toEqual(invalid);
   expect(applyChatState(null, "a1", { ...chat("Team"), name: "" })).toEqual(invalid);
+  expect(applyChatState(state, "a1", { ...state, postPolicy: "nobody" })).toEqual(invalid);
   expect(failureOf(applyChatState(state, "a2", { ...state, admins: [] })).reason).toBe("forbidden");
 });
