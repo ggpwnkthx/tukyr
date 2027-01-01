@@ -47,10 +47,18 @@ const HINT_HEADER = "x-tukyr-page-hint";
 const SIGNIN_FAILED_PATH = "/?signin=failed";
 
 /** A clock that only a test moves. */
-function manualClock(): Clock {
+interface ManualClock extends Clock {
+  advance(seconds: number): void;
+}
+
+function manualClock(): ManualClock {
+  let now = NOW;
   return {
     now(): number {
-      return NOW;
+      return now;
+    },
+    advance(seconds: number): void {
+      now += seconds;
     },
   };
 }
@@ -169,7 +177,7 @@ function callbackRequest(state: string, cookie: string): Request {
   return request(`${CALLBACK_PATH}?code=${encodeURIComponent(CODE)}&state=${encodeURIComponent(state)}`, cookie);
 }
 
-let clock: Clock;
+let clock: ManualClock;
 let issuer: TestIssuer;
 let environment: TestEnv;
 let webapp: WebAppFixture;
@@ -475,6 +483,18 @@ test("WEB-21: the hint tells the page that it has a session", async () => {
   // The other files of the web app carry no hint.
   const manifest = await gateway.router.handle(request("/manifest.json", cookie));
   expect(manifest.headers.get(HINT_HEADER)).toBeNull();
+
+  // A session whose connection token expired is no session: one second before the expiry of the token it is valid.
+  const expiring = await signIn();
+  const lifetime = expiring.session.expiresAt - clock.now();
+  clock.advance(lifetime - 1);
+  expect(hintOf(await gateway.router.handle(request("/", expiring.cookie)))).toEqual({ signedIn: true, failed: false });
+  expect(gateway.sessions.size()).toBe(1);
+
+  // At the moment the token expires the session is no session, and it leaves the memory.
+  clock.advance(1);
+  expect(hintOf(await gateway.router.handle(request("/", expiring.cookie)))).toEqual({ signedIn: false, failed: false });
+  expect(gateway.sessions.size()).toBe(0);
 });
 
 test("WEB-22: the hint tells the page that the token request failed", async () => {

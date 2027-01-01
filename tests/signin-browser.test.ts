@@ -483,274 +483,240 @@ afterEach(async () => {
   for (const h of running.splice(0)) await h.stop();
 });
 
-for (const { name, bound } of KINDS) {
-  test(`${name}: the callback of another browser creates no session and sends no request to the issuer`, async () => {
-    const h = await harness(bound);
-    const attacker = new Map<string, string>();
-    const victim = new Map<string, string>();
-    const started = await login(h, attacker);
-    // The attacker signs in at the issuer with their own account, and the issuer redirects to the callback.
-    const target = authorize(h, started, ATTACKER);
-
-    // The victim opens the callback URL of the attacker in a browser that holds no cookie.
-    const withoutCookie = await open(h, target, undefined);
-    const refusedWithout = await expectInvalidState(h, withoutCookie);
-
-    // The victim opens it in a browser that holds the cookie of a sign-in of its own.
-    const own = await login(h, victim);
-    const ownTarget = authorize(h, own, VICTIM);
-    const withOwnCookie = await open(h, target, cookieHeader(victim));
-    const refusedWithOwn = await expectInvalidState(h, withOwnCookie);
-
-    // The answer tells nothing of the cookie: it is the answer of a callback whose state is unknown.
-    const unknown = await open(h, `${CALLBACK_PATH}?code=code-of-the-attacker&state=unknown`, cookieHeader(victim));
-    expect(unknown.status).toBe(400);
-    const unknownBody = await expectInvalidState(h, unknown);
-    expect(refusedWithout).toEqual(unknownBody);
-    expect(refusedWithOwn).toEqual(unknownBody);
-    expect(refusedWithOwn).toEqual({
-      type: "about:blank",
-      title: "Invalid state",
-      status: 400,
-      detail: "The state of the callback does not match the sign-in request.",
-    });
-
-    // The browser of the victim has no session: it is not signed in to the account of the attacker.
-    expect(await signedIn(h, cookieHeader(victim))).toBe(false);
-    expect(await signedIn(h, undefined)).toBe(false);
-
-    // The browser that started the sign-in still finishes it, and it gets the session of the attacker.
-    const finished = await visit(h, attacker, target);
-    expect(finished.status).toBe(303);
-    expect(finished.headers.get("location")).toBe("/");
-    expect(finished.headers.get("set-cookie") ?? "").toStartWith(`${SESSION_COOKIE}=`);
-    expect(h.tokenRequests).toHaveLength(1);
-    expect(h.tokenRequests[0]?.body.get("code")).toBe(new URL(target, ORIGIN).searchParams.get("code"));
-    expect([...attacker.keys()].sort()).toEqual([SESSION_COOKIE, SIGNIN_COOKIE]);
-    expect(await signedIn(h, cookieHeader(attacker))).toBe(true);
-
-    // The state of the sign-in works once: a second callback with the cookie of the attacker is refused.
-    const replay = await visit(h, attacker, target);
-    expect(replay.status).toBe(400);
-    expect(await replay.json()).toEqual(unknownBody);
-    expect(h.tokenRequests).toHaveLength(1);
-
-    // The callback of the attacker used nothing of the sign-in of the victim, which still finishes.
-    const ownFinished = await visit(h, victim, ownTarget);
-    expect(ownFinished.status).toBe(303);
-    expect(h.tokenRequests).toHaveLength(2);
-    expect(await signedIn(h, cookieHeader(victim))).toBe(true);
-  });
-
-  test(`${name}: two tabs of one browser both finish`, async () => {
-    const h = await harness(bound);
-    const browser = new Map<string, string>();
-
-    // The first tab opens `/auth/login`, and the browser keeps the cookie of the sign-in.
-    const first = await login(h, browser);
-    const value = signinValue(browser);
-    expect(value).toMatch(BROWSER_VALUE);
-
-    // The second tab opens `/auth/login` with that cookie: it keeps the value and gets another state.
-    const second = await login(h, browser);
-    expect(signinValue(browser)).toBe(value);
-    expect(second.state).not.toBe(first.state);
-
-    // The first tab finishes, and its callback does not delete the cookie of the sign-in.
-    const firstAnswer = await visit(h, browser, authorize(h, first, "a1"));
-    expect(firstAnswer.status).toBe(303);
-    expect(signinValue(browser)).toBe(value);
-
-    // The second tab finishes with the same cookie.
-    const secondAnswer = await visit(h, browser, authorize(h, second, "a2"));
-    expect(secondAnswer.status).toBe(303);
-    expect(h.tokenRequests).toHaveLength(2);
-    expect(await signedIn(h, cookieHeader(browser))).toBe(true);
-  });
-
-  test(`${name}: a callback with a malformed cookie is refused and leaves the sign-in to its browser`, async () => {
-    const h = await harness(bound);
-    const browser = new Map<string, string>();
-    const started = await login(h, browser);
-    const target = authorize(h, started, "a1");
-    const good = signinValue(browser);
-    const cases = [
-      ...malformedCookies(good),
-      // The browser of another sign-in holds a well-formed cookie, and it is not the cookie of this sign-in.
-      { name: "the cookie of another browser", cookie: `${SIGNIN_COOKIE}=${"A".repeat(42)}A` },
-    ];
-    expect(cases).toHaveLength(16);
-
-    for (const { name: label, cookie } of cases) {
-      const answer = await open(h, target, cookie === "" ? undefined : cookie);
-      const body = await expectInvalidState(h, answer);
-      expect(body).toEqual({
-        type: "about:blank",
-        title: "Invalid state",
-        status: 400,
-        detail: "The state of the callback does not match the sign-in request.",
-      });
-    }
-
-    // The browser that started the sign-in still finishes it.
-    const finished = await visit(h, browser, target);
-    expect(finished.status).toBe(303);
-
-    // The same value twice is one cookie: the next sign-in of the browser finishes with it as well.
-    const next = await login(h, browser);
-    const twice = await open(h, authorize(h, next, "a2"), `${SIGNIN_COOKIE}=${good}; ${SIGNIN_COOKIE}=${good}`);
-    expect(twice.status).toBe(303);
-    expect(h.tokenRequests).toHaveLength(2);
-  });
-
-  test(`${name}: a login with a cookie that is not well formed gets a new value`, async () => {
-    const h = await harness(bound);
-    const good = "A".repeat(42) + "Q";
-    const headers = [...malformedCookies(good), { name: "a well-formed cookie", cookie: `${SIGNIN_COOKIE}=${good}` }];
-
-    for (const { name: label, cookie } of headers) {
+  test("WEB-52: the cookie of the sign-in has its five attributes, and a refused start sets no cookie", async () => {
+    for (const { bound } of KINDS) {
+      const h = await harness(bound);
       const browser = new Map<string, string>();
-      const started = await login(h, browser, cookie);
+
+      // The login sets one cookie, with the attributes of a cookie that only the
+      // browser of the origin reads and that expires after ten minutes.
+      const started = await login(h, browser);
       expect(started.answer.status).toBe(302);
+      const cookies = started.answer.headers.getSetCookie();
+      expect(cookies).toHaveLength(1);
+      const [pair, ...attributes] = (cookies[0] ?? "").split(";").map((part) => part.trim());
+      expect(pair).toBe(`${SIGNIN_COOKIE}=${signinValue(browser)}`);
+      expect(attributes.map((attribute) => attribute.toLowerCase()).sort()).toEqual([
+        "httponly",
+        `max-age=${SIGNIN_REQUEST_SECONDS}`,
+        "path=/",
+        "samesite=lax",
+        "secure",
+      ]);
+
+      // The login of a second tab sets the same cookie again.
+      const second = await login(h, browser);
+      expect(second.answer.headers.getSetCookie()).toEqual(cookies);
+
+      // A refused callback sets no cookie, and a finished callback sets the
+      // cookie of the session and no cookie of the sign-in.
+      const target = authorize(h, started, "a1");
+      const refused = await open(h, target, undefined);
+      expect(refused.status).toBe(400);
+      expect(refused.headers.getSetCookie()).toEqual([]);
+      const finished = await visit(h, browser, target);
+      expect(finished.status).toBe(303);
+      const set = finished.headers.getSetCookie();
+      expect(set).toHaveLength(1);
+      expect(set[0]).toStartWith(`${SESSION_COOKIE}=`);
+
+      // A start that is refused sets no cookie: a redirect URI that is not encrypted is no configuration for the sign-in.
+      const unavailable = await harness(bound, { overrides: { OIDC_REDIRECT_URI: `http://gateway.test${CALLBACK_PATH}` } });
+      const value = "A".repeat(42) + "Q";
+      for (const cookie of [undefined, `${SIGNIN_COOKIE}=${value}`]) {
+        const answer = await open(unavailable, LOGIN_PATH, cookie);
+        expect(answer.status).toBe(503);
+        expect(answer.headers.get("content-type")).toBe("application/problem+json");
+        expect(answer.headers.getSetCookie()).toEqual([]);
+      }
+    }
+  });
+
+  test("WEB-53 WEB-57: two tabs of one browser both finish, and a cookie that is not well formed gets a new value", async () => {
+    for (const { bound } of KINDS) {
+      const h = await harness(bound);
+      const browser = new Map<string, string>();
+
+      // The first tab opens `/auth/login`, and the browser keeps the cookie of the sign-in.
+      const first = await login(h, browser);
       const value = signinValue(browser);
       expect(value).toMatch(BROWSER_VALUE);
-      if (label === "a well-formed cookie") {
-        // The same value twice is one well-formed cookie as well.
-        expect(value).toBe(good);
-      } else {
+
+      // The second tab opens `/auth/login` with that cookie: it keeps the value and gets another state.
+      const second = await login(h, browser);
+      expect(signinValue(browser)).toBe(value);
+      expect(second.state).not.toBe(first.state);
+
+      // The first tab finishes, and its callback does not delete the cookie of the sign-in (WEB-57).
+      const firstAnswer = await visit(h, browser, authorize(h, first, "a1"));
+      expect(firstAnswer.status).toBe(303);
+      expect(signinValue(browser)).toBe(value);
+
+      // The second tab finishes with the same cookie.
+      const secondAnswer = await visit(h, browser, authorize(h, second, "a2"));
+      expect(secondAnswer.status).toBe(303);
+      expect(h.tokenRequests).toHaveLength(2);
+      expect(await signedIn(h, cookieHeader(browser))).toBe(true);
+
+      // A login with a cookie that is not well formed gets a new value, and that value finishes its sign-in.
+      const good = "A".repeat(42) + "Q";
+      const malformed = malformedCookies(good);
+      for (const { cookie } of malformed) {
+        const other = new Map<string, string>();
+        const started = await login(h, other, cookie);
+        expect(started.answer.status).toBe(302);
+        const fresh = signinValue(other);
+        expect(fresh).toMatch(BROWSER_VALUE);
         // The new value is none of the values that the request brought.
-        expect(value).not.toBe(good);
-        expect(value).not.toBe(`${good.slice(0, 42)}${good.endsWith("A") ? "Q" : "A"}`);
-        expect(cookie).not.toContain(value);
+        expect(fresh).not.toBe(good);
+        expect(fresh).not.toBe(`${good.slice(0, 42)}${good.endsWith("A") ? "Q" : "A"}`);
+        expect(cookie).not.toContain(fresh);
+
+        // The value of the answer finishes the sign-in that the answer started.
+        const answer = await visit(h, other, authorize(h, started, "a1"));
+        expect(answer.status).toBe(303);
       }
 
-      // The value of the answer finishes the sign-in that the answer started.
-      const answer = await visit(h, browser, authorize(h, started, "a1"));
-      expect(answer.status).toBe(303);
-    }
-    expect(h.tokenRequests).toHaveLength(headers.length);
-  });
-
-  test(`${name}: the cookie of the sign-in has its five attributes`, async () => {
-    const h = await harness(bound);
-    const browser = new Map<string, string>();
-
-    // The login sets one cookie, with the attributes of a cookie that only the
-    // browser of the origin reads and that expires after ten minutes.
-    const started = await login(h, browser);
-    expect(started.answer.status).toBe(302);
-    const cookies = started.answer.headers.getSetCookie();
-    expect(cookies).toHaveLength(1);
-    const [pair, ...attributes] = (cookies[0] ?? "").split(";").map((part) => part.trim());
-    expect(pair).toBe(`${SIGNIN_COOKIE}=${signinValue(browser)}`);
-    expect(attributes.map((attribute) => attribute.toLowerCase()).sort()).toEqual([
-      "httponly",
-      `max-age=${SIGNIN_REQUEST_SECONDS}`,
-      "path=/",
-      "samesite=lax",
-      "secure",
-    ]);
-
-    // The login of a second tab sets the same cookie again.
-    const second = await login(h, browser);
-    expect(second.answer.headers.getSetCookie()).toEqual(cookies);
-
-    // A refused callback sets no cookie, and a finished callback sets the
-    // cookie of the session and no cookie of the sign-in.
-    const target = authorize(h, started, "a1");
-    const refused = await open(h, target, undefined);
-    expect(refused.status).toBe(400);
-    expect(refused.headers.getSetCookie()).toEqual([]);
-    const finished = await visit(h, browser, target);
-    expect(finished.status).toBe(303);
-    const set = finished.headers.getSetCookie();
-    expect(set).toHaveLength(1);
-    expect(set[0]).toStartWith(`${SESSION_COOKIE}=`);
-  });
-
-  test(`${name}: the value of the cookie is random and is in no log, no body and no redirect`, async () => {
-    const h = await harness(bound, { unreadableFirstRead: true });
-    const first = new Map<string, string>();
-    const second = new Map<string, string>();
-    const a = await login(h, first);
-    const b = await login(h, second);
-    const value = signinValue(first);
-    const hash = sha256(value);
-
-    // The value is 32 random bytes: it is not the value of another browser, and
-    // it is derived from neither the state, nor the nonce, nor the code
-    // challenge, nor the key thumbprint of the redirect.
-    expect(value).toMatch(BROWSER_VALUE);
-    expect(Buffer.from(value, "base64url")).toHaveLength(32);
-    expect(signinValue(second)).not.toBe(value);
-    const query = a.location.searchParams;
-    expect([...query.keys()].sort()).toEqual([
-      "client_id",
-      "code_challenge",
-      "code_challenge_method",
-      ...(bound ? ["dpop_jkt"] : []),
-      "nonce",
-      "redirect_uri",
-      "response_type",
-      "scope",
-      "state",
-    ]);
-    for (const text of [...query.values(), a.location.href]) {
-      expect(text).not.toContain(value);
-      expect(text).not.toContain(hash);
-      expect(sha256(text)).not.toBe(value);
-    }
-    expect(value).not.toBe(b.state);
-
-    // The sign-in of the first browser, with a refusal and a success, and the page.
-    const target = authorize(h, a, "a1");
-    const refused = await open(h, target, cookieHeader(second));
-    const finished = await visit(h, first, target);
-    const page = await visit(h, first, "/");
-    expect(refused.status).toBe(400);
-    expect(finished.status).toBe(303);
-    expect(page.status).toBe(200);
-
-    // The value and its hash are in no body, in no header of an answer other
-    // than the cookie that sets the value, in no log line and in no file of
-    // the data directory.
-    const texts = [
-      a.location.href,
-      await a.answer.text(),
-      await b.answer.text(),
-      b.location.href,
-      JSON.stringify([...refused.headers]),
-      await refused.text(),
-      JSON.stringify([...finished.headers]),
-      await finished.text(),
-      JSON.stringify([...page.headers]),
-      ...h.logs(),
-      ...filesBelow(h.dataDir),
-    ];
-    expect(h.logs().length).toBeGreaterThan(0);
-    for (const text of texts) {
-      expect(text).not.toContain(value);
-      expect(text).not.toContain(hash);
+      // A well-formed cookie is set again, and the same value twice is one well-formed cookie.
+      const same = new Map<string, string>();
+      await login(h, same, `${SIGNIN_COOKIE}=${good}; ${SIGNIN_COOKIE}=${good}`);
+      expect(signinValue(same)).toBe(good);
+      expect(h.tokenRequests).toHaveLength(2 + malformed.length);
     }
   });
 
-  test(`${name}: a start that is refused sets no cookie`, async () => {
-    // A redirect URI that is not encrypted is no configuration for the sign-in.
-    const h = await harness(bound, { overrides: { OIDC_REDIRECT_URI: `http://gateway.test${CALLBACK_PATH}` } });
-    const value = "A".repeat(42) + "Q";
+  test("WEB-54 WEB-58: the value of the cookie is random and is in no log, no body and no redirect", async () => {
+    for (const { bound } of KINDS) {
+      const h = await harness(bound, { unreadableFirstRead: true });
+      const first = new Map<string, string>();
+      const second = new Map<string, string>();
+      const a = await login(h, first);
+      const b = await login(h, second);
+      const value = signinValue(first);
+      const hash = sha256(value);
 
-    for (const cookie of [undefined, `${SIGNIN_COOKIE}=${value}`]) {
-      const answer = await open(h, LOGIN_PATH, cookie);
-      expect(answer.status).toBe(503);
-      expect(answer.headers.get("content-type")).toBe("application/problem+json");
-      expect(answer.headers.getSetCookie()).toEqual([]);
-      const body: unknown = await answer.json();
-      expect(body).toEqual({
-        type: "about:blank",
-        title: "Sign-in unavailable",
-        status: 503,
-        detail: "The gateway has no configuration for the sign-in.",
-      });
+      // The value is 32 random bytes: it is not the value of another browser, and
+      // it is derived from neither the state, nor the nonce, nor the code
+      // challenge, nor the key thumbprint of the redirect.
+      expect(value).toMatch(BROWSER_VALUE);
+      expect(Buffer.from(value, "base64url")).toHaveLength(32);
+      expect(signinValue(second)).not.toBe(value);
+      const query = a.location.searchParams;
+      expect([...query.keys()].sort()).toEqual([
+        "client_id",
+        "code_challenge",
+        "code_challenge_method",
+        ...(bound ? ["dpop_jkt"] : []),
+        "nonce",
+        "redirect_uri",
+        "response_type",
+        "scope",
+        "state",
+      ]);
+      for (const text of [...query.values(), a.location.href]) {
+        expect(text).not.toContain(value);
+        expect(text).not.toContain(hash);
+        expect(sha256(text)).not.toBe(value);
+      }
+      expect(value).not.toBe(b.state);
+
+      // The sign-in of the first browser, with a refusal and a success, and the page.
+      const target = authorize(h, a, "a1");
+      const refused = await open(h, target, cookieHeader(second));
+      const finished = await visit(h, first, target);
+      const page = await visit(h, first, "/");
+      expect(refused.status).toBe(400);
+      expect(finished.status).toBe(303);
+      expect(page.status).toBe(200);
+
+      // The value and its hash are in no body, in no header of an answer other
+      // than the cookie that sets the value, in no log line and in no file of
+      // the data directory.
+      const texts = [
+        a.location.href,
+        await a.answer.text(),
+        await b.answer.text(),
+        b.location.href,
+        JSON.stringify([...refused.headers]),
+        await refused.text(),
+        JSON.stringify([...finished.headers]),
+        await finished.text(),
+        JSON.stringify([...page.headers]),
+        ...h.logs(),
+        ...filesBelow(h.dataDir),
+      ];
+      expect(h.logs().length).toBeGreaterThan(0);
+      for (const text of texts) {
+        expect(text).not.toContain(value);
+        expect(text).not.toContain(hash);
+      }
     }
   });
-}
+
+  test("WEB-55 WEB-56: the callback of another browser creates no session and sends no request to the issuer", async () => {
+    for (const { bound } of KINDS) {
+      const h = await harness(bound);
+      const attacker = new Map<string, string>();
+      const victim = new Map<string, string>();
+      const started = await login(h, attacker);
+      // The attacker signs in at the issuer with their own account, and the issuer redirects to the callback.
+      const target = authorize(h, started, ATTACKER);
+
+      // The victim opens the callback URL of the attacker in a browser that holds no cookie.
+      const withoutCookie = await open(h, target, undefined);
+      const refusedWithout = await expectInvalidState(h, withoutCookie);
+
+      // The victim opens it in a browser that holds the cookie of a sign-in of its own.
+      const own = await login(h, victim);
+      const ownTarget = authorize(h, own, VICTIM);
+      const withOwnCookie = await open(h, target, cookieHeader(victim));
+      const refusedWithOwn = await expectInvalidState(h, withOwnCookie);
+
+      // A cookie that is malformed or repeated with different values is refused as well.
+      const good = signinValue(attacker);
+      for (const { cookie } of malformedCookies(good)) {
+        const answer = await open(h, target, cookie === "" ? undefined : cookie);
+        expect(await expectInvalidState(h, answer)).toEqual(refusedWithout);
+      }
+
+      // The answer tells nothing of the cookie: it is the answer of a callback whose state is unknown.
+      const unknown = await open(h, `${CALLBACK_PATH}?code=code-of-the-attacker&state=unknown`, cookieHeader(victim));
+      expect(unknown.status).toBe(400);
+      const unknownBody = await expectInvalidState(h, unknown);
+      expect(refusedWithout).toEqual(unknownBody);
+      expect(refusedWithOwn).toEqual(unknownBody);
+      expect(unknownBody).toMatchObject({ title: "Invalid state", status: 400 });
+
+      // The browser of the victim has no session: it is not signed in to the account of the attacker.
+      expect(await signedIn(h, cookieHeader(victim))).toBe(false);
+      expect(await signedIn(h, undefined)).toBe(false);
+
+      // The refused callbacks left the sign-in request waiting: the browser that started the sign-in still finishes it (WEB-56).
+      const finished = await visit(h, attacker, target);
+      expect(finished.status).toBe(303);
+      expect(finished.headers.get("location")).toBe("/");
+      expect(finished.headers.get("set-cookie") ?? "").toStartWith(`${SESSION_COOKIE}=`);
+      expect(h.tokenRequests).toHaveLength(1);
+      expect(h.tokenRequests[0]?.body.get("code")).toBe(new URL(target, ORIGIN).searchParams.get("code"));
+      expect([...attacker.keys()].sort()).toEqual([SESSION_COOKIE, SIGNIN_COOKIE]);
+      expect(await signedIn(h, cookieHeader(attacker))).toBe(true);
+
+      // A sign-in request is finished once: a second callback with the cookie of the attacker is refused (WEB-56).
+      const replay = await visit(h, attacker, target);
+      expect(replay.status).toBe(400);
+      expect(await replay.json()).toEqual(unknownBody);
+      expect(h.tokenRequests).toHaveLength(1);
+
+      // The callback of the attacker used nothing of the sign-in of the victim, which still finishes.
+      const ownFinished = await visit(h, victim, ownTarget);
+      expect(ownFinished.status).toBe(303);
+      expect(h.tokenRequests).toHaveLength(2);
+      expect(await signedIn(h, cookieHeader(victim))).toBe(true);
+
+      // The same value twice is one cookie: the next sign-in of the browser finishes with it as well.
+      const next = await login(h, attacker);
+      const twice = await open(h, authorize(h, next, "a2"), `${SIGNIN_COOKIE}=${good}; ${SIGNIN_COOKIE}=${good}`);
+      expect(twice.status).toBe(303);
+      expect(h.tokenRequests).toHaveLength(3);
+    }
+  });

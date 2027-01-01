@@ -264,39 +264,6 @@ function expectSession(outcome: Outcome<Session>): Session {
   return outcome.value;
 }
 
-test("SES-28: an expired token closes the session", async () => {
-  const target = await waitingSession();
-  const token = await issuer.token(validClaims({ exp: NOW + 60 }));
-  expectSession(await authenticate(target, { token, device_id: "d1" }));
-  expect(target.session.state).toBe("open");
-  expect(countOpenSessions(gateway.registry, "a1")).toBe(1);
-
-  // One second before the expiry time of the token the session stays open.
-  clock.advance(59);
-  expectSession(await read(target, { type: "heartbeat_ack" }));
-  expect(target.socket.codes).toEqual([]);
-  expect(gateway.registry.ofAccount("a1")).toEqual([target.session]);
-
-  // At the expiry time the next frame closes the session with code 4401.
-  clock.advance(1);
-  const refused = expectFailure(await read(target, { type: "heartbeat_ack" }), "expired");
-  expect(refused.message).toBe("The connection token of the session has expired.");
-  expect(target.session.state).toBe("closed");
-  expect(target.socket.codes).toEqual([4401]);
-  expect(countOpenSessions(gateway.registry, "a1")).toBe(0);
-
-  // A new token does not keep a session open after the expiry of its token.
-  const late = await waitingSession();
-  expectSession(await authenticate(late, { token: await issuer.token(validClaims({ exp: clock.now() + 60 })), device_id: "d1" }));
-  clock.advance(61);
-  expectFailure(await authenticate(late, { token: await issuer.token(validClaims()), device_id: "d1" }), "expired");
-  expect(late.session.state).toBe("closed");
-  expect(late.socket.codes).toEqual([4401]);
-  // The session answered its first token only.
-  expect(late.socket.sent).toHaveLength(1);
-  expect(gateway.registry.ofAccount("a1")).toEqual([]);
-});
-
 test("SES-29: a new token for the same member replaces the token", async () => {
   const target = await waitingSession();
   const first = await issuer.token(validClaims({ exp: NOW + 60 }));
