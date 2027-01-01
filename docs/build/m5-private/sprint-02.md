@@ -328,8 +328,9 @@ Expected: `5 pass`, `0 fail`; exit code 0.
 3. If a member of the group is a contact in the state `changed`, give `failure("changed_key", "The identity key of the contact changed.")` and send nothing.
 4. For an `unknown` result keep the state `sending` and send the same bytes and the same key after the next connection. For the code `conflict` encrypt again on the new epoch with the same key.
 5. For the code `rate_limited` keep the state `sending` and try again after 60 seconds. Call the handler of `onAccepted` with the time of the acceptance. For another code set the state `failed` and give `failure("refused", "The gateway refused the message.")`.
-6. Each entry of `add` is an account, and each entry of `remove` is a device identifier. `commit` takes a key package of each new device and leaves out a refused device. It stores `pending` and then sends the frame outside of `update`. It takes `pending.state` only after an accepted `commit_result` or its own event. For `conflict` wait for the newer commit and try again. After 5 more attempts give `failure("conflict", "The group changes too often.")`.
-7. After each connection and each taken key package, publish key packages of `GroupEngine` until the gateway holds 5, if it holds fewer than 3.
+6. Each entry of `add` is an account, and each entry of `remove` is a device identifier. `commit` takes a key package of each new device and leaves out a refused device.
+7. `commit` stores `pending` and then sends the frame outside of `update`. It takes `pending.state` only after an accepted `commit_result` or its own event. For `conflict` wait for the newer commit and try again. After 5 more attempts give `failure("conflict", "The group changes too often.")`.
+8. After each connection and each taken key package, publish key packages of `GroupEngine` until the gateway holds 5, if it holds fewer than 3.
 
 **Tests**
 
