@@ -501,7 +501,7 @@ Expected: `5 pass`, `0 fail`; exit code 0.
 **Steps**
 1. Create `src/client/client.ts`. `createClient` opens the storage, the identity, the contacts and the tokens. Then it calls `ensureDevice`, and it opens each other part after the parts that it needs.
 2. If one step gives no success, close each part that is open and give the result of that step.
-3. `invite` and `redeem` of `Client` call the functions of `Invitations`. `send` puts the `timer` of the `GroupEntry` into the content of each message. `close` ends the timers and the connection.
+3. `invite` and `redeem` of `Client` call the functions of `Invitations`. `send` puts the timer of the conversation, which the entry of its group holds, into the content of each message. `close` ends the timers and the connection.
 4. Register each handler and wait for the first `sweep` before the connection opens, so that no event of the first session is lost and no ended message is shown.
 5. Create `scripts/demo-m5-s2.ts` with `runConversationDemo`. Two clients trade a link, exchange two texts and set a timer.
 6. Read the data directory of the gateway during the run and search for the two texts.
