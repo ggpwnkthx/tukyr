@@ -29,6 +29,35 @@
  * mark of its delivery gives the application that event a second time at the
  * next start: the library cannot tell whether the application got it.
  *
+ * ## The rule of a message
+ *
+ * `onEvent` gives the inbox an `EventRule`. The inbox asks the rule about the
+ * sender of each message of another account: the sender of a message that
+ * the group engine decrypted is the account of the checked certificate of
+ * the leaf that signed it, and an event in `undelivered` keeps the sender of
+ * its message. A message of the own account and an event without a sender
+ * need no rule. Without a rule every message reaches the application.
+ *
+ * A message whose sender the rule refuses is processed like every other
+ * message: its state and its number advance and it gets its receipt. It is
+ * not decoded, it is not stored under `message/<messageId>`, it is not put
+ * into `undelivered`, it is not given to the application and it changes no
+ * timer, whatever its kind. The rule is asked again before the message is
+ * stored and given to the application, and before each event of
+ * `undelivered` leaves it: a rule that refuses the sender by then, because
+ * the application blocked the account in the meantime, takes the event out
+ * of `undelivered` and removes its stored copy.
+ *
+ * A commit is applied whatever its sender: it carries no text for the
+ * application, and a group that skipped a commit could not read its later
+ * messages.
+ *
+ * The rule is called in the turn of the group of a message and outside of
+ * that turn for the other calls. It must not take the turn of the storage or
+ * the turn of a group: it reads a value of the storage and nothing else. A
+ * rule that throws ends the event without a receipt, like a write that does
+ * not succeed.
+ *
  * ## An event without a receipt holds its group back
  *
  * An event that ends without a receipt before its number was stored would be
@@ -51,6 +80,8 @@
  *   a blocked person;
  * - a welcome whose state names another group than the event, and a welcome
  *   for a group whose entry has a state: the entry stays as it is;
+ * - a message whose sender the `EventRule` refuses: the state, the number and
+ *   the sequence number advance, and nothing is stored or given;
  * - an event of a group that the device does not hold, unless an earlier
  *   event of that group holds it back;
  * - a frame that is malformed but names a valid `group_id` and `number`.
@@ -150,6 +181,17 @@ export interface JoinRule {
   admit(accounts: string[]): Promise<boolean>;
 }
 
+/**
+ * The rule that decides whether a message of another account reaches the application.
+ *
+ * The rule reads a value of the storage and nothing else: it must not take
+ * the turn of the storage or the turn of a group.
+ */
+export interface EventRule {
+  /** Decides whether a message whose sender is this account is stored and given to the application. */
+  admit(sender: string): Promise<boolean>;
+}
+
 /** An event that the inbox gives to the application. */
 export interface ClientEvent {
   /** The kind of the event: the kind of the content, `undecryptable` or `invalid_content`. */
@@ -174,6 +216,8 @@ export interface Inbox {
   state(groupId: string): Promise<Outcome<GroupState | null>>;
   /** Gives the inbox the rule that decides whether the device joins a group. A later rule replaces an earlier one. */
   onJoin(rule: JoinRule): void;
+  /** Gives the inbox the rule that decides which messages reach the application. A later rule replaces an earlier one. */
+  onEvent(rule: EventRule): void;
 }
 
 /** The type of the frames that the inbox handles. */
@@ -249,10 +293,17 @@ export function openInbox(
   emit: (event: ClientEvent) => void,
 ): Inbox {
   let joinRule: JoinRule | null = null;
+  let eventRule: EventRule | null = null;
   let started = false;
   let chain: Promise<unknown> = Promise.resolve();
   /** For each group, the number of the event that ended without a receipt before its number was stored. */
   const heldBack = new Map<string, number>();
+
+  /** Whether a message of this sender may be stored and given to the application. */
+  async function admits(sender: string | null): Promise<boolean> {
+    if (eventRule === null || sender === null || sender === identity.account) return true;
+    return eventRule.admit(sender);
+  }
 
   /** Whether an event comes after the event of its group that ended without a receipt before its number was stored. */
   function isHeldBack(groupId: string, number: number): boolean {
@@ -289,6 +340,16 @@ export function openInbox(
     const entry = found.value;
     if (entry === null) return success(undefined);
     for (const event of entry.undelivered) {
+      if (!(await admits(event.sender))) {
+        // The rule refuses the event now: its stored copy goes, the application gets nothing and the event is no longer undelivered.
+        if (event.messageId !== null) {
+          const removed = await store.remove(messageKey(event.messageId));
+          if (!removed.ok) return removed;
+        }
+        const dropped = await markDelivered(groupId, event);
+        if (!dropped.ok) return dropped;
+        continue;
+      }
       if (event.messageId !== null) {
         const stored = await store.read(messageKey(event.messageId));
         if (!stored.ok) return stored;
@@ -376,6 +437,12 @@ export function openInbox(
 
     if (action.kind === "message") {
       const clientEvent = action.event;
+      if (!(await admits(clientEvent.sender))) {
+        // The rule refuses the event since it was processed in the turn of the group: it leaves `undelivered` and gets its receipt.
+        const marked = await markDelivered(event.groupId, clientEvent);
+        if (!marked.ok) return marked;
+        return receipt(event.groupId, event.number);
+      }
       if (clientEvent.messageId !== null) {
         const written = await store.write(messageKey(clientEvent.messageId), JSON.stringify(clientEvent));
         if (!written.ok) return written;
@@ -433,19 +500,22 @@ export function openInbox(
       } else {
         next = processed.value.state;
         const sender = processed.value.sender;
-        const decoded = processed.value.content === null ? null : decodeContent(processed.value.content);
-        if (decoded !== null && decoded.ok) {
-          const content = decoded.value;
-          client = {
-            kind: content.kind,
-            groupId: event.groupId,
-            messageId: `${event.groupId}/${sender}/${content.id}`,
-            sender,
-            content,
-            missing,
-          };
-        } else {
-          client = { kind: INVALID_CONTENT, groupId: event.groupId, messageId: null, sender, content: null, missing };
+        // A message whose sender the rule refuses advances the state and gets its receipt, and nothing else: it is not even decoded.
+        if (await admits(sender)) {
+          const decoded = processed.value.content === null ? null : decodeContent(processed.value.content);
+          if (decoded !== null && decoded.ok) {
+            const content = decoded.value;
+            client = {
+              kind: content.kind,
+              groupId: event.groupId,
+              messageId: `${event.groupId}/${sender}/${content.id}`,
+              sender,
+              content,
+              missing,
+            };
+          } else {
+            client = { kind: INVALID_CONTENT, groupId: event.groupId, messageId: null, sender, content: null, missing };
+          }
         }
       }
     }
@@ -565,6 +635,10 @@ export function openInbox(
 
     onJoin(rule: JoinRule): void {
       joinRule = rule;
+    },
+
+    onEvent(rule: EventRule): void {
+      eventRule = rule;
     },
   };
 
