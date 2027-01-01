@@ -434,6 +434,9 @@ test("LIB-7: the token is renewed before its expiry", async () => {
   // The token is valid for 300 seconds: 61 seconds before its expiry the library sends nothing. The clock
   // moves in steps of at most 60 seconds, and the gateway sends a heartbeat after each step, so that the
   // session gets a frame of the gateway in less than the 90 seconds after which a silent session ends.
+  // The gateway starts its heartbeat after it sent the `authenticated` frame. The answer to another frame shows that
+  // it did, so that the first step of the clock does not come before the start.
+  expect((await connection.send({ type: "receipt", group_id: groupId(), number: 1 })).ok).toBe(true);
   for (const step of [60, 60, 60, 59]) {
     const received = watch.received.length;
     h.clock.advance(step);
