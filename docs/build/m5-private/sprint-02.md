@@ -6,7 +6,7 @@ Depends on: M5-S1
 Requirements: IDN 4, 12, 35, 40-41; LIB 1, 3-24, 26-35
 Specifications: docs/specs/identity/identity.md, docs/specs/client/client-library.md
 Tasks: 9
-New dependencies: ts-mls (group encryption of RFC 9420 in the exact version 2.0.0)
+New dependencies: ts-mls (group encryption of RFC 9420 in the exact version 2.0.0), @noble/hashes (the entry file of ts-mls imports it, exact version 2.4.0)
 
 ## Goal
 
@@ -155,7 +155,7 @@ Expected: `5 pass`, `0 fail`; exit code 0.
 
 **Steps**
 
-1. Add `ts-mls` in the exact version `2.0.0` to `package.json`. Use the cipher suite 1, which is the suite of the gateway.
+1. Add `ts-mls` in the exact version `2.0.0` and `@noble/hashes` in the exact version `2.4.0` to `package.json`. Use the cipher suite 1, which is the suite of the gateway.
 2. Create `src/client/mls.ts`. The credential of each leaf is a basic credential whose identity is the device certificate. Give the package an authentication service that calls `checkMember` for each credential. Never use the test service of the package that accepts each credential.
 3. Each entry of `add` is the JSON of a taken key package with the requested `account`. If its certificate names another account, give `failure("other_account", "The key package belongs to another account.")`.
 4. `change` makes one commit with its adds and removes and gives the ratchet tree. With `treeInWelcome` the encrypted welcome holds the tree too, and `join` then gets `null`. `join` checks each leaf with `checkMember`. The leaf of the own device must have the own certificate.
