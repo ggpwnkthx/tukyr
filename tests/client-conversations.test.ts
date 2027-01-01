@@ -250,6 +250,12 @@ async function exchange(h: Harness, first: Client, second: Client, withBlock: bo
   receipt = receiptAfter(first);
   value(await second.outbox.send(again, h.text("two")));
   await receipt();
+
+  // The second client sets the timer: it takes effect with a block too, or the next messages of the first client would show the block.
+  receipt = receiptAfter(first);
+  value(await second.outbox.send(again, { ...h.text(""), kind: "timer", timer: 3600, body: { seconds: 3600 } }));
+  await receipt();
+  expect((await entryOf(first, again))?.timer).toBe(3600);
   if (withBlock) {
     // The application got nothing of the blocked account, and no message of it is stored.
     expect(first.events).toEqual([]);
@@ -588,6 +594,7 @@ test("LIB-27 LIB-37 LIB-42: a blocked account sees no difference", async () => {
     "receipt",
     "receipt",
     "commit_invalid",
+    "receipt",
     "receipt",
     "receipt",
     "receipt",

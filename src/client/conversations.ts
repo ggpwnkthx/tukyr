@@ -224,8 +224,9 @@
  * application gets nothing. The inbox gets an `EventRule` that refuses the
  * sender of a message whose account is blocked: such a message, whatever its
  * kind, advances the state of its group and gets its receipt, and it is
- * neither stored nor given to the application, and it changes no timer. That
- * is the fate of a message that the gateway accepted before the block as
+ * neither stored nor given to the application. Only a timer that it sets
+ * takes effect, because the next messages of this account would otherwise
+ * show the block. That is the fate of a message that the gateway accepted before the block as
  * well as of a message that a dishonest gateway delivers after it. An event
  * of a blocked account that is still in `undelivered` when the block comes
  * is dropped with its stored copy. The rule reads the mark of the block in
