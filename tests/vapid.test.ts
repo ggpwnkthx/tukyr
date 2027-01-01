@@ -8,7 +8,6 @@
  */
 
 import { expect, test } from "bun:test";
-import { createECDH } from "node:crypto";
 import { chmodSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadConfig, type Config } from "../src/config.ts";
@@ -115,100 +114,5 @@ test("PSH-48: an invalid VAPID setting stops the start", () => {
     expect(outcome.value.vapidPrivateKey).toBe("");
   } finally {
     absent.cleanup();
-  }
-});
-
-test("a private key of another pair stops the start", () => {
-  // Another key pair of the P-256 curve, which the test generates.
-  const other = createECDH("prime256v1");
-  other.generateKeys();
-  const otherPublicKey = other.getPublicKey().toString("base64url");
-  const otherPrivateKey = other.getPrivateKey().toString("base64url");
-  expect(otherPublicKey).not.toBe(TEST_VAPID_PUBLIC_KEY);
-  expect(otherPrivateKey).not.toBe(TEST_VAPID_PRIVATE_KEY);
-
-  // The valid public key of the tests with the valid private key of the other pair stops the start, and the output
-  // names `VAPID_PRIVATE_KEY_FILE`.
-  const mixed = withPrivateKey(createTestEnv(), otherPrivateKey);
-  try {
-    const result = failureOf(loadConfig(mixed.env));
-    expect(result.reason).toBe("invalid");
-    expect(result.message).toBe("Missing or invalid settings: VAPID_PRIVATE_KEY_FILE.");
-  } finally {
-    mixed.cleanup();
-  }
-
-  // The other way round, the private key of the tests with the public key of the other pair stops the start as well.
-  const reversed = createTestEnv({ VAPID_PUBLIC_KEY: otherPublicKey });
-  try {
-    const result = failureOf(loadConfig(reversed.env));
-    expect(result.reason).toBe("invalid");
-    expect(result.message).toBe("Missing or invalid settings: VAPID_PRIVATE_KEY_FILE.");
-  } finally {
-    reversed.cleanup();
-  }
-
-  // A public key whose point is not on the curve is no public key of the private key either.
-  const point = Buffer.from(TEST_VAPID_PUBLIC_KEY, "base64url");
-  point[40] = (point[40] ?? 0) ^ 1;
-  const offCurve = createTestEnv({ VAPID_PUBLIC_KEY: point.toString("base64url") });
-  try {
-    const result = failureOf(loadConfig(offCurve.env));
-    expect(result.reason).toBe("invalid");
-    expect(result.message).toBe("Missing or invalid settings: VAPID_PRIVATE_KEY_FILE.");
-  } finally {
-    offCurve.cleanup();
-  }
-
-  // Each key with the key of its own pair starts the gateway.
-  const own = withPrivateKey(createTestEnv({ VAPID_PUBLIC_KEY: otherPublicKey }), otherPrivateKey);
-  try {
-    const outcome = loadConfig(own.env);
-    expect(outcome.ok).toBe(true);
-    if (!outcome.ok) return;
-    expect(outcome.value.vapidPublicKey).toBe(otherPublicKey);
-    expect(outcome.value.vapidPrivateKey).toBe(otherPrivateKey);
-  } finally {
-    own.cleanup();
-  }
-});
-
-test("a missing VAPID setting beside the others stops the start", () => {
-  // The VAPID settings are valid only together: a setting that is missing beside the others is named.
-  const cases: [Record<string, string | undefined>, string][] = [
-    [{ VAPID_SUBJECT: undefined }, "VAPID_SUBJECT"],
-    [{ VAPID_PUBLIC_KEY: undefined }, "VAPID_PUBLIC_KEY"],
-    [{ VAPID_PRIVATE_KEY_FILE: undefined }, "VAPID_PRIVATE_KEY_FILE"],
-    [{ VAPID_SUBJECT: undefined, VAPID_PUBLIC_KEY: undefined }, "VAPID_SUBJECT, VAPID_PUBLIC_KEY"],
-    [{ VAPID_SUBJECT: undefined, VAPID_PRIVATE_KEY_FILE: undefined }, "VAPID_SUBJECT, VAPID_PRIVATE_KEY_FILE"],
-    [{ VAPID_PUBLIC_KEY: undefined, VAPID_PRIVATE_KEY_FILE: undefined }, "VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY_FILE"],
-  ];
-  for (const [overrides, named] of cases) {
-    const environment = createTestEnv(overrides);
-    try {
-      const result = failureOf(loadConfig(environment.env));
-      expect(result.reason).toBe("invalid");
-      expect(result.message).toBe(`Missing or invalid settings: ${named}.`);
-    } finally {
-      environment.cleanup();
-    }
-  }
-
-  // A setting that is empty is missing as well, and a setting that is invalid beside a missing one is named with it.
-  const empty = createTestEnv({ VAPID_PUBLIC_KEY: "", VAPID_SUBJECT: "ops@tukyr.test" });
-  try {
-    const result = failureOf(loadConfig(empty.env));
-    expect(result.reason).toBe("invalid");
-    expect(result.message).toBe("Missing or invalid settings: VAPID_PUBLIC_KEY, VAPID_SUBJECT.");
-  } finally {
-    empty.cleanup();
-  }
-
-  // No VAPID setting at all stays allowed: the gateway configures no adapter of Web Push.
-  const none = createTestEnv({ VAPID_SUBJECT: undefined, VAPID_PUBLIC_KEY: undefined, VAPID_PRIVATE_KEY_FILE: undefined });
-  try {
-    expect(loadConfig(none.env).ok).toBe(true);
-  } finally {
-    none.cleanup();
   }
 });

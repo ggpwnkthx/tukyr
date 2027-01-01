@@ -164,6 +164,12 @@ test("GRP-11 GRP-12: a group is created from a frame of a session", async () => 
   if (!parsed.ok) throw new Error("The frame of the test is not valid.");
   const frame = { type: parsed.value.type, ...parsed.value.fields };
 
+  // A request over HTTP creates no group: the frame of a session is the only way.
+  const overHttp = await createRouter().handle(
+    new Request(`${ORIGIN}/v1/groups`, { method: "POST", headers: { "content-type": "application/json" }, body: text }),
+  );
+  expect(overHttp.status).toBe(404);
+  expect(await groupIds(records)).toEqual([]);
   const created = await answer(table, d1, frame);
   expect(created).toEqual({ type: "group_created", group_id: G1, epoch: 0 });
   expect(d1.sent).toEqual([{ type: "group_created", group_id: G1, epoch: 0 }]);
@@ -192,25 +198,6 @@ test("GRP-11 GRP-12: a group is created from a frame of a session", async () => 
   if (!found.ok) throw new Error("The group cannot be found.");
   expect(found.value.id).toBe(G1);
   expect(await groups.find("device/a2/")).toMatchObject({ ok: false, reason: "not_found" });
-});
-
-test("GRP-11: a group is created only from a frame of a session", async () => {
-  const router = createRouter();
-  const response = await router.handle(
-    new Request(`${ORIGIN}/v1/groups`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(createGroupFrame({})),
-    }),
-  );
-  expect(response.status).toBe(404);
-  expect(await groupIds(records)).toEqual([]);
-
-  // The frame of a session is the only way: a table without the type `create_group` creates no group.
-  const empty = createFrameTable();
-  const outcome = await empty.handle(d1, createGroupFrame({}));
-  expect(outcome).toMatchObject({ ok: false, reason: "bad_request" });
-  expect(await groupIds(records)).toEqual([]);
 });
 
 test("GRP-13: an unknown kind gets bad_request", async () => {

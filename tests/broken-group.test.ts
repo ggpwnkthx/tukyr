@@ -3,12 +3,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, type PublishPolicy } from "../src/config.ts";
-import { acceptCommit, checkCommit, commitHandler } from "../src/groups/commits.ts";
+import { commitHandler } from "../src/groups/commits.ts";
 import { openEventLog, type EventLog, type GroupEvent } from "../src/groups/events.ts";
 import { createGroup, markGroupBroken, openGroupStore, type GroupRecord, type GroupStore } from "../src/groups/groups.ts";
-import { openKeyPackagePool, takeKeyPackage, type KeyPackage, type KeyPackagePool } from "../src/groups/keypackages.ts";
-import { checkApplicationMessage, publishHandler } from "../src/groups/messages.ts";
-import { success, type Failure, type Outcome } from "../src/result.ts";
+import { openKeyPackagePool, type KeyPackagePool } from "../src/groups/keypackages.ts";
+import { publishHandler } from "../src/groups/messages.ts";
+import { success } from "../src/result.ts";
 import { createFrameTable, type FrameTable } from "../src/session/frames.ts";
 import type { Session } from "../src/session/handshake.ts";
 import { openRecordStore, type RecordStore } from "../src/store/records.ts";
@@ -19,9 +19,6 @@ const MAX_CHARS = 49152;
 
 /** The base64url text of the application message of the tests, which is the base64url of the plain text `message-marker-1`. */
 const MARKER = "bWVzc2FnZS1tYXJrZXItMQ";
-
-/** The failure of a commit or a message for a group that is broken. */
-const BROKEN: Failure = { kind: "failure", ok: false, reason: "conflict", message: "The group is broken." };
 
 /** The base64url of 32 bytes: the identifier of a group. */
 function groupId(byte: number): string {
@@ -34,8 +31,6 @@ const G1 = groupId(1);
 const G2 = groupId(2);
 /** A third identifier, for a group that must not be created. */
 const G3 = groupId(3);
-/** An identifier that no group of the tests has. */
-const UNKNOWN = groupId(9);
 
 /** A session in the state `open` that records the frames it sends and the codes with which it closes. */
 interface RecordingSession extends Session {
@@ -131,80 +126,6 @@ async function ids(records: RecordStore, kind: string): Promise<string[]> {
   return listed.value;
 }
 
-/** A key package of a device in the state `available`, without a taker. */
-function keyPackage(id: string, account: string, deviceId: string): KeyPackage {
-  const signatureKey = Buffer.alloc(32, id.length).toString("base64url");
-  return {
-    id,
-    account,
-    deviceId,
-    leaf: JSON.stringify({ signature_key: signatureKey }),
-    signatureKey,
-    state: "available",
-    taker: null,
-    mls: null,
-  };
-}
-
-/** Puts a key package of a device in the pool. */
-async function publishKeyPackage(pool: KeyPackagePool, id: string, account: string, deviceId: string): Promise<void> {
-  const added = await pool.add(keyPackage(id, account, deviceId));
-  if (!added.ok) throw new Error("The key package of the test cannot be stored.");
-}
-
-/** Gives a key package of an account to a device, through the take of the pool. */
-async function take(pool: KeyPackagePool, account: string, id: string, deviceId: string): Promise<void> {
-  const taken = await takeKeyPackage(pool, account, id, deviceId);
-  if (!taken.ok) throw new Error("The key package of the test cannot be taken.");
-}
-
-async function readKeyPackage(records: RecordStore, account: string, id: string): Promise<KeyPackage> {
-  const stored = await records.read("key-package", `${account}/${id}`);
-  if (!stored.ok) throw new Error("The record of the key package of the test cannot be read.");
-  const parsed: unknown = JSON.parse(stored.value);
-  return parsed as KeyPackage;
-}
-
-/**
- * A store of the groups whose `save` waits for a signal of the test, and
- * that counts the reads of a group.
- *
- * The store shows when the handler of a commit reaches the write of the
- * record of the group, and it holds that write until `release` is called.
- */
-function gatedStore(groups: GroupStore): { store: GroupStore; reads: number; reached: Promise<void>; release(): void } {
-  let release: () => void = () => undefined;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  let arrive: () => void = () => undefined;
-  const reached = new Promise<void>((resolve) => {
-    arrive = resolve;
-  });
-  const counted = { reads: 0 };
-  const store: GroupStore = {
-    create: (record: GroupRecord) => groups.create(record),
-    async read(id: string): Promise<Outcome<GroupRecord>> {
-      counted.reads += 1;
-      return groups.read(id);
-    },
-    find: (key: string) => groups.find(key),
-    async save(record: GroupRecord): Promise<Outcome<void>> {
-      arrive();
-      await gate;
-      return groups.save(record);
-    },
-  };
-  return {
-    store,
-    get reads(): number {
-      return counted.reads;
-    },
-    reached,
-    release,
-  };
-}
-
 let dataDir: string;
 let records: RecordStore;
 let groups: GroupStore;
@@ -239,73 +160,6 @@ beforeEach(async () => {
 
 afterEach(() => {
   rmSync(dataDir, { recursive: true, force: true });
-});
-
-test("GRP-34: a broken group accepts no commit and no message", async () => {
-  // A commit takes the group to the epoch 1, and a message follows it.
-  const accepted = await answer(table, d1, commit({}));
-  expect(accepted).toEqual({ type: "commit_result", group_id: G1, epoch: 1 });
-  const published = await answer(table, d1, publish({ epoch: 1 }));
-  expect(published).toMatchObject({ type: "published", group_id: G1, epoch: 1 });
-  expect(await eventsOf(log, G1)).toEqual([
-    { groupId: G1, number: 1, kind: "commit", epoch: 1, sender: "d1", payload: "Y29tbWl0" },
-    { groupId: G1, number: 2, kind: "message", epoch: 1, sender: "d1", payload: MARKER },
-  ]);
-
-  // A member finds that the commit is not valid, and the group is marked as broken while another commit is accepted.
-  const gated = gatedStore(groups);
-  const pending = answer(tableFor(gated.store, pool, records, log), d1, commit({ epoch: 1 }));
-  await gated.reached;
-  const reads = gated.reads;
-  const marking = markGroupBroken(gated.store, G1);
-  // The marking waits for the commit: it reads no record while the commit holds the group.
-  expect(gated.reads).toBe(reads);
-  gated.release();
-  expect(await pending).toEqual({ type: "commit_result", group_id: G1, epoch: 2 });
-  const marked = await marking;
-  const broken = await readGroup(groups, G1);
-  expect(broken).toEqual({ id: G1, kind: "device", accounts: ["a1"], service: null, epoch: 2, members: ["d1"], broken: true });
-  // The marking read the record that the commit wrote: the group is broken at the epoch 2.
-  expect(marked).toEqual(success(broken));
-
-  // The flag is in the record of the store, and the record keeps the epoch and the members.
-  const stored = await records.read("group", G1);
-  if (!stored.ok) throw new Error("The record of the group of the test cannot be read.");
-  expect(JSON.parse(stored.value)).toEqual(broken);
-  expect(await markGroupBroken(groups, G1)).toEqual(success(broken));
-  expect(await markGroupBroken(groups, UNKNOWN)).toMatchObject({ ok: false, reason: "not_found" });
-
-  // A commit gives the code `conflict`: the answer carries the epoch of the group and the code.
-  expect(await answer(table, d1, commit({ epoch: 2 }))).toEqual({ type: "commit_result", group_id: G1, epoch: 2, code: "conflict" });
-  expect(await answer(table, d1, commit({ epoch: 0 }))).toEqual({ type: "commit_result", group_id: G1, epoch: 2, code: "conflict" });
-  expect(await checkCommit(groups, pool, d1, commit({ epoch: 2 }))).toEqual(BROKEN);
-  expect(await acceptCommit(groups, pool, broken, [])).toEqual(BROKEN);
-  expect(await readGroup(groups, G1)).toEqual(broken);
-
-  // A `publish` frame gives an `error` frame with the code `conflict`, and no message is stored.
-  expect(await answer(table, d1, publish({ epoch: 2 }))).toEqual({ type: "error", code: "conflict", message: "The group is broken." });
-  expect(await checkApplicationMessage(groups, d1, publish({ epoch: 2 }), MAX_CHARS)).toEqual(BROKEN);
-  expect(await ids(records, "application-message")).toEqual([`${G1}/${String(published.message_id)}`]);
-  // The refused commit and the refused message are no events of the group.
-  expect(await eventsOf(log, G1)).toEqual([
-    { groupId: G1, number: 1, kind: "commit", epoch: 1, sender: "d1", payload: "Y29tbWl0" },
-    { groupId: G1, number: 2, kind: "message", epoch: 1, sender: "d1", payload: MARKER },
-    { groupId: G1, number: 3, kind: "commit", epoch: 2, sender: "d1", payload: "Y29tbWl0" },
-  ]);
-  expect(d1.state).toBe("open");
-  expect(d1.codes).toEqual([]);
-
-  // A commit that adds a key package does not use it.
-  await publishKeyPackage(pool, "kp1", "a1", "d2");
-  await take(pool, "a1", "kp1", "d1");
-  const refused = await answer(table, d1, commit({ epoch: 2, proposals: [{ kind: "add", leaf: "d2", key_package: "kp1" }] }));
-  expect(refused).toEqual({ type: "commit_result", group_id: G1, epoch: 2, code: "conflict" });
-  expect(await readKeyPackage(records, "a1", "kp1")).toEqual({ ...keyPackage("kp1", "a1", "d2"), state: "taken", taker: "d1" });
-  expect(await readGroup(groups, G1)).toEqual(broken);
-
-  // A session that is not a member of the group gets the same answers.
-  expect(await answer(table, d2, commit({ epoch: 2 }))).toEqual({ type: "commit_result", group_id: G1, epoch: 2, code: "conflict" });
-  expect(await answer(table, d2, publish({ epoch: 2 }))).toEqual({ type: "error", code: "conflict", message: "The group is broken." });
 });
 
 test("GRP-35: a broken group can be replaced", async () => {

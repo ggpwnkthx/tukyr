@@ -224,7 +224,7 @@ test("PSH-13 PSH-16: a tokenless device registers without a token", async () => 
   }).toThrow();
 });
 
-test("PSH-15: a tokenless registration removes no device of another account", async () => {
+test("PSH-15: a tokenless registration removes no device and replaces no token", async () => {
   // The gateway names the host of the endpoint of the web push device.
   const gateway = await createGateway("push.test");
 
@@ -244,20 +244,18 @@ test("PSH-15: a tokenless registration removes no device of another account", as
   // The device of `a2` is the tokenless device, and it holds no token.
   expect((await device(gateway, "a2", "d2")).token).toBeNull();
   expect(value(await gateway.devices.list("a2")).map((entry) => entry.deviceId)).toEqual(["d2"]);
-});
 
-test("PSH-15: a tokenless registration replaces no token of another device", async () => {
-  // The gateway names the host of the endpoint of the web push device.
-  const gateway = await createGateway("push.test");
-
-  const first = await register(gateway, "a1", clientDevice("d1"));
-  expect(first.status).toBe(201);
-
-  const second = await register(gateway, "a1", tokenlessDevice("d3"));
-  expect(second.status).toBe(201);
-
-  // The device `d1` holds its own token, and the tokenless device holds none.
+  // A tokenless device of the same account replaces no token of another device.
+  const third = await register(gateway, "a1", tokenlessDevice("d3"));
+  expect(third.status).toBe(201);
   expect((await device(gateway, "a1", "d1")).token).toBe(SUBSCRIPTION);
   expect((await device(gateway, "a1", "d3")).token).toBeNull();
   expect(value(await gateway.devices.byToken(SUBSCRIPTION)).map((entry) => entry.deviceId)).toEqual(["d1"]);
+
+  // The identifier of the device of `a1` names one device: a tokenless registration of `a2` with that identifier is refused, and it replaces nothing.
+  const refused = await register(gateway, "a2", tokenlessDevice("d1"));
+  expect(refused.status).toBe(409);
+  expect(((await refused.json()) as { detail: string }).detail).toBe("The device identifier belongs to another account.");
+  expect(await device(gateway, "a1", "d1")).toEqual(record);
+  expect(value(await gateway.devices.list("a2")).map((entry) => entry.deviceId)).toEqual(["d2"]);
 });

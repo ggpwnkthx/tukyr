@@ -261,7 +261,7 @@ test("GRP-23: a message of another epoch gets conflict", async () => {
   expect(unknown).toMatchObject({ type: "error", code: "not_found" });
 });
 
-test("GRP-24: a message of a sender outside the group gets forbidden", async () => {
+test("GRP-24 MSG-12: a message of a sender outside the group gets forbidden", async () => {
   // A `publish` frame for the device group of `a1` from the session of device `d2` of the account `a2`.
   const refused = await answer(table, other, publish({}));
   expect(refused).toEqual({
@@ -278,6 +278,8 @@ test("GRP-24: a message of a sender outside the group gets forbidden", async () 
   expect(await messageIds(records)).toEqual([]);
   expect(other.state).toBe("open");
 
+  // The session of the account `a2` that carries the identifier `d1` of the member of `a1` is no member either: the account decides.
+  expect(await answer(table, openSession("a2", "d1"), publish({}))).toMatchObject({ type: "error", code: "forbidden" });
   // The device of the account of the group that is not a member is refused the same way, whatever its account is.
   expect(await answer(table, d2, publish({}))).toMatchObject({ type: "error", code: "forbidden" });
   expect(await answer(table, d2, publish({ sender: "d1" }))).toMatchObject({ type: "error", code: "forbidden" });

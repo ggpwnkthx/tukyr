@@ -26,14 +26,13 @@ import {
   syncingDevices,
   syncingRouter,
   type GroupSync,
-  type PendingStores,
-} from "../src/groups/sync.ts";
+  type PendingStores } from "../src/groups/sync.ts";
 import { createRouter } from "../src/http/router.ts";
 import { failure, success, type Outcome } from "../src/result.ts";
 import { createFrameTable, type FrameTable } from "../src/session/frames.ts";
 import type { Session } from "../src/session/handshake.ts";
 import { createSessionRegistry, type SessionRegistry } from "../src/session/registry.ts";
-import { openDeviceStore, type DeviceRecord, type DeviceStore } from "../src/store/devices.ts";
+import { openDeviceStore, type DeviceStore } from "../src/store/devices.ts";
 import { openRecordStore, type RecordStore } from "../src/store/records.ts";
 import { TEST_DATA_KEY } from "./fixtures/env.ts";
 
@@ -283,13 +282,6 @@ async function availableIds(account: string): Promise<string[]> {
 /** The lines that the modules wrote to the log of the gateway. */
 function logLines(): Record<string, unknown>[] {
   return logged.mock.calls.map((args: unknown[]) => JSON.parse(args.map(String).join(" ")) as Record<string, unknown>);
-}
-
-/** The devices of an account. */
-async function devicesOf(account: string): Promise<DeviceRecord[]> {
-  const listed = await devices.list(account);
-  if (!listed.ok) throw new Error("The devices of the test cannot be read.");
-  return listed.value;
 }
 
 /**

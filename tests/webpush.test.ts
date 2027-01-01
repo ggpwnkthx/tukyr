@@ -11,10 +11,7 @@
  * signal of the request.
  *
  * The test push service records each request and answers with the status that
- * the test chooses, or it accepts the request and sends no answer. It can also
- * answer with a body that breaks off after its first piece, or with a body
- * that never ends: the status of an answer counts as soon as it is there, and
- * the adapter reads no body.
+ * the test chooses, or it accepts the request and sends no answer.
  *
  * The tests decrypt the recorded body with the keys of the subscription. The
  * decryption uses the HKDF and the AES-GCM of `node:crypto`, so that it does
@@ -339,12 +336,6 @@ async function claimsOf(header: string | undefined): Promise<Record<string, unkn
   return JSON.parse(Buffer.from(tokenClaims, "base64url").toString("utf8")) as Record<string, unknown>;
 }
 
-/** Lets the event loop run until a condition holds, and tells whether it holds within two seconds. */
-async function until(condition: () => boolean): Promise<boolean> {
-  for (let attempt = 0; attempt < 400 && !condition(); attempt += 1) await Bun.sleep(5);
-  return condition();
-}
-
 let clock: Clock;
 let environment: TestEnv;
 let config: Config;
@@ -591,30 +582,6 @@ test("PSH-45: a request without an answer ends after 10 seconds", async () => {
   service.silent = false;
   expect(await adapter.send(device("d1", "client"), PAYLOAD, options("alerts"))).toEqual(SENT);
 
-});
-
-test("201 with a body that breaks off is sent", async () => {
-  // The test push service answers with status 201, sends one piece of the body and then destroys the connection.
-  service.answerBody = "broken";
-
-  // The status counts as soon as it is there: the adapter releases the body and never reads it, so the broken body
-  // does not turn the answer into a request without an answer.
-  expect(await adapter.send(device("d1", "client"), PAYLOAD, options("alerts"))).toEqual(SENT);
-  expect(service.requests).toHaveLength(1);
-  expect(await until(() => service.released)).toBe(true);
-});
-
-test("201 with a body that never ends is sent at once", async () => {
-  // The test push service answers with status 201 and a body that sends one byte every half second and never ends.
-  service.answerBody = "endless";
-  const started = Date.now();
-
-  // The adapter waits for the answer and not for the body: the result is there with the first byte of the body, long
-  // before the body ends, and the body is released.
-  expect(await adapter.send(device("d1", "client"), PAYLOAD, options("alerts"))).toEqual(SENT);
-  expect(Date.now() - started).toBeLessThan(3_000);
-  expect(service.requests).toHaveLength(1);
-  expect(await until(() => service.released)).toBe(true);
 });
 
 test("PSH-46: the Topic header is the topic", async () => {

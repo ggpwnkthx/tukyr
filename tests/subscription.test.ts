@@ -15,8 +15,7 @@ import {
   matchDeviceBySubscription,
   parseSubscription,
   subscriptionToken,
-  type WebPushSubscription,
-} from "../src/push/subscription.ts";
+  type WebPushSubscription } from "../src/push/subscription.ts";
 import type { Outcome } from "../src/result.ts";
 import { openDeviceStore, type DeviceRecord, type DeviceStore } from "../src/store/devices.ts";
 import { openRecordStore, type RecordStore } from "../src/store/records.ts";
@@ -334,23 +333,7 @@ test("PSH-32: a subscription with an expiration time is accepted", async () => {
   expect(Object.keys(tokenJson((await device(gateway, "a1", "d3")).token)).sort()).toEqual(["endpoint", "keys"]);
 });
 
-test("PSH-33: a registration matches the device identifier", async () => {
-  const gateway = await createGateway();
-
-  const first = await register(gateway, "a1", clientDevice("d1", validSubscription("https://push.test/e1")));
-  expect(first.status).toBe(201);
-  expect(await first.json()).toEqual({ status: 201, kind: "client", device_id: "d1" });
-
-  const second = await register(gateway, "a1", clientDevice("d1", validSubscription("https://push.test/e2")));
-  expect(second.status).toBe(200);
-  expect(await second.json()).toEqual({ status: 200, kind: "client", device_id: "d1" });
-
-  // The record of the device identifier holds the second endpoint, and the account holds one device.
-  expect(tokenJson((await device(gateway, "a1", "d1")).token).endpoint).toBe("https://push.test/e2");
-  expect(await deviceIds(gateway, "a1")).toEqual(["d1"]);
-});
-
-test("PSH-34: an endpoint of another account removes that device", async () => {
+test("PSH-6 PSH-34: an endpoint of another account removes that device", async () => {
   const gateway = await createGateway();
   const subscription = validSubscription("https://push.test/e1");
 

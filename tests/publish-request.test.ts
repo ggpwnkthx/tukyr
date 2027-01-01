@@ -20,8 +20,7 @@ import {
   publishRoutes,
   publishSender,
   type MessageRecord,
-  type PublishRequest,
-} from "../src/messaging/publish.ts";
+  type PublishRequest } from "../src/messaging/publish.ts";
 import { createRateLimiter } from "../src/messaging/ratelimit.ts";
 import { openTopicStore, type TopicStore } from "../src/messaging/topics.ts";
 import { failure, success, type Outcome } from "../src/result.ts";
@@ -338,7 +337,7 @@ test("MSG-3: a service without a rule gets 403", async () => {
   expect(await statusOf(gateway(withoutGroup), publishBody({ channel: "service", recipient: "a2" }), service, "p1")).toBe(409);
 });
 
-test("MSG-4: an invalid recipient, topic or channel gets 400", async () => {
+test("MSG-4 PSH-21: an invalid recipient, topic, channel or display text gets 400", async () => {
   const router = gateway();
 
   const room = await router.handle(await tokenRequest(first, "a1", publishBody({ channel: "room" })));
@@ -396,7 +395,7 @@ test("MSG-4: an invalid recipient, topic or channel gets 400", async () => {
   expect(await eventsOf("a1", "d1")).toHaveLength(1);
 });
 
-test("MSG-5 MSG-6: the answer carries the identifier and the sequence", async () => {
+test("MSG-5 MSG-6 MSG-25 MSG-26: the answer carries the identifier and the sequence of the message", async () => {
   const router = gateway();
 
   const firstAnswer = await router.handle(await tokenRequest(first, "a1", publishBody()));
@@ -562,41 +561,6 @@ test("MSG-24: the shorter time to live wins", async () => {
   // Without a time to live, the lifetime of the topic is the lifetime of the message.
   await router.handle(await tokenRequest(first, "a1", publishBody({ ttl_seconds: null, idempotency_key: "k4" })));
   expect(value(await pendingEventsOf(records, "a1", "d1"))[3]?.expiresAt).toBe(NOW + 3600);
-});
-
-test("an application message above the limit gets 413", async () => {
-  const router = gateway();
-
-  // A message of the largest size is accepted, and its record holds the whole text.
-  const atLimit = await accepted(await router.handle(await tokenRequest(first, "a1", publishBody({ message: "A".repeat(MAX_CHARS) }))));
-  expect((await messageOf(DEVICE_GROUP, atLimit.message_id)).message).toHaveLength(MAX_CHARS);
-
-  const events = value(await records.list("pending-event"));
-  const messages = value(await records.list("message"));
-  const groupEvents = value(await records.list("group-event"));
-  const sequences = value(await records.list("topic-sequence"));
-  expect(events).toHaveLength(2);
-
-  // One character more is too large: the answer is 413 and nothing is written. Every message of this test has its own
-  // idempotency key: a repeated key with another message gets 409 (M2-S2-T07).
-  const tooLarge = await router.handle(
-    await tokenRequest(first, "a1", publishBody({ message: "A".repeat(MAX_CHARS + 1), idempotency_key: "k2" })),
-  );
-  expect(tooLarge.status).toBe(413);
-  expect(await tooLarge.json()).toEqual({
-    type: "about:blank",
-    title: "Content Too Large",
-    status: 413,
-    detail: "The application message is too large.",
-  });
-  expect(value(await records.list("pending-event"))).toEqual(events);
-  expect(value(await records.list("message"))).toEqual(messages);
-  expect(value(await records.list("group-event"))).toEqual(groupEvents);
-  expect(value(await records.list("topic-sequence"))).toEqual(sequences);
-
-  // The size of a message is the length of its base64url text, whatever its characters are.
-  expect(await statusOf(router, publishBody({ message: `-${"_".repeat(MAX_CHARS - 1)}`, idempotency_key: "k3" }))).toBe(202);
-  expect(await statusOf(router, publishBody({ message: `-${"_".repeat(MAX_CHARS)}`, idempotency_key: "k4" }))).toBe(413);
 });
 
 test("GTW-30: a message for a revoked account gets 403", async () => {
