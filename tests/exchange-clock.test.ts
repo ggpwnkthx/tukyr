@@ -198,6 +198,10 @@ test("GTW-50 GTW-51: an access token that is not valid for the exchange, and a p
       { name: "a lifetime that is longer than the maximum", tokens: await changed({ claims: { exp: NOW + 3601 } }) },
       { name: "a token that is not yet valid", tokens: await changed({ claims: { iat: NOW + 60, exp: NOW + 360 } }) },
       { name: "a token that expired", tokens: await changed({ claims: { exp: NOW - 1 } }) },
+      { name: "a token without an expiry", tokens: await changed({ claims: { exp: undefined } }) },
+      { name: "a token without an issue time", tokens: await changed({ claims: { iat: undefined } }) },
+      { name: "a token without an account", tokens: await changed({ claims: { sub: undefined } }) },
+      { name: "a critical header that the gateway does not know", tokens: await changed({ header: { crit: ["b64"] } }) },
       { name: "an ID token in the place of the access token", tokens: { accessToken: pair.idToken, idToken: pair.accessToken } },
       { name: "a connection token of the gateway", tokens: { accessToken: minted.value, idToken: pair.idToken } },
     ];

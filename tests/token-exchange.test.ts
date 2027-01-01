@@ -698,6 +698,7 @@ describe("the token exchange", () => {
     await devices(h);
     const { bound, member } = await memberOf(h);
     const other = await createBoundKey();
+    const bytes = (length: number): string => Buffer.alloc(length, 0xff).toString("base64url");
     // A `cnf` claim holds the key in `jwk`, in `jkt`, or in both.
     const cases: unknown[] = [
       { jwk: member.jwk },
@@ -706,6 +707,16 @@ describe("the token exchange", () => {
       { jwk: { ...bound.jwk, d: "cHJpdmF0ZS1rZXk" } },
       { jkt: "not-a-thumbprint" },
       { jkt: bound.thumbprint, jwk: { ...bound.jwk, crv: "P-384" } },
+      // A `jwk` and a `jkt` of different keys.
+      { jkt: bound.thumbprint, jwk: other.jwk },
+      // An unknown curve, a coordinate that is too short, and a coordinate that is outside of the curve P-521.
+      { jwk: { ...bound.jwk, crv: "P-192" } },
+      { jwk: { ...bound.jwk, x: bytes(31) } },
+      { jwk: { kty: "EC", crv: "P-521", x: bytes(66), y: bytes(66) } },
+      // An RSA key below 2048 bits, and RSA keys with an exponent that is even or 1.
+      { jwk: { kty: "RSA", n: bytes(255), e: "AQAB" } },
+      { jwk: { kty: "RSA", n: bytes(256), e: "Ag" } },
+      { jwk: { kty: "RSA", n: bytes(256), e: "AQ" } },
     ];
     for (const cnf of cases) {
       const pair = await h.authentik.pair("a1", bound.jwk, "refresh", { id: { claims: { cnf } } });
@@ -807,6 +818,8 @@ describe("the token exchange", () => {
       await bound.proof(target, h.clock, { claims: { signature_jkt: undefined } }),
       await bound.proof(target, h.clock, { header: { typ: "JWT" } }),
       await bound.proof(target, h.clock, { header: { alg: "ES384" } }),
+      await bound.proof(target, h.clock, { header: { alg: "none" } }),
+      await bound.proof(target, h.clock, { header: { crit: ["b64"] } }),
       withChangedSignature(await bound.proof(target, h.clock)),
       "not.a.proof",
     ];

@@ -216,6 +216,8 @@ test("SES-19: a proof of another key is refused", async () => {
     await refuse(proof, used, "malformed");
   }
 
+  await refuse(await member.sign(await proofClaims(), { crit: ["b64"] }), used, "malformed");
+
   // No refused proof added its `jti` to the list of used values.
   expect([...used]).toEqual([`${NOW}:proof-1`]);
 
