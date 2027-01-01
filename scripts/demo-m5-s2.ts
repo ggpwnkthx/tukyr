@@ -52,6 +52,7 @@
  * script moves: no step waits for a real time.
  */
 
+import { existsSync } from "node:fs";
 import { chmod, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -202,7 +203,21 @@ export async function runConversationDemo(write: (line: string) => void): Promis
     if (gateway !== null) await gateway.stop();
     await issuer.close();
     await authentik.close();
-    await rm(directory, { recursive: true, force: true });
+    await removeDirectory(directory);
+  }
+}
+
+/**
+ * Removes the data directory of the demonstration.
+ *
+ * The gateway can still store the last receipt of a session when `stop` has returned, and that write creates the
+ * directory again. The function therefore removes it until it is absent for 100 milliseconds.
+ */
+async function removeDirectory(directory: string): Promise<void> {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+    await Bun.sleep(100);
+    if (!existsSync(directory)) return;
   }
 }
 

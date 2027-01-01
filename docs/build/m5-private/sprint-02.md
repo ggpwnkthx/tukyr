@@ -618,7 +618,7 @@ bun run check
 bun test tests/client-token.test.ts tests/client-connection.test.ts tests/client-mls.test.ts tests/client-content.test.ts tests/client-inbox.test.ts tests/client-outbox.test.ts tests/client-conversations.test.ts tests/client-timers.test.ts tests/demo-m5-s2.test.ts
 ```
 
-Expected: exit code 0; `49 pass`, `0 fail`.
+Expected: exit code 0; `131 pass`, `0 fail`.
 
 ## Demonstration
 
