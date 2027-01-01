@@ -185,6 +185,11 @@ test("MSG-14: a grant request without a credential gets 401", async () => {
   const operator = await router.handle(await signedRequest("PUT", GRANT_URL));
   expect(operator.status).toBe(200);
   expect(await stateOf(store, "a1", "a2")).toBe("granted");
+
+  // Nobody else removes the grant.
+  expect((await router.handle(new Request(GRANT_URL, { method: "DELETE" }))).status).toBe(401);
+  expect((await router.handle(await tokenRequest("DELETE", GRANT_URL, "a2"))).status).toBe(401);
+  expect(await stateOf(store, "a1", "a2")).toBe("granted");
 });
 
 test("MSG-15: the account reads its grants", async () => {
