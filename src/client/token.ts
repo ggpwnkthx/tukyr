@@ -33,6 +33,10 @@
  * | 429 | `failure("rate_limited", "The gateway limits the token exchange.")` |
  * | a network fault, or a status of 500 or more | `unknown("The gateway did not answer the token request.")` |
  *
+ * A request without an answer after 20 seconds is a network fault: every
+ * later call shares the exchange that is under way, so a request on a dead
+ * network must not hold them up. The runtime measures these seconds.
+ *
  * The same results are given for the request that registers the device. An
  * answer that this table does not name is a failure of the reason `invalid`,
  * and a registration whose device identifier belongs to another account is a
@@ -86,6 +90,9 @@ const TOKENLESS_PLATFORM = "none";
 
 /** The seconds before the expiry of a token from which `current` exchanges a new one. */
 const RENEW_SECONDS = 60;
+
+/** The milliseconds after which a request without a complete answer ends. */
+const REQUEST_MILLISECONDS = 20_000;
 
 /** The type of a proof of possession in its header. */
 const PROOF_TYPE = "dpop+jwt";
@@ -229,6 +236,7 @@ export async function ensureDevice(
       method: "POST",
       headers: { authorization: `Bearer ${token}`, dpop: proof, "content-type": "application/json" },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(REQUEST_MILLISECONDS),
     });
   } catch {
     return unknown(MESSAGES.no_answer);
@@ -315,6 +323,7 @@ async function exchangeTokens(
       method: "POST",
       headers: { authorization: `DPoP ${pair.accessToken}`, dpop: proof, "content-type": "application/json" },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(REQUEST_MILLISECONDS),
     });
   } catch {
     return unknown(MESSAGES.no_answer);
