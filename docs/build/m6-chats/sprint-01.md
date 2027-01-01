@@ -41,7 +41,7 @@ Expected: exit code 0.
 - Depends on: none
 - Implements: CHT-1, CHT-2, CHT-3
 - Read: docs/specs/chats/group-chats.md section 4.1 "The chat"
-- Files: create `src/chats/chats.ts`; change `src/groups/groups.ts`; create `tests/chats.test.ts`
+- Files: create `src/chats/chats.ts`; change `src/groups/groups.ts`; change `src/gateway.ts`; create `tests/chats.test.ts`
 - Gives:
   - `ChatRecord` in `src/chats/chats.ts`: `interface ChatRecord { groupId: string; accounts: string[]; admins: string[]; postPolicy: string; left: string[]; epochs: { epoch: number; committer: string }[] }`
   - `ChatStore` in `src/chats/chats.ts`: `interface ChatStore { read(groupId: string): Promise<Outcome<ChatRecord>>; save(record: ChatRecord): Promise<Outcome<void>>; remove(groupId: string): Promise<Outcome<void>> }`
@@ -61,10 +61,9 @@ Expected: exit code 0.
 
 | Test name | File | Asserts |
 | --- | --- | --- |
-| `CHT-1: a chat is created at epoch 0` | `tests/chats.test.ts` | The `group_created` frame has the epoch `0`. |
+| `CHT-1: a chat is created at epoch 0` | `tests/chats.test.ts` | The `group_created` frame has the epoch `0`, and a frame with two accounts gives the code `bad_request`. |
 | `CHT-2: the creator is the only account and admin` | same | The record has `accounts` equal to `["a1"]` and `admins` equal to `["a1"]`. |
 | `CHT-3: one account can have two chats` | same | Two frames give two different identifiers and `0` errors. |
-| `CHT-1: a chat with two accounts at its creation is refused` | same | The `error` frame has the code `bad_request`. |
 
 **Acceptance**
 
@@ -73,7 +72,7 @@ bun test tests/chats.test.ts
 bun run check
 ```
 
-Expected: `4 pass`, `0 fail`; exit code 0.
+Expected: `3 pass`, `0 fail`; exit code 0.
 
 **Done when**
 - [ ] The rules of the other three kinds have no change.
@@ -84,7 +83,7 @@ Expected: `4 pass`, `0 fail`; exit code 0.
 - Depends on: M6-S1-T01
 - Implements: CHT-4, CHT-5, CHT-6, CHT-7, CHT-10
 - Read: docs/specs/chats/group-chats.md section 4.3 "Two checks of each rule"
-- Files: create `src/chats/members.ts`; change `src/groups/commits.ts`; create `tests/chat-members.test.ts`
+- Files: create `src/chats/members.ts`; change `src/groups/commits.ts`; change `src/gateway.ts`; create `tests/chat-members.test.ts`
 - Gives:
   - `checkChatCommit` in `src/chats/members.ts`: `checkChatCommit(chat: ChatRecord, committer: string, added: string[], removed: string[], grants: GrantStore): Promise<Outcome<ChatRecord>>`
 - Uses:
@@ -129,7 +128,7 @@ Expected: `5 pass`, `0 fail`; exit code 0.
 - Depends on: M6-S1-T02
 - Implements: CHT-8, CHT-9, CHT-11, CHT-12
 - Read: docs/specs/chats/group-chats.md section 4.2 "The roles and the post policy"
-- Files: create `src/chats/roles.ts`; change `src/gateway.ts`; change `src/groups/sync.ts`; create `tests/chat-roles.test.ts`
+- Files: create `src/chats/roles.ts`; change `src/gateway.ts`; change `src/groups/sync.ts`; change `src/groups/commits.ts`; create `tests/chat-roles.test.ts`
 - Gives:
   - `chatLeaveHandler` in `src/chats/roles.ts`: `chatLeaveHandler(chats: ChatStore, groups: GroupStore): FrameHandler`
   - `chatRolesHandler` in `src/chats/roles.ts`: `chatRolesHandler(chats: ChatStore): FrameHandler`
@@ -145,7 +144,8 @@ Expected: `5 pass`, `0 fail`; exit code 0.
 3. For an empty list of admins, or the last admin that leaves other accounts, give `failure("conflict", "A chat needs an admin.")`.
 4. For an admin that is not an account of the chat, or another post policy than `everyone` and `admins`, give `failure("bad_request", "The roles of the chat are not valid.")`.
 5. `chatLeaveHandler` moves the account to `left`, removes its pending events of the chat and takes its members out of the delivery. If no account stays, remove the chat.
-6. In `src/groups/sync.ts`, name the leaves of `left` in the removals. In `src/gateway.ts`, add the frames `chat_roles` and `chat_leave`.
+6. In `src/groups/sync.ts`, accept the kind `chat`, name the leaves of `left` in the removals and give no addition for an account of `left`. In `src/gateway.ts`, add the frames `chat_roles` and `chat_leave`.
+7. In `src/groups/commits.ts`, read an optional `account` of a remove proposal. For a chat, an admin that removes a leaf without a device record removes this account too, if the same commit does not add it. For a leaf with a device record, another `account` than its own gives `forbidden`.
 
 **Tests**
 
@@ -302,7 +302,7 @@ Expected: `2 pass`, `0 fail`; exit code 0.
 - Depends on: M6-S1-T03, M6-S1-T04, M6-S1-T05, M6-S1-T06, M5-S2-T09
 - Implements: CHT-19, CHT-22, CHT-23, CHT-24, CHT-25, CHT-26, CHT-27, LIB-25
 - Read: docs/specs/chats/group-chats.md section 4.4 "The introduction of a member"; docs/specs/chats/group-chats.md section 4.5 "The ratchet tree"
-- Files: create `src/client/chats.ts`; change `src/client/inbox.ts`; change `src/client/client.ts`; create `tests/client-chats.test.ts`
+- Files: create `src/client/chats.ts`; change `src/client/inbox.ts`; change `src/client/outbox.ts`; change `src/client/client.ts`; create `tests/client-chats.test.ts`
 - Gives:
   - `ChatMembers` in `src/client/chats.ts`: `interface ChatMembers { add(groupId: string, account: string): Promise<Outcome<void>>; remove(groupId: string, account: string): Promise<Outcome<void>>; decide(groupId: string, accept: boolean): Promise<Outcome<void>> }`
   - `Chats` in `src/client/chats.ts`: `interface Chats { members: ChatMembers; create(name: string): Promise<Outcome<string>>; update(next: ChatState): Promise<Outcome<void>>; send(groupId: string, text: string): Promise<Outcome<string>> }`
@@ -330,6 +330,7 @@ Expected: `2 pass`, `0 fail`; exit code 0.
 5. Report a new chat as a message request, and show its messages after the decision. A declined request sends `chat_leave` and deletes the chat from the storage.
 6. `send` commits each pending removal before the message, and sends nothing if that commit gives no success.
 7. Drop each message of a blocked account after its receipt.
+8. In `src/client/outbox.ts`, name the account of each removed leaf of a chat in its remove proposal. Read the account from the group state, because the gateway does not know the owner of a replaced device.
 
 **Tests**
 
@@ -490,7 +491,7 @@ bun run check
 bun test tests/chats.test.ts tests/chat-members.test.ts tests/chat-roles.test.ts tests/chat-publish.test.ts tests/chat-tree.test.ts tests/client-chatstate.test.ts tests/client-chats.test.ts tests/demo-m6-s1.test.ts tests/blocks.test.ts
 ```
 
-Expected: exit code 0; `33 pass`, `0 fail`.
+Expected: exit code 0; `32 pass`, `0 fail`.
 
 ## Demonstration
 
