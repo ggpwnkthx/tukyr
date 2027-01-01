@@ -1,0 +1,1105 @@
+/**
+ * The outbox of the client library: it sends messages and commits, and it
+ * retries both without ever giving a receiver two messages or a group two
+ * commits of one epoch.
+ *
+ * ## A message
+ *
+ * `send` encrypts the content in the turn of the group, stores the advanced
+ * state together with the `OutgoingMessage`, and sends the `publish` frame
+ * only after that write. Two messages are never encrypted from one state: the
+ * state that the first one advanced is stored before its frame leaves, also
+ * when the application stops between the write and the frame.
+ *
+ * The frame carries the topic `chat`, the identifier of the group, the epoch
+ * of the message, the recipient and the channel of the group, the idempotency
+ * key of the message and no display text. The recipient and the channel
+ * follow from the accounts of the entry, which are the accounts that the
+ * group was made for. A recipient that has no leaf in the state gives
+ * `failure("group", ...)`: nobody could read the message.
+ *
+ * A message whose identifier is in the outgoing messages of the group or is
+ * stored already gives `failure("duplicate", "The message was sent
+ * already.")`, and nothing is encrypted.
+ *
+ * The outbox keeps what it knows of a message under `outgoing/<messageId>`,
+ * a record with the idempotency key of the message, its state and the time of
+ * its next attempt. The states are those of table 1 of the specification of
+ * the client library:
+ *
+ * | State | Meaning |
+ * | --- | --- |
+ * | `sending` | The outbox keeps the message and has no answer. |
+ * | `sent` | The gateway accepted the message. |
+ * | `failed` | The gateway refused the message. The outbox deletes it and its record, and calls the handlers of `onFailed` once. |
+ *
+ * The record is written after the entry, and deleted before a message leaves
+ * `outgoing` for another reason than the inbox taking it over. A record of a
+ * message in the state `sending` whose message is in no group any more is
+ * therefore a message that the gateway delivered to its sender: the inbox
+ * took it over, and the outbox marks it `sent` at its next `resume`. That is
+ * the case when the answer of the gateway was lost and the event of the own
+ * message reached the inbox first. The outbox deletes no message in the state
+ * `sending`.
+ *
+ * ## The answers of the gateway
+ *
+ * | Answer | What the outbox does |
+ * | --- | --- |
+ * | `published` | It marks the message `sent` and calls the handlers of `onAccepted` with the time of the acceptance. |
+ * | `unknown` | It keeps the message `sending`. `resume`, which runs after each connection, sends the same bytes with the same key again. |
+ * | `conflict` | It waits for the newer commit, encrypts the content again on the new epoch with the same key, stores the advanced state and sends the new bytes. When no newer commit comes within 30 seconds, it marks the group `stalled`, keeps the message `sending` and tries it again after 60 seconds, as after `rate_limited`. |
+ * | `rate_limited` | It keeps the message `sending` and tries again after 60 seconds. |
+ * | another code | It sets the state `failed` and gives `failure("refused", "The gateway refused the message.")`. |
+ *
+ * A repeated idempotency key with the same message gets the first answer of
+ * the gateway, whatever the epoch of the group is now. The outbox sends the
+ * same bytes first and encrypts again only after a `conflict`.
+ *
+ * A member of the group that is a contact in the state `changed` stops
+ * `send` before it encrypts: `failure("changed_key", "The identity key of the
+ * contact changed.")`, and no frame leaves.
+ *
+ * `send` and `commit` wait for the answer of the gateway and for an event
+ * outside of the turn of the group, because the inbox needs that turn to
+ * process the event.
+ *
+ * ## A commit
+ *
+ * `commit(groupId, add, remove)` makes one commit of the group and gives the
+ * state of the group after it. The rules of its arguments are these:
+ *
+ * - `add` names accounts. For each account the outbox reads the directory
+ *   `GET /v1/accounts/{account}/key-packages` of the gateway and takes one
+ *   available key package for each device of the account that is not a member
+ *   of the group yet, because a person can have more than one device.
+ * - The list comes from the gateway, so a false device in it must not block
+ *   the real one. The outbox gives the taken key packages to `change` of
+ *   `GroupEngine`, which checks each member. A key package that `change`
+ *   refuses with `certificate`, `leaf_key`, `unknown_member`, `changed_key`,
+ *   `other_account` or `key_package` is left out, and the commit goes on with
+ *   the other devices. A refusal with `key_package` may be an expired key
+ *   package: the outbox takes another one of the same device, at most three
+ *   key packages for one device.
+ * - If no device is left for an account of `add`, the outbox sends no commit
+ *   frame and gives the first refusal.
+ * - If an account of `add` has only devices that are members already, and
+ *   nothing is removed, the outbox sends no commit and gives the present
+ *   state as a success.
+ * - With both lists empty the outbox sends a commit without proposals, which
+ *   renews the keys of the committer.
+ * - `remove` names device identifiers, as `GroupState.leaves` holds them, and
+ *   nothing else. A caller that removes an account finds its leaves with
+ *   `GroupState.accounts` and `GroupState.leaves`, which are parallel.
+ * - A key package that was taken and not used is lost. The outbox takes key
+ *   packages once for a call of `commit` and sends the same key packages with
+ *   every further attempt of that call.
+ *
+ * The outbox stores `pending`, the frame of the commit and the state after
+ * it, in the turn of the group, and sends the `commit` frame after that
+ * write. While a pending commit exists the outbox plans no new commit: a
+ * further call of `commit` and `resume` send the frame of the pending commit
+ * again, and `resume` leaves it to the call of `commit` that runs for the
+ * group at that moment. The state of a pending commit is taken by the inbox alone, at the
+ * event of the own commit, which arrives in order, after the messages of the
+ * epoch before it. After an accepted `commit_result` the outbox waits for
+ * that event, at most 30 seconds, and gives `unknown` when it does not come:
+ * the pending commit stays.
+ *
+ * A `commit_result` with the code `conflict` for a commit that was sent again
+ * does not clear the pending commit: the outbox waits for the event of that
+ * epoch. If it is the own event, the state of the pending commit is taken; if
+ * it is the commit of another member, the inbox clears the pending commit and
+ * the outbox plans anew. The first `conflict` for a new commit ends that
+ * attempt: the outbox waits for the newer commit, at most 30 seconds, and
+ * tries again on the new state. After five more attempts it gives
+ * `failure("conflict", "The group changes too often.")`. When no newer commit
+ * comes within 30 seconds, the outbox marks the group `stalled`.
+ *
+ * ## The key packages of the device
+ *
+ * After each connection and after each key package that it took, the outbox
+ * reads the directory of its own account. If the gateway holds fewer than 3
+ * available key packages of the device, it publishes key packages of
+ * `GroupEngine` until the gateway holds 5.
+ *
+ * The outbox uses only interfaces that a browser and the Bun runtime both
+ * have. It writes nothing to a log, and no failure names a token, a key or a
+ * text of a message.
+ */
+
+import type { Clock } from "../clock.ts";
+import { failure, success, unknown, type Failure, type Outcome } from "../result.ts";
+import type { Connection } from "./connection.ts";
+import type { ContactBook } from "./contacts.ts";
+import { decodeContent, encodeContent, type Content } from "./content.ts";
+import { messageKey, onGroupChange, outgoingKey, type GroupBook, type GroupEntry, type OutgoingMessage, type PendingCommit } from "./groups.ts";
+import type { Identity } from "./identity.ts";
+import { toBase64Url } from "./keys.ts";
+import type { GroupCrypto, GroupEngine, GroupState } from "./mls.ts";
+import type { SealedStore } from "./store.ts";
+import { gatewayOrigin, type ConnectionTokens } from "./token.ts";
+
+/** The outbox of one client device. */
+export interface Outbox {
+  /** Calls a handler with the identifier of each message that the gateway accepted and the time of the acceptance. */
+  onAccepted(handler: (messageId: string, at: number) => void): void;
+  /** Calls a handler once with the identifier of each message that becomes failed. */
+  onFailed(handler: (messageId: string) => void): void;
+  /** Sends a message to a group and gives the identifier of the message. */
+  send(groupId: string, content: Content): Promise<Outcome<string>>;
+  /** Makes one commit that adds the devices of the accounts of `add` and removes the leaves of `remove`. */
+  commit(groupId: string, add: string[], remove: string[]): Promise<Outcome<GroupState>>;
+  /** Sends each message in the state `sending` again, after a connection. */
+  resume(): Promise<void>;
+}
+
+/** The topic of every message of the library. */
+const TOPIC = "chat";
+
+/** The state of a message that the outbox keeps and has no answer for. */
+const SENDING = "sending";
+
+/** The state of a message that the gateway accepted. */
+const SENT = "sent";
+
+/** The seconds after which a message that the gateway limited is sent again. */
+const RATE_LIMIT_SECONDS = 60;
+
+/** The seconds that the outbox waits for the newer commit after a `conflict`. */
+const CONFLICT_WAIT_SECONDS = 30;
+
+/** The number of attempts that follow the first commit of a call. */
+const MAX_ATTEMPTS = 5;
+
+/** The largest number of key packages that the outbox tries for one device. */
+const MAX_KEY_PACKAGE_TRIES = 3;
+
+/** The number of available key packages that the gateway holds after the outbox filled them up. */
+const KEY_PACKAGE_TARGET = 5;
+
+/** The number of available key packages of the device below which the outbox publishes key packages. */
+const KEY_PACKAGE_MINIMUM = 3;
+
+/**
+ * The service at whose path the key packages are published.
+ *
+ * The gateway binds no rule to the segment `{service}` of the path (see
+ * `src/groups/keypackages.ts`).
+ */
+const KEY_PACKAGE_SERVICE = "client";
+
+/** The milliseconds between two ticks of the timer of the runtime. */
+const TICK_MILLISECONDS = 100;
+
+/** The milliseconds after which a request without an answer is a network fault. */
+const REQUEST_MILLISECONDS = 20_000;
+
+/** The number of random bytes of an idempotency key. */
+const KEY_BYTES = 16;
+
+/** The reasons of `change` that refuse one key package and no other part of the change. */
+const REFUSALS: ReadonlySet<string> = new Set(["certificate", "leaf_key", "unknown_member", "changed_key", "other_account", "key_package"]);
+
+const MESSAGES = {
+  group: "The group is not known.",
+  channel: "The group has no recipient.",
+  recipient: "The recipient is no member of the group.",
+  duplicate: "The message was sent already.",
+  changed_key: "The identity key of the contact changed.",
+  refused: "The gateway refused the message.",
+  conflict: "The group changes too often.",
+  no_key_package: "The account has no available key package.",
+  origin: "The origin of the gateway is not known.",
+  proof: "The proofs of the request cannot be signed.",
+  no_answer: "The gateway did not answer the request.",
+  bad_answer: "The answer of the gateway is not valid.",
+  http_refused: "The gateway refused the request.",
+  http_not_found: "The gateway found no such key package.",
+  http_conflict: "The key package is not available.",
+  http_limited: "The gateway limits the requests.",
+  http_request: "The gateway did not accept the request.",
+  limited: "The gateway did not accept the message yet.",
+  epoch: "The gateway refused the message for its epoch.",
+  answer: "The answer of the gateway is not known.",
+  fault: "The message could not be sent.",
+  commit_fault: "The commit could not be made.",
+  commit_refused: "The gateway refused the commit.",
+  commit_accepted: "The event of the accepted commit did not arrive.",
+  commit_conflict: "The event of the commit after the conflict did not arrive.",
+} as const;
+
+const encoder = new TextEncoder();
+
+/** What the outbox keeps of a message beside the group. */
+interface OutgoingRecord {
+  key: string;
+  state: string;
+  nextAt: number;
+}
+
+/** A key package that the outbox took for a device of an account of `add`. */
+interface Held {
+  account: string;
+  deviceId: string;
+  /** The identifier of the key package at the gateway. */
+  id: string;
+  /** The JSON of the answer of the take route with the account, which `change` reads. */
+  entry: string;
+  /** The identifiers of the key packages that the outbox tried for the device. */
+  tried: string[];
+}
+
+/** What a call of `commit` found in the turn of the group. */
+type Plan =
+  | { kind: "none"; state: GroupState }
+  | { kind: "refused"; failure: Failure }
+  | { kind: "commit"; pending: PendingCommit };
+
+/** An entry of the directory of the key packages of an account. */
+interface DirectoryEntry {
+  id: string;
+  deviceId: string;
+}
+
+/** A wait for a change of a group that ends when the change comes or when the clock passes its deadline. */
+interface Waiter {
+  groupId: string;
+  due: () => Promise<boolean>;
+  deadline: number;
+  resolve: (ready: boolean) => void;
+  /** The check that runs at this moment: the checks of one wait never overlap. */
+  running: Promise<void>;
+}
+
+/**
+ * Opens the outbox of a device.
+ *
+ * The outbox sends each message in the state `sending` again after each
+ * connection of the `connection`, and it fills the key packages of the device
+ * up after each connection and after each key package that it took.
+ */
+export function openOutbox(
+  connection: Connection,
+  tokens: ConnectionTokens,
+  identity: Identity,
+  engine: GroupEngine & GroupCrypto,
+  groups: GroupBook,
+  book: ContactBook,
+  store: SealedStore,
+  clock: Clock,
+): Outbox {
+  const origin = gatewayOrigin(tokens);
+  const handlers: ((messageId: string, at: number) => void)[] = [];
+  const failedHandlers: ((messageId: string) => void)[] = [];
+  /** The delivery of each message that runs at this moment, by the identifier of the message. */
+  const deliveries = new Map<string, Promise<Outcome<string>>>();
+  /** The time at which each message that the gateway limited is sent again. */
+  const retries = new Map<string, { groupId: string; at: number }>();
+  const waiters = new Set<Waiter>();
+  /** The call of `commit` that runs for each group, one call of a group at a time. */
+  const commitTurns = new Map<string, Promise<unknown>>();
+  let timer: ReturnType<typeof setInterval> | null = null;
+  let refilling: Promise<void> | null = null;
+
+  // The timer of the runtime runs only while a wait or a retry is due, and it reads the time of the clock alone.
+  function startTimer(): void {
+    timer ??= setInterval(tick, TICK_MILLISECONDS);
+  }
+
+  function stopTimerIfIdle(): void {
+    if (waiters.size > 0 || retries.size > 0 || timer === null) return;
+    clearInterval(timer);
+    timer = null;
+  }
+
+  function tick(): void {
+    const now = clock.now();
+    for (const waiter of [...waiters]) {
+      if (now >= waiter.deadline) finish(waiter, false);
+      else void check(waiter);
+    }
+    for (const [messageId, retry] of [...retries]) {
+      if (now < retry.at) continue;
+      retries.delete(messageId);
+      void startDelivery(retry.groupId, messageId);
+    }
+    stopTimerIfIdle();
+  }
+
+  function finish(waiter: Waiter, ready: boolean): void {
+    if (!waiters.delete(waiter)) return;
+    waiter.resolve(ready);
+    stopTimerIfIdle();
+  }
+
+  function check(waiter: Waiter): Promise<void> {
+    // The checks of one wait run one after the other: the first one that sees the wait is due decides.
+    const run = waiter.running.then(async () => {
+      if (!waiters.has(waiter)) return;
+      let ready = false;
+      try {
+        ready = await waiter.due();
+      } catch {
+        // A check that fails is a check that is not ready.
+        ready = false;
+      }
+      if (ready) finish(waiter, true);
+    });
+    waiter.running = run.catch(() => undefined);
+    return run;
+  }
+
+  /** Waits for a change of a group that makes `due` true, at most `seconds` of the clock. */
+  function waitFor(groupId: string, due: () => Promise<boolean>, seconds: number): Promise<boolean> {
+    return new Promise((resolve) => {
+      const waiter: Waiter = { groupId, due, deadline: clock.now() + seconds, resolve, running: Promise.resolve() };
+      waiters.add(waiter);
+      startTimer();
+      void check(waiter);
+    });
+  }
+
+  onGroupChange(groups, (groupId: string) => {
+    for (const waiter of [...waiters]) {
+      if (waiter.groupId === groupId) void check(waiter);
+    }
+  });
+
+  /** Sends a request to the gateway with the connection token of the device and a proof of possession. */
+  async function request(method: string, path: string, body?: object): Promise<Outcome<Response>> {
+    if (origin === null) return failure("origin", MESSAGES.origin);
+    const current = await tokens.current();
+    if (!current.ok) return current;
+    const url = `${origin}${path}`;
+    const token = current.value.token;
+    let proof: string;
+    try {
+      proof = await tokens.proof(method, url, token);
+    } catch {
+      return failure("proof", MESSAGES.proof);
+    }
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method,
+        headers: {
+          authorization: `Bearer ${token}`,
+          dpop: proof,
+          ...(body === undefined ? {} : { "content-type": "application/json" }),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        signal: AbortSignal.timeout(REQUEST_MILLISECONDS),
+      });
+    } catch {
+      return unknown(MESSAGES.no_answer);
+    }
+    const status = response.status;
+    if (status >= 200 && status < 300) return success(response);
+    if (status === 401 || status === 403) return failure("refused", MESSAGES.http_refused);
+    if (status === 404) return failure("not_found", MESSAGES.http_not_found);
+    if (status === 409) return failure("conflict", MESSAGES.http_conflict);
+    if (status === 429) return failure("rate_limited", MESSAGES.http_limited);
+    if (status >= 400 && status < 500) return failure("bad_request", MESSAGES.http_request);
+    return unknown(MESSAGES.no_answer);
+  }
+
+  /** The JSON of an answer of the gateway. */
+  async function json(response: Response): Promise<Outcome<unknown>> {
+    try {
+      return success(await response.json());
+    } catch {
+      return unknown(MESSAGES.bad_answer);
+    }
+  }
+
+  /** The key packages of an account that are available at the gateway. */
+  async function directory(account: string): Promise<Outcome<DirectoryEntry[]>> {
+    const response = await request("GET", `/v1/accounts/${encodeURIComponent(account)}/key-packages`);
+    if (!response.ok) return response;
+    const value = await json(response.value);
+    if (!value.ok) return value;
+    if (!Array.isArray(value.value)) return unknown(MESSAGES.bad_answer);
+    const entries: DirectoryEntry[] = [];
+    for (const item of value.value) {
+      if (!isRecord(item) || typeof item.id !== "string" || typeof item.device_id !== "string") return unknown(MESSAGES.bad_answer);
+      entries.push({ id: item.id, deviceId: item.device_id });
+    }
+    return success(entries);
+  }
+
+  /** Takes a key package of an account for this device. */
+  async function take(account: string, id: string): Promise<Outcome<Held>> {
+    const path = `/v1/accounts/${encodeURIComponent(account)}/key-packages/${encodeURIComponent(id)}/take`;
+    const response = await request("POST", path, { device_id: identity.deviceId });
+    if (!response.ok) return response;
+    const value = await json(response.value);
+    if (!value.ok) return value;
+    if (!isRecord(value.value) || typeof value.value.id !== "string" || typeof value.value.device_id !== "string") {
+      return unknown(MESSAGES.bad_answer);
+    }
+    const entry = JSON.stringify({ ...value.value, account });
+    void refill();
+    return success({ account, deviceId: value.value.device_id, id: value.value.id, entry, tried: [id] });
+  }
+
+  /** Takes another key package of the device of a key package that `change` refused. */
+  async function another(candidate: Held): Promise<Outcome<Held | null>> {
+    const listed = await directory(candidate.account);
+    if (!listed.ok) return listed;
+    const next = listed.value.find((item) => item.deviceId === candidate.deviceId && !candidate.tried.includes(item.id));
+    if (next === undefined) return success(null);
+    const taken = await take(candidate.account, next.id);
+    if (!taken.ok) {
+      // Another member took it between the list and the take.
+      if (taken.kind === "failure" && taken.reason === "conflict") return success(null);
+      return taken;
+    }
+    return success({ ...taken.value, tried: [...candidate.tried, next.id] });
+  }
+
+  /** Takes one key package for each device of the accounts of `add` that is not a member of the group yet. */
+  async function takeFor(state: GroupState, add: string[]): Promise<Outcome<Held[]>> {
+    const held: Held[] = [];
+    for (const account of new Set(add)) {
+      const listed = await directory(account);
+      if (!listed.ok) return listed;
+      const devices: string[] = [];
+      for (const item of listed.value) {
+        if (state.leaves.includes(item.deviceId) || devices.includes(item.deviceId)) continue;
+        devices.push(item.deviceId);
+      }
+      // An account whose devices are members already adds nothing.
+      if (devices.length === 0 && state.accounts.includes(account)) continue;
+
+      let taken = 0;
+      for (const deviceId of devices) {
+        for (const item of listed.value) {
+          if (item.deviceId !== deviceId) continue;
+          const result = await take(account, item.id);
+          if (result.ok) {
+            held.push(result.value);
+            taken += 1;
+            break;
+          }
+          // Another member took the key package between the list and the take: the next one of the device takes its place.
+          if (!(result.kind === "failure" && result.reason === "conflict")) return result;
+        }
+      }
+      if (taken === 0 && !state.accounts.includes(account)) return failure("key_package", MESSAGES.no_key_package);
+    }
+    return success(held);
+  }
+
+  /** Publishes one key package of the device at the gateway. */
+  async function publishKeyPackage(): Promise<Outcome<void>> {
+    const made = await engine.keyPackage();
+    if (!made.ok) return made;
+    if (!isRecord(made.value) || !isRecord(made.value.leaf) || typeof made.value.leaf.signature_key !== "string") {
+      return unknown(MESSAGES.bad_answer);
+    }
+    const current = await tokens.current();
+    if (!current.ok) return current;
+    // The members keep the order of the signature of a key package: the credential follows the signature key in the leaf.
+    const body = { ...made.value, leaf: { signature_key: made.value.leaf.signature_key, credential: current.value.token } };
+    const signature = await identity.sign(encoder.encode(JSON.stringify(body)));
+    const response = await request("POST", `/v1/services/${KEY_PACKAGE_SERVICE}/key-packages`, { ...body, signature });
+    return response.ok ? success(undefined) : response;
+  }
+
+  /** Publishes key packages until the gateway holds 5 of the device, if it holds fewer than 3. */
+  async function runRefill(): Promise<void> {
+    const listed = await directory(identity.account);
+    if (!listed.ok) return;
+    const available = listed.value.filter((item) => item.deviceId === identity.deviceId).length;
+    if (available >= KEY_PACKAGE_MINIMUM) return;
+    for (let count = available; count < KEY_PACKAGE_TARGET; count += 1) {
+      const published = await publishKeyPackage();
+      if (!published.ok) return;
+    }
+  }
+
+  /** Fills the key packages of the device up. Two calls at one moment share one run. */
+  function refill(): Promise<void> {
+    refilling ??= runRefill()
+      .catch(() => undefined)
+      .then(() => {
+        refilling = null;
+      });
+    return refilling;
+  }
+
+  /** The record of a message, or `null` when the storage holds no valid record. */
+  function parseRecord(text: string | null): OutgoingRecord | null {
+    if (text === null) return null;
+    let value: unknown;
+    try {
+      value = JSON.parse(text);
+    } catch {
+      return null;
+    }
+    if (!isRecord(value)) return null;
+    const { key, state, nextAt } = value;
+    if (typeof key !== "string" || (state !== SENDING && state !== SENT) || !isWhole(nextAt)) return null;
+    return { key, state, nextAt };
+  }
+
+  /**
+   * Marks a message `sent` and calls the handlers of `onAccepted`.
+   *
+   * The turn of the group makes the check of the record, the calls of the
+   * handlers and the write of the new record one step, so that one message
+   * gives one call of each handler. The handlers run before the record is
+   * written: a stop between the two lets the next connection call them again,
+   * and a call that was lost would start no timer of the sender.
+   */
+  async function accept(groupId: string, messageId: string): Promise<Outcome<string>> {
+    const marked = await groups.update(groupId, async (entry) => {
+      const message = entry?.outgoing.find((item) => item.messageId === messageId);
+      const stored = await store.read(outgoingKey(messageId));
+      if (!stored.ok) return stored;
+      const record = parseRecord(stored.value);
+      const key = message?.key ?? record?.key ?? null;
+      if (key === null || (record !== null && record.key === key && record.state === SENT)) {
+        return success({ entry, result: false });
+      }
+      const at = clock.now();
+      for (const handler of handlers) {
+        try {
+          handler(messageId, at);
+        } catch {
+          // A handler that fails stops no other handler and changes no state of the message.
+        }
+      }
+      const written = await store.write(outgoingKey(messageId), JSON.stringify({ key, state: SENT, nextAt: 0 }));
+      return written.ok ? success({ entry, result: true }) : written;
+    });
+    return marked.ok ? success(messageId) : marked;
+  }
+
+  /** Sets the state of a message to `failed`: its record goes first, so that a record without a message is never a message that was sent. */
+  async function fail(groupId: string, messageId: string): Promise<Outcome<string>> {
+    const removed = await store.remove(outgoingKey(messageId));
+    if (!removed.ok) return removed;
+    const updated = await groups.update(groupId, (entry) =>
+      Promise.resolve(
+        success({
+          entry: entry === null ? null : { ...entry, outgoing: entry.outgoing.filter((item) => item.messageId !== messageId) },
+          result: entry !== null && entry.outgoing.some((item) => item.messageId === messageId),
+        }),
+      ),
+    );
+    if (!updated.ok) return updated;
+    // The message is failed from here on: one call of each handler.
+    if (updated.value) {
+      for (const handler of failedHandlers) {
+        try {
+          handler(messageId);
+        } catch {
+          // A handler that fails stops no other handler and changes no state of the message.
+        }
+      }
+    }
+    return failure("refused", MESSAGES.refused);
+  }
+
+  /** Keeps a message `sending` and sends it again after 60 seconds, and marks the group `stalled` when the message waits for a newer commit. */
+  async function limit(groupId: string, messageId: string, stalled: boolean): Promise<Outcome<string>> {
+    const at = clock.now() + RATE_LIMIT_SECONDS;
+    const limited = await groups.update(groupId, async (entry) => {
+      const message = entry?.outgoing.find((item) => item.messageId === messageId);
+      if (entry === null || message === undefined) return success({ entry, result: false });
+      const written = await store.write(outgoingKey(messageId), JSON.stringify({ key: message.key, state: SENDING, nextAt: at }));
+      if (!written.ok) return written;
+      return success({ entry: stalled ? { ...entry, stalled: true } : entry, result: true });
+    });
+    if (!limited.ok) return limited;
+    if (!limited.value) return accept(groupId, messageId);
+    retries.set(messageId, { groupId, at });
+    startTimer();
+    return unknown(stalled ? MESSAGES.epoch : MESSAGES.limited);
+  }
+
+  /** Whether the state of a group moved beyond an epoch, or the message is in no group any more. */
+  async function moved(groupId: string, messageId: string, epoch: number): Promise<boolean> {
+    const found = await groups.read(groupId);
+    if (!found.ok) return false;
+    const entry = found.value;
+    if (entry === null) return true;
+    if (!entry.outgoing.some((item) => item.messageId === messageId)) return true;
+    return entry.state !== null && entry.state.epoch > epoch;
+  }
+
+  /** Encrypts the content of a message again on the new epoch, with the key and the identifier it has. */
+  async function encryptAgain(entry: GroupEntry | null, messageId: string): Promise<Outcome<{ entry: GroupEntry | null; result: string }>> {
+    const state = entry?.state ?? null;
+    if (entry === null || state === null) return success({ entry, result: "same" });
+    const current = entry.outgoing.find((item) => item.messageId === messageId);
+    if (current === undefined) return success({ entry, result: "gone" });
+    if (state.epoch <= current.epoch) return success({ entry, result: "same" });
+    const encoded = encodeContent(current.content);
+    if (!encoded.ok) return encoded;
+    const encrypted = await engine.encrypt(state, encoded.value);
+    if (!encrypted.ok) return encrypted;
+    const outgoing = entry.outgoing.map((item) =>
+      item === current ? { ...item, epoch: state.epoch, message: encrypted.value.message } : item,
+    );
+    return success({ entry: { ...entry, state: encrypted.value.state, outgoing }, result: "encrypted" });
+  }
+
+  /** Sends the bytes that are stored for a message, again and again, until the gateway answers or the outbox keeps the message `sending`. */
+  async function deliver(groupId: string, messageId: string): Promise<Outcome<string>> {
+    for (;;) {
+      const found = await groups.read(groupId);
+      if (!found.ok) return found;
+      const entry = found.value;
+      const message = entry?.outgoing.find((item) => item.messageId === messageId);
+      // The inbox took the own event of the message: the gateway accepted it.
+      if (entry === null || message === undefined) return accept(groupId, messageId);
+      const state = entry.state;
+      const target = state === null ? null : targetOf(entry, identity.account);
+      if (state === null || target === null) return failure("group", state === null ? MESSAGES.group : MESSAGES.channel);
+      // The message stays `sending`: the next connection tries it again, when the recipient has a leaf in the state.
+      if (!state.accounts.includes(target.recipient)) return failure("group", MESSAGES.recipient);
+
+      const answer = await connection.send({
+        type: "publish",
+        request_id: crypto.randomUUID(),
+        group_id: groupId,
+        epoch: message.epoch,
+        recipient: target.recipient,
+        channel: target.channel,
+        topic: TOPIC,
+        message: message.message,
+        idempotency_key: message.key,
+      });
+      if (!answer.ok) return answer;
+      const type = textOf(answer.value, "type");
+      if (type === "published") return accept(groupId, messageId);
+      if (type !== "error") return unknown(MESSAGES.answer);
+      const code = textOf(answer.value, "code");
+
+      if (code === "conflict") {
+        await waitFor(groupId, () => moved(groupId, messageId, message.epoch), CONFLICT_WAIT_SECONDS);
+        const again = await groups.update(groupId, (current) => encryptAgain(current, messageId));
+        if (!again.ok) return again;
+        if (again.value === "gone") return accept(groupId, messageId);
+        // No newer commit came within 30 seconds: the group is marked, and the message is tried again after 60 seconds.
+        if (again.value === "same") return limit(groupId, messageId, true);
+        continue;
+      }
+      if (code === "rate_limited") return limit(groupId, messageId, false);
+      return fail(groupId, messageId);
+    }
+  }
+
+  /** Starts the delivery of a message, or gives the delivery that runs for it. */
+  function startDelivery(groupId: string, messageId: string): Promise<Outcome<string>> {
+    const running = deliveries.get(messageId);
+    if (running !== undefined) return running;
+    const done = deliver(groupId, messageId)
+      .catch(() => unknown(MESSAGES.fault))
+      .then((outcome) => {
+        deliveries.delete(messageId);
+        return outcome;
+      });
+    deliveries.set(messageId, done);
+    return done;
+  }
+
+  /** Encrypts a content for a group in the turn of the group, and stores the advanced state with the message. */
+  async function prepare(
+    groupId: string,
+    entry: GroupEntry | null,
+    content: Content,
+  ): Promise<Outcome<{ entry: GroupEntry | null; result: { messageId: string; key: string } }>> {
+    const state = entry?.state ?? null;
+    if (entry === null || state === null) return failure("group", MESSAGES.group);
+    const target = targetOf(entry, identity.account);
+    if (target === null) return failure("group", MESSAGES.channel);
+    // Nobody could read the message: the recipient has no leaf in the state.
+    if (!state.accounts.includes(target.recipient)) return failure("group", MESSAGES.recipient);
+    const encoded = encodeContent(content);
+    if (!encoded.ok) return encoded;
+    const checked = decodeContent(encoded.value);
+    if (!checked.ok) return checked;
+    // A message that was sent already is not encrypted a second time.
+    const messageId = `${groupId}/${identity.account}/${checked.value.id}`;
+    if (entry.outgoing.some((item) => item.messageId === messageId)) return failure("duplicate", MESSAGES.duplicate);
+    const stored = await store.read(messageKey(messageId));
+    if (!stored.ok) return stored;
+    if (stored.value !== null) return failure("duplicate", MESSAGES.duplicate);
+    for (const account of state.accounts) {
+      if (account === identity.account) continue;
+      const contact = await book.read(account);
+      if (!contact.ok) return contact;
+      if (contact.value !== null && contact.value.state === "changed") return failure("changed_key", MESSAGES.changed_key);
+    }
+    const encrypted = await engine.encrypt(state, encoded.value);
+    if (!encrypted.ok) return encrypted;
+    const outgoing: OutgoingMessage = {
+      messageId,
+      key: toBase64Url(crypto.getRandomValues(new Uint8Array(KEY_BYTES))),
+      epoch: state.epoch,
+      message: encrypted.value.message,
+      content: checked.value,
+    };
+    return success({ entry: { ...entry, state: encrypted.value.state, outgoing: [...entry.outgoing, outgoing] }, result: { messageId: outgoing.messageId, key: outgoing.key } });
+  }
+
+  /** Makes the commit of a call in the turn of the group: it finds the key packages that `change` accepts and stores `pending`. */
+  async function plan(
+    entry: GroupEntry | null,
+    held: Held[],
+    remove: string[],
+    named: boolean,
+  ): Promise<Outcome<{ entry: GroupEntry | null; result: Plan }>> {
+    const state = entry?.state ?? null;
+    if (entry === null || state === null) return failure("group", MESSAGES.group);
+    const accounts = [...new Set(held.map((item) => item.account))];
+    let remaining = held.filter((item) => !state.leaves.includes(item.deviceId));
+    if (named && remaining.length === 0 && remove.length === 0) return success({ entry, result: { kind: "none", state } });
+
+    let firstRefusal: Failure | null = null;
+    const refused = new Set<string>();
+    for (;;) {
+      const changed = await engine.change(state, remaining.map((item) => item.entry), remove, true);
+      if (changed.ok) {
+        const pending: PendingCommit = {
+          commit: changed.value.commit,
+          state: changed.value.state,
+          epoch: state.epoch,
+          proposals: proposalsOf(remaining, changed.value.welcome, remove),
+        };
+        return success({ entry: { ...entry, pending }, result: { kind: "commit", pending } });
+      }
+      if (changed.kind !== "failure" || !REFUSALS.has(changed.reason)) return changed;
+
+      // The set is refused as a whole: each key package alone tells which device is left out.
+      const good: Held[] = [];
+      for (const candidate of remaining) {
+        const alone = await engine.change(state, [candidate.entry], remove, true);
+        if (alone.ok) {
+          good.push(candidate);
+          continue;
+        }
+        if (alone.kind !== "failure" || !REFUSALS.has(alone.reason)) return alone;
+        firstRefusal ??= alone;
+        refused.add(candidate.account);
+        if (alone.reason === "key_package" && candidate.tried.length < MAX_KEY_PACKAGE_TRIES) {
+          const next = await another(candidate);
+          if (!next.ok) return next;
+          if (next.value !== null) good.push(next.value);
+        }
+      }
+      if (good.length === remaining.length && good.every((item, index) => item === remaining[index])) return changed;
+      remaining = good;
+      if (firstRefusal !== null && accounts.some((account) => refused.has(account) && !remaining.some((item) => item.account === account))) {
+        return success({ entry, result: { kind: "refused", failure: firstRefusal } });
+      }
+    }
+  }
+
+  /** The state of a group, or the failure `group` when it holds none. */
+  async function stateOf(groupId: string): Promise<Outcome<GroupState>> {
+    const found = await groups.read(groupId);
+    if (!found.ok) return found;
+    const state = found.value?.state ?? null;
+    return state === null ? failure("group", MESSAGES.group) : success(state);
+  }
+
+  /** The frame of a pending commit, which is sent again as it is. */
+  function frameOf(groupId: string, pending: PendingCommit): object {
+    return {
+      type: "commit",
+      group_id: groupId,
+      epoch: pending.epoch,
+      sender: identity.deviceId,
+      proposals: pending.proposals,
+      payload: pending.commit,
+    };
+  }
+
+  /** Clears the pending commit, when it is still the commit that is named. */
+  function clearPending(groupId: string, commit: string): Promise<Outcome<void>> {
+    return groups.update(groupId, (entry) =>
+      Promise.resolve(
+        success({
+          entry: entry !== null && entry.pending?.commit === commit ? { ...entry, pending: null } : entry,
+          result: undefined,
+        }),
+      ),
+    );
+  }
+
+  /** Marks a group `stalled`: a `conflict` brought no newer commit within 30 seconds. */
+  function markStalled(groupId: string): Promise<Outcome<void>> {
+    return groups.update(groupId, (entry) =>
+      Promise.resolve(success({ entry: entry === null ? null : { ...entry, stalled: true }, result: undefined })),
+    );
+  }
+
+  /**
+   * Waits for the event of a pending commit, at most 30 seconds of the clock.
+   *
+   * The inbox clears a pending commit in two ways: the own event takes its state, or a newer commit of another member ends it.
+   */
+  async function waitForPending(groupId: string, pending: PendingCommit): Promise<"own" | "other" | null> {
+    let verdict: "own" | "other" | null = null;
+    const due = async (): Promise<boolean> => {
+      const found = await groups.read(groupId);
+      if (!found.ok) return false;
+      const entry = found.value;
+      if (entry === null || entry.pending !== null) return false;
+      verdict ??= entry.state?.bytes === pending.state.bytes ? "own" : "other";
+      return true;
+    };
+    await waitFor(groupId, due, CONFLICT_WAIT_SECONDS);
+    return verdict;
+  }
+
+  /** Sends the frame of a pending commit again, without waiting for the event of that epoch. */
+  async function resendPending(groupId: string, pending: PendingCommit): Promise<void> {
+    const answer = await connection.send(frameOf(groupId, pending));
+    if (!answer.ok) return;
+    const type = textOf(answer.value, "type");
+    const code = textOf(answer.value, "code");
+    // The own event takes the state, and after a `conflict` the event of that epoch decides.
+    if (type === "commit_result" && (code === null || code === "conflict")) return;
+    if (type !== "commit_result" && type !== "error") return;
+    // The gateway refused this very frame: it was not accepted before.
+    await clearPending(groupId, pending.commit);
+  }
+
+  /** Makes one commit of a group: it takes key packages, stores `pending` and sends the frame outside of the turn of the group. */
+  async function commitGroup(groupId: string, add: string[], remove: string[]): Promise<Outcome<GroupState>> {
+    let held: Held[] | null = null;
+    let conflicts = 0;
+    for (;;) {
+      const found = await groups.read(groupId);
+      if (!found.ok) return found;
+      const entry = found.value;
+      const state = entry?.state ?? null;
+      if (entry === null || state === null) return failure("group", MESSAGES.group);
+      const pending = entry.pending;
+
+      if (pending !== null) {
+        // A commit whose answer is not known is sent again as it is, and no new commit is planned.
+        const answer = await connection.send(frameOf(groupId, pending));
+        if (!answer.ok) return answer;
+        const type = textOf(answer.value, "type");
+        const code = textOf(answer.value, "code");
+        if (type === "commit_result" && code === null) {
+          // The gateway accepted this frame: the own event takes the state.
+          const verdict = await waitForPending(groupId, pending);
+          return verdict === null ? unknown(MESSAGES.commit_accepted) : stateOf(groupId);
+        }
+        if (code === "conflict") {
+          // The frame is in doubt until the event of that epoch comes: the own event, or the commit of another member.
+          const verdict = await waitForPending(groupId, pending);
+          if (verdict === "own") return stateOf(groupId);
+          if (verdict === null) {
+            const marked = await markStalled(groupId);
+            if (!marked.ok) return marked;
+            return unknown(MESSAGES.commit_conflict);
+          }
+          conflicts += 1;
+          if (conflicts > MAX_ATTEMPTS) return failure("conflict", MESSAGES.conflict);
+          continue;
+        }
+        if (type !== "commit_result" && type !== "error") return unknown(MESSAGES.answer);
+        // The gateway refused this very frame: it was not accepted before.
+        const cleared = await clearPending(groupId, pending.commit);
+        if (!cleared.ok) return cleared;
+        return failure(code ?? "refused", MESSAGES.commit_refused);
+      }
+
+      if (held === null) {
+        const taken = await takeFor(state, add);
+        if (!taken.ok) return taken;
+        held = taken.value;
+      }
+      const planned = await groups.update(groupId, (current) => plan(current, held ?? [], remove, add.length > 0));
+      if (!planned.ok) return planned;
+      const next = planned.value;
+      if (next.kind === "none") return success(next.state);
+      if (next.kind === "refused") return next.failure;
+      const made = next.pending;
+
+      const answer = await connection.send(frameOf(groupId, made));
+      if (!answer.ok) return answer;
+      const type = textOf(answer.value, "type");
+      const code = textOf(answer.value, "code");
+      if (type === "commit_result" && code === null) {
+        // The gateway accepted the commit: the own event takes the state, after the messages of the epoch before it.
+        const verdict = await waitForPending(groupId, made);
+        return verdict === null ? unknown(MESSAGES.commit_accepted) : stateOf(groupId);
+      }
+      if (code !== "conflict") {
+        if (type !== "commit_result" && type !== "error") return unknown(MESSAGES.answer);
+        const cleared = await clearPending(groupId, made.commit);
+        if (!cleared.ok) return cleared;
+        return failure(code ?? "refused", MESSAGES.commit_refused);
+      }
+
+      // The gateway refused the commit: it is not in doubt any more, and a newer commit moves the group on.
+      const cleared = await clearPending(groupId, made.commit);
+      if (!cleared.ok) return cleared;
+      conflicts += 1;
+      if (conflicts > MAX_ATTEMPTS) return failure("conflict", MESSAGES.conflict);
+      const ready = await waitFor(groupId, () => newer(groupId, made.epoch), CONFLICT_WAIT_SECONDS);
+      if (!ready) {
+        const marked = await markStalled(groupId);
+        if (!marked.ok) return marked;
+      }
+    }
+  }
+
+  /** Whether the state of a group moved beyond an epoch. */
+  async function newer(groupId: string, epoch: number): Promise<boolean> {
+    const found = await groups.read(groupId);
+    if (!found.ok) return false;
+    const state = found.value?.state ?? null;
+    return state !== null && state.epoch > epoch;
+  }
+
+  /** Sends each message in the state `sending` again, with the bytes and the key that are stored for it. */
+  async function resume(): Promise<void> {
+    try {
+      const ids = await groups.list();
+      if (!ids.ok) return;
+      const messages = new Map<string, { groupId: string; message: OutgoingMessage }>();
+      const commits: Promise<unknown>[] = [];
+      for (const id of ids.value) {
+        const found = await groups.read(id);
+        if (!found.ok || found.value === null) continue;
+        for (const message of found.value.outgoing) messages.set(message.messageId, { groupId: id, message });
+        // A commit whose answer is not known is sent again as it is, unless a call of `commit` for the group is running and sends it.
+        if (found.value.pending !== null && !commitTurns.has(id)) commits.push(resendPending(id, found.value.pending));
+      }
+      const names = await store.list(outgoingKey(""));
+      if (!names.ok) return;
+      const now = clock.now();
+      const attempts: Promise<unknown>[] = [];
+      const known = new Set<string>();
+      for (const name of names.value) {
+        const messageId = name.slice(outgoingKey("").length);
+        const stored = await store.read(name);
+        if (!stored.ok) continue;
+        const record = parseRecord(stored.value);
+        if (record === null) continue;
+        const held = messages.get(messageId);
+        if (held === undefined) {
+          // A record of a message that is in no group: the inbox took the own event of a message that the gateway accepted.
+          if (record.state === SENDING) attempts.push(accept(groupIdOf(messageId), messageId));
+          else await store.remove(name);
+          continue;
+        }
+        if (record.key !== held.message.key) continue;
+        known.add(messageId);
+        if (record.state === SENT) continue;
+        if (record.nextAt > now) {
+          retries.set(messageId, { groupId: held.groupId, at: record.nextAt });
+          startTimer();
+          continue;
+        }
+        attempts.push(startDelivery(held.groupId, messageId));
+      }
+      // A message whose record was not written yet, between the two writes of a new message, is `sending` as well.
+      for (const [messageId, held] of messages) {
+        if (!known.has(messageId)) attempts.push(startDelivery(held.groupId, messageId));
+      }
+      await Promise.all([...attempts, ...commits]);
+    } catch {
+      // A resume that fails leaves every message as it is.
+    }
+  }
+
+  const outbox: Outbox = {
+    onAccepted(handler: (messageId: string, at: number) => void): void {
+      handlers.push(handler);
+    },
+
+    onFailed(handler: (messageId: string) => void): void {
+      failedHandlers.push(handler);
+    },
+
+    async send(groupId: string, content: Content): Promise<Outcome<string>> {
+      const prepared = await groups.update(groupId, (entry) => prepare(groupId, entry, content));
+      if (!prepared.ok) return prepared;
+      const { messageId, key } = prepared.value;
+      // The record follows the entry: a record of a message that is in no group is a message that the gateway sent back.
+      const recorded = await store.write(outgoingKey(messageId), JSON.stringify({ key, state: SENDING, nextAt: 0 }));
+      if (!recorded.ok) return recorded;
+      return startDelivery(groupId, messageId);
+    },
+
+    commit(groupId: string, add: string[], remove: string[]): Promise<Outcome<GroupState>> {
+      const previous = commitTurns.get(groupId) ?? Promise.resolve();
+      const result = previous.then(() => commitGroup(groupId, add, remove)).catch(() => unknown(MESSAGES.commit_fault));
+      const tail = result.then(settled, settled);
+      commitTurns.set(groupId, tail);
+      void tail.then(() => {
+        // A later call has its own entry, which stays until that call is done.
+        if (commitTurns.get(groupId) === tail) commitTurns.delete(groupId);
+      });
+      return result;
+    },
+
+    resume,
+  };
+
+  connection.onOpen(async () => {
+    await Promise.all([resume(), refill()]);
+  });
+  return outbox;
+}
+
+/** The recipient and the channel of a message of a group, or `null` when the group has no recipient for this device. */
+function targetOf(entry: GroupEntry, account: string): { channel: string; recipient: string } | null {
+  if (entry.kind === "device") return { channel: "device", recipient: account };
+  if (entry.kind !== "conversation" && entry.kind !== "service") return null;
+  // The accounts that the group was made for: they stay when a commit removed a member.
+  const others = entry.accounts.filter((name) => name !== account);
+  const recipient = others[0];
+  return others.length === 1 && recipient !== undefined ? { channel: entry.kind, recipient } : null;
+}
+
+/** The proposals of a commit: one add for each taken key package, then one remove for each leaf. */
+function proposalsOf(held: Held[], welcome: string | null, remove: string[]): object[] {
+  const proposals: object[] = held.map((item) => {
+    const proposal: Record<string, unknown> = { kind: "add", leaf: item.deviceId, key_package: item.id, account: item.account };
+    if (welcome !== null) proposal.welcome = welcome;
+    return proposal;
+  });
+  for (const leaf of remove) proposals.push({ kind: "remove", leaf, key_package: null });
+  return proposals;
+}
+
+/** The group of a message, which is the first part of its identifier. */
+function groupIdOf(messageId: string): string {
+  const slash = messageId.indexOf("/");
+  return slash === -1 ? messageId : messageId.slice(0, slash);
+}
+
+/** The own field of a frame that is a text, or `null`. */
+function textOf(frame: object, name: string): string | null {
+  if (!Object.hasOwn(frame, name)) return null;
+  const value: unknown = (frame as Record<string, unknown>)[name];
+  return typeof value === "string" ? value : null;
+}
+
+/** Whether a value is an object that is neither `null` nor an array. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Whether a value is a whole number that is not negative. */
+function isWhole(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** The value of an operation that is done, whatever its result. */
+function settled(): undefined {
+  return undefined;
+}
