@@ -45,11 +45,27 @@
  *   which is the name under which the gateway knows a leaf.
  * - Each key that the package reports as used is overwritten, and the state
  *   keeps no key of an earlier epoch. The private part of a key package is
- *   stored before `keyPackage` gives the public part, and it is removed after
- *   `join`.
+ *   stored before `keyPackage` gives the public part. `join` keeps it, so
+ *   that a join whose state was not stored can be repeated, and `joined`
+ *   removes it once the caller stored that state.
  * - The sender of a message and the accounts of a commit are the accounts of
  *   the checked certificates of the leaves that the package decoded. No
  *   account comes from a payload, a frame or the gateway.
+ *
+ * ## The lifetime of a key package
+ *
+ * The lifetime of a key package is 90 days: it begins one day before the
+ * moment of its creation and ends 90 days after it. That moment is the time
+ * of the process, which the package reads for a lifetime as well.
+ *
+ * `change` refuses a key package whose lifetime does not hold at that time,
+ * with the failure `key_package`. The package itself checks the lifetime of
+ * the key packages of a commit against the current time for the committer
+ * alone (`validateLifetime` of `ts-mls`, which `createCommit` reaches with
+ * `sentByClient`), and that is `change`. It does not check the lifetime of
+ * the key packages of a commit that is received, because
+ * `validateLifetimeOnReceive` stays off. `join` does not check the lifetime
+ * of the key package of a welcome.
  *
  * ## The rules of a group
  *
@@ -74,7 +90,7 @@
  * | `other_account` | The certificate of a taken key package names another account than the requested one. |
  * | `commit_refused` | `CommitRule` gave `false`, the commit does not come from a member leaf, it holds a proposal that the library does not make, or the package does not apply it. |
  * | `decrypt` | A payload does not decrypt, is no message of the group, or holds no text. |
- * | `key_package` | An entry of `add` is no JSON with an `account` and an `mls` member that holds a key package. |
+ * | `key_package` | An entry of `add` is no JSON with an `account` and an `mls` member that holds a key package in its one form, or the lifetime of that key package does not hold. |
  * | `proposal` | The payload is a proposal outside a commit. |
  * | `unknown_leaf` | An entry of `remove` names no leaf of the group. |
  * | `removed` | The device is no longer a member of the group. |
@@ -136,12 +152,15 @@ import {
   type CredentialBasic,
   type CredentialBatchItem,
   type Decoder,
+  type Hash,
   type IncomingMessageCallback,
   type KeyPackage,
   type LeafNode,
+  type Lifetime,
   type MlsContext,
   type MlsFramedMessage,
   type MlsKeyPackage,
+  type MlsMessage,
   type MlsWelcomeMessage,
   type Node,
   type PrivateKeyPackage,
@@ -217,8 +236,19 @@ export interface GroupEngine {
 
 /** The part of the engine that joins a group and exchanges messages in it. */
 export interface GroupCrypto {
-  /** Joins a group with a welcome for one of the stored key packages of the device. */
+  /**
+   * Joins a group with a welcome for one of the stored key packages of the
+   * device. The key package stays stored until `joined`.
+   */
   join(welcome: string, tree: string | null): Promise<Outcome<GroupState>>;
+  /**
+   * Removes the stored key package that a welcome names, after the caller
+   * stored the state that `join` gave for that welcome.
+   *
+   * A second call, and a call for a welcome that names no stored key
+   * package, are successes.
+   */
+  joined(welcome: string): Promise<Outcome<void>>;
   /** Encrypts a text and gives the advanced state, which the caller stores before it sends the message. */
   encrypt(state: GroupState, content: string): Promise<Outcome<{ state: GroupState; message: string }>>;
   /** Processes one payload of the group: an application message or a commit. */
@@ -243,6 +273,10 @@ const BATCH_SIZE = 32;
 
 /** The largest number of bytes of the identifier of a group. */
 const GROUP_ID_MAX_BYTES = 255;
+
+/** The number of seconds of one day, and of the 90 days of the lifetime of a key package. */
+const DAY_SECONDS = 86400;
+const LIFETIME_SECONDS = 90 * DAY_SECONDS;
 
 /** The largest number of characters of a payload that the engine decodes. */
 const PAYLOAD_MAX_CHARACTERS = 4 * 1024 * 1024;
@@ -333,6 +367,12 @@ interface Member {
   leaf: Leaf;
 }
 
+/** The two parts of a key package as the encrypted storage holds them. */
+interface StoredKeyPackage {
+  keyPackage: KeyPackage;
+  privateKeys: PrivateKeyPackage;
+}
+
 /** A state of the package whose members were read. */
 interface Opened {
   client: ClientState;
@@ -346,7 +386,8 @@ let suite: Promise<CiphersuiteImpl> | null = null;
 /**
  * Opens the group engine of one client device.
  *
- * The engine reads the time of no clock. It takes no turn on the storage. A
+ * The engine reads the time of the process only for the lifetime of a key
+ * package. It takes no turn on the storage. A
  * caller must not hold the turn of the storage while it calls an operation
  * that checks a member: `checkMember` takes that turn for each credential.
  */
@@ -384,6 +425,7 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
         credential: ownCredential(identity),
         capabilities: CAPABILITIES,
         extensions: [],
+        lifetime: keyPackageLifetime(),
         signatureKeyPair: { publicKey: keys.publicKey, signKey: keys.signKey },
         cipherSuite,
       });
@@ -429,6 +471,7 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
         credential: ownCredential(identity),
         capabilities: CAPABILITIES,
         extensions: [],
+        lifetime: keyPackageLifetime(),
         signatureKeyPair: { publicKey: keys.publicKey, signKey: keys.signKey },
         cipherSuite,
       });
@@ -466,6 +509,7 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
     if (client.groupActiveState.kind === "removedFromGroup") return refused("removed");
 
     const check = memberCheck(current.value);
+    const now = BigInt(Math.floor(Date.now() / 1000));
     const proposals: Proposal[] = [];
     for (const entry of add) {
       const taken = readTaken(entry);
@@ -473,6 +517,8 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
       const leafNode = taken.value.keyPackage.leafNode;
       const leaf = await readLeaf(leafNode.credential, leafNode.signaturePublicKey);
       if (!leaf.ok) return leaf;
+      // A key package is added only while its lifetime holds. The package checks this for the committer as well.
+      if (leafNode.lifetime.notBefore > now || leafNode.lifetime.notAfter < now) return refused("key_package");
       if (leaf.value.account !== taken.value.account) return refused("other_account");
       const accepted = await check.accept(leaf.value);
       if (!accepted.ok) return accepted;
@@ -529,19 +575,11 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
       ratchetTree = read;
     }
 
-    const names = await store.list(STORAGE_PREFIX);
-    if (!names.ok) return names;
+    // A welcome names the key package that it is for. Only that key package opens it.
+    const records = await keyPackagesOf(message.value, cipherSuite.hash);
+    if (!records.ok) return records;
     const check = memberCheck(current.value);
-    for (const name of names.value) {
-      const stored = await store.read(name);
-      if (!stored.ok) return stored;
-      if (stored.value === null) continue;
-      const record = readStored(stored.value);
-      if (record === null) continue;
-      // A welcome names the key package that it is for. Only that key package opens it.
-      const reference = await makeKeyPackageRef(record.keyPackage, cipherSuite.hash);
-      if (!message.value.welcome.secrets.some((secret) => sameBytes(secret.newMember, reference))) continue;
-
+    for (const { record } of records.value) {
       let client: ClientState;
       try {
         client = await joinGroup({
@@ -554,17 +592,49 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
       } catch {
         return check.failure ?? refused("decrypt");
       }
-      // The state holds the leaf key of the key package; its init key is used up.
-      zeroOutUint8Array(record.privateKeys.initPrivateKey);
+      // The key package stays stored until the caller stored this state and called `joined`.
       const groupId = groupIdText(client.groupContext.groupId);
       if (groupId === null) return refused("state");
-      const sealed = await sealState(client, groupId);
-      if (!sealed.ok) return sealed;
-      const gone = await store.remove(name);
-      if (!gone.ok) return gone;
-      return sealed;
+      return sealState(client, groupId);
     }
     return refused("decrypt");
+  }
+
+  async function joined(welcome: string): Promise<Outcome<void>> {
+    const current = await ready();
+    if (!current.ok) return current;
+    const message = readWelcome(welcome);
+    // A welcome that no stored key package answers leaves nothing to remove.
+    if (!message.ok) return success(undefined);
+    const records = await keyPackagesOf(message.value, current.value.cipherSuite.hash);
+    if (!records.ok) return records;
+    for (const { name, record } of records.value) {
+      const gone = await store.remove(name);
+      if (!gone.ok) return gone;
+      // The init key of the key package is used up; its leaf key stands in the state that the caller stored.
+      zeroOutUint8Array(record.privateKeys.initPrivateKey);
+    }
+    return success(undefined);
+  }
+
+  /** The stored key packages that a welcome names, each with the name under which it is stored. */
+  async function keyPackagesOf(
+    welcome: MlsWelcomeMessage,
+    hash: Hash,
+  ): Promise<Outcome<{ name: string; record: StoredKeyPackage }[]>> {
+    const names = await store.list(STORAGE_PREFIX);
+    if (!names.ok) return names;
+    const found: { name: string; record: StoredKeyPackage }[] = [];
+    for (const name of names.value) {
+      const stored = await store.read(name);
+      if (!stored.ok) return stored;
+      if (stored.value === null) continue;
+      const record = readStored(stored.value);
+      if (record === null) continue;
+      const reference = await makeKeyPackageRef(record.keyPackage, hash);
+      if (welcome.welcome.secrets.some((secret) => sameBytes(secret.newMember, reference))) found.push({ name, record });
+    }
+    return success(found);
   }
 
   async function encrypt(state: GroupState, content: string): Promise<Outcome<{ state: GroupState; message: string }>> {
@@ -592,14 +662,15 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
   }
 
   async function process(state: GroupState, payload: string, rule: CommitRule): Promise<Outcome<Processed>> {
+    // A payload that is no message is refused before the state is read.
+    const message = readPayload(payload);
+    if (!message.ok) return message;
+    const framed = message.value;
     const current = await ready();
     if (!current.ok) return current;
     const opened = await openState(state, current.value.own);
     if (!opened.ok) return opened;
     const { client, members } = opened.value;
-    const message = readPayload(payload);
-    if (!message.ok) return message;
-    const framed = message.value;
     if (!sameBytes(payloadGroupId(framed), client.groupContext.groupId)) return refused("decrypt");
     // A public message of a sender that is no member leaf is refused before the package reads its proposals.
     if (framed.wireformat === wireformats.mls_public_message) {
@@ -676,7 +747,7 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
     return success({ state: sealed.value, content: null, sender: committer ?? "" });
   }
 
-  return { keyPackage, create, change, join, encrypt, process };
+  return { keyPackage, create, change, join, joined, encrypt, process };
 }
 
 /**
@@ -789,6 +860,12 @@ async function readOwnKeys(identity: Identity): Promise<Outcome<OwnKeys>> {
   } catch {
     return unknown(MESSAGES.own_keys);
   }
+}
+
+/** The lifetime of a key package of the library: from one day before its creation to 90 days after it. */
+function keyPackageLifetime(): Lifetime {
+  const now = Math.floor(Date.now() / 1000);
+  return { notBefore: BigInt(now - DAY_SECONDS), notAfter: BigInt(now + LIFETIME_SECONDS) };
 }
 
 /** The credential of each leaf of a device: a basic credential whose identity is the device certificate. */
@@ -1121,15 +1198,13 @@ function readTaken(entry: string): Outcome<{ account: string; keyPackage: KeyPac
   if (!isRecord(parsed)) return refused("key_package");
   const { account, mls } = parsed;
   if (typeof account !== "string" || account === "" || typeof mls !== "string") return refused("key_package");
-  const bytes = fromBase64Url(mls);
-  if (bytes === null) return refused("key_package");
-  const message = decodeMessage(mlsMessageDecoder, bytes);
+  const message = readMessage(mls);
   if (message === undefined || message.wireformat !== wireformats.mls_key_package) return refused("key_package");
   return success({ account, keyPackage: message.keyPackage });
 }
 
 /** Reads the stored parts of a key package, or `null` if the stored value is no such record. */
-function readStored(text: string): { keyPackage: KeyPackage; privateKeys: PrivateKeyPackage } | null {
+function readStored(text: string): StoredKeyPackage | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -1150,9 +1225,7 @@ function readStored(text: string): { keyPackage: KeyPackage; privateKeys: Privat
 
 /** Reads a welcome, which is the base64url text of a welcome message of the protocol. */
 function readWelcome(text: string): Outcome<MlsWelcomeMessage> {
-  const bytes = typeof text === "string" ? fromBase64Url(text) : null;
-  if (bytes === null) return refused("decrypt");
-  const message = decodeMessage(mlsMessageDecoder, bytes);
+  const message = readMessage(text);
   if (message === undefined || message.wireformat !== wireformats.mls_welcome) return refused("decrypt");
   return success(message);
 }
@@ -1160,9 +1233,7 @@ function readWelcome(text: string): Outcome<MlsWelcomeMessage> {
 /** Reads a payload, which is the base64url text of a private or a public message of the protocol. */
 function readPayload(text: string): Outcome<MlsFramedMessage> {
   if (typeof text !== "string" || text.length > PAYLOAD_MAX_CHARACTERS) return refused("decrypt");
-  const bytes = fromBase64Url(text);
-  if (bytes === null) return refused("decrypt");
-  const message = decodeMessage(mlsMessageDecoder, bytes);
+  const message = readMessage(text);
   if (message === undefined) return refused("decrypt");
   if (message.wireformat !== wireformats.mls_private_message && message.wireformat !== wireformats.mls_public_message) {
     return refused("decrypt");
@@ -1175,6 +1246,26 @@ function payloadGroupId(message: MlsFramedMessage): Uint8Array {
   return message.wireformat === wireformats.mls_private_message
     ? message.privateMessage.groupId
     : message.publicMessage.content.groupId;
+}
+
+/**
+ * Reads the base64url text of a message of the protocol.
+ *
+ * A message is taken only in its one form: its version is mls10, and the
+ * bytes of the text are exactly the bytes that the message encodes to. Bytes
+ * that are appended to a message, or a length that is written in more bytes
+ * than it needs, give no second text of the same message.
+ */
+function readMessage(text: string): MlsMessage | undefined {
+  const bytes = typeof text === "string" ? fromBase64Url(text) : null;
+  if (bytes === null) return undefined;
+  const message = decodeMessage(mlsMessageDecoder, bytes);
+  if (message === undefined || message.version !== protocolVersions.mls10) return undefined;
+  try {
+    return sameBytes(encode(mlsMessageEncoder, message), bytes) ? message : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Decodes bytes with a decoder of the package, or gives `undefined` if the bytes are no value of the decoder. */
