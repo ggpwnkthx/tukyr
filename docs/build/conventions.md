@@ -64,6 +64,15 @@ A real provider, a real browser subscription and an iPhone need a person.
 A card that needs a real provider names the requirement in the table `Not by test` of its sprint.
 Reason: a simulated check is repeatable, and a real check has a cost and a credential that a test must not hold.
 
+## 6.1 The size of the test suite
+
+The project owner keeps the test suite small.
+A test exists only for a numbered requirement or a limit of a specification, and its name starts with that number.
+One requirement has one test, and one test can check several requirements.
+A limit is checked on both sides in the same test.
+A repaired fault gets no test of its own: the test of the requirement that it broke checks the case.
+A card of a finished sprint can name a test that was joined with another one or removed later.
+
 ## 7. The revalidation of an endpoint
 
 The gateway checks the endpoint of a web push subscription when a device registers and again before each send.

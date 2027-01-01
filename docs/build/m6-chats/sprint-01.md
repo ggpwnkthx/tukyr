@@ -3,9 +3,9 @@
 Milestone: M6 group chats
 Sprint: M6-S1
 Depends on: M5-S2
-Requirements: LIB 25; CHT 1-28
-Specifications: docs/specs/chats/group-chats.md, docs/specs/client/client-library.md
-Tasks: 8
+Requirements: LIB 25, 42; CHT 1-28; MSG 48-51
+Specifications: docs/specs/chats/group-chats.md, docs/specs/client/client-library.md, docs/specs/messaging/messaging.md
+Tasks: 10
 New dependencies: none
 
 ## Goal
@@ -31,6 +31,7 @@ Expected: exit code 0.
 - D3: Each member gets the messages, and the post policy stops the others (M6-S1-T04)
 - D4: A new member reads the ratchet tree and joins (M6-S1-T05, M6-S1-T07)
 - D5: Each client refuses a change that breaks a rule, and the script shows a chat (M6-S1-T06, M6-S1-T07, M6-S1-T08)
+- D6: A person blocks an account, and the blocked account cannot see it (M6-S1-T09, M6-S1-T10)
 
 ## Tasks
 
@@ -314,8 +315,8 @@ Expected: `3 pass`, `0 fail`; exit code 0.
   - `ContactBook` in `src/client/contacts.ts`: `interface ContactBook { read(account: string): Promise<Outcome<Contact | null>>; pin(account: string, identityKey: string, state: string): Promise<Outcome<Contact>>; verify(account: string, key: string): Promise<Outcome<Contact>>; present(account: string, key: string): Promise<Outcome<Contact>> }` (M5-S1-T07)
   - `ConnectionTokens` in `src/client/token.ts`: `interface ConnectionTokens { current(): Promise<Outcome<{ token: string; expiresAt: number }>>; proof(method: string, url: string, token: string): Promise<string> }` (M5-S2-T01)
   - `Outbox` in `src/client/outbox.ts`: `interface Outbox { onAccepted(handler: (messageId: string, at: number) => void): void; send(groupId: string, content: Content): Promise<Outcome<string>>; commit(groupId: string, add: string[], remove: string[]): Promise<Outcome<GroupState>>; resume(): Promise<void> }` (M5-S2-T06)
-  - `Inbox` in `src/client/inbox.ts`: `interface Inbox { handle(frame: object): Promise<Outcome<void>>; state(groupId: string): Promise<Outcome<GroupState | null>>; onJoin(rule: JoinRule): void }` (M5-S2-T05)
-  - `Conversations` in `src/client/conversations.ts`: `interface Conversations { open(account: string): Promise<Outcome<string>>; block(account: string): Promise<Outcome<void>>; blocked(account: string): Promise<boolean> }` (M5-S2-T07)
+  - `Inbox` in `src/client/inbox.ts`: `interface Inbox { handle(frame: object): Promise<Outcome<void>>; state(groupId: string): Promise<Outcome<GroupState | null>>; onJoin(rule: JoinRule): void; onEvent(rule: EventRule): void; close(): void }` (M5-S2-T11)
+  - `Conversations` in `src/client/conversations.ts`: `interface Conversations { open(account: string): Promise<Outcome<string>>; block(account: string): Promise<Outcome<void>>; unblock(account: string): Promise<Outcome<void>>; blocks(): Promise<Outcome<string[]>>; blocked(account: string): Promise<boolean>; close(): void }` (M5-S2-T10)
   - `GroupCrypto` in `src/client/mls.ts`: `interface GroupCrypto { join(welcome: string, tree: string | null): Promise<Outcome<GroupState>>; encrypt(state: GroupState, content: string): Promise<Outcome<{ state: GroupState; message: string }>>; process(state: GroupState, payload: string, rule: CommitRule): Promise<Outcome<Processed>> }` (M5-S2-T03)
   - `Client` in `src/client/client.ts`: `interface Client { invite(): Promise<Outcome<string>>; redeem(link: string): Promise<Outcome<void>>; send(account: string, text: string): Promise<Outcome<string>>; conversations: Conversations & Invitations; timers: Timers; contacts: ContactBook; close(): void }` (M5-S2-T09)
   - `createClient` in `src/client/client.ts`: `createClient(options: { source: TokenSource; store: ClientStore; storageKey: CryptoKey; account: string; deviceId: string; push: PushDestination | null; clock: Clock; emit: (event: ClientEvent) => void }): Promise<Outcome<Client>>` (M5-S2-T09)
@@ -397,6 +398,84 @@ Expected: `2 pass`, `0 fail`; exit code 0.
 **Done when**
 - [ ] The script keeps no process and no file after its end.
 
+### M6-S1-T09 Keep a block at the gateway
+
+- Size: medium
+- Depends on: none
+- Implements: MSG-48, MSG-49, MSG-50, MSG-51
+- Read: docs/specs/messaging/messaging.md section 4.4 "The grants"
+- Files: create `src/messaging/blocks.ts`; change `src/gateway.ts`; change `src/push/fallback.ts`; create `tests/blocks.test.ts`
+- Gives:
+  - `BlockStore` in `src/messaging/blocks.ts`: `interface BlockStore { set(account: string, sender: string): Promise<Outcome<void>>; remove(account: string, sender: string): Promise<Outcome<void>>; has(account: string, sender: string): Promise<Outcome<boolean>> }`
+- Uses: none
+
+**Goal.** The gateway sends no push notification for a blocked sender. The sender sees no difference.
+
+**Steps**
+1. Create `src/messaging/blocks.ts` with the store and its routes. One block is one record of the kind `block`. The checks of a request are the checks of a grant request.
+2. In `src/push/fallback.ts`, skip each recipient that blocked the sender of the event. The event waits for the device as before.
+3. If the store gives no success, send no push notification for that event.
+4. Write no account of a block to the log. In `src/gateway.ts`, wire the store and the routes.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `MSG-48 MSG-49: only the account sets and removes its block` | `tests/blocks.test.ts` | The statuses are `200` and `204` for `a1` and `401` for `a2`. |
+| `MSG-50 MSG-51: a block stops only the push notification` | same | The push service receives `0` requests, the answer to `a2` has no change, and `a1` receives `1` event. |
+
+**Acceptance**
+
+```sh
+bun test tests/blocks.test.ts
+bun run check
+```
+
+Expected: `2 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] A block changes no grant.
+
+### M6-S1-T10 Hide a block from the blocked account
+
+- Size: small
+- Depends on: M6-S1-T09
+- Implements: LIB-42
+- Secondary: LIB-24, LIB-26, LIB-27, LIB-36, LIB-37
+- Read: docs/specs/client/client-library.md section 5 "Requirements"
+- Files: change `src/client/conversations.ts`; change `tests/client-conversations.test.ts`
+- Gives: none
+- Uses:
+  - `Conversations` in `src/client/conversations.ts`: `interface Conversations { open(account: string): Promise<Outcome<string>>; block(account: string): Promise<Outcome<void>>; unblock(account: string): Promise<Outcome<void>>; blocks(): Promise<Outcome<string[]>>; blocked(account: string): Promise<boolean>; close(): void }` (M5-S2-T10)
+
+**Goal.** A blocked person sees accepted messages and open invites. Nothing of that person reaches the application.
+
+**Steps**
+1. `block` stores the mark and then the block at the gateway. It removes no grant. `unblock` removes the block at the gateway first.
+2. Store each block at the gateway again after a connection if its request gave no success.
+3. Leave the redemption of a blocked account in the state `waiting`. `requests` does not name it before `unblock`.
+4. A blocked contact that is accepted stays a full member. The rule of a welcome and the handler of `group_sync` do not look at the block.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `LIB-24 LIB-36: a block is at the gateway until the unblock` | `tests/client-conversations.test.ts` | A message of `a2` gets `published`, and the grants of `a1` have no change. |
+| `LIB-26: the redemption of a blocked account stays open` | same | The state is `waiting`, `requests` gives `0` entries, and it gives `1` entry after `unblock`. |
+| `LIB-27 LIB-37 LIB-42: a blocked account sees no difference` | same | The types of the frames of `a1` are the same with and without the block, and the application receives `0` messages. |
+
+**Acceptance**
+
+```sh
+bun test tests/client-conversations.test.ts
+bun run check
+```
+
+Expected: `0 fail`; exit code 0.
+
+**Done when**
+- [ ] A conversation that the blocked account starts again works after `unblock`.
+
 ## Carried
 
 None.
@@ -409,10 +488,10 @@ None.
 
 ```sh
 bun run check
-bun test tests/chats.test.ts tests/chat-members.test.ts tests/chat-roles.test.ts tests/chat-publish.test.ts tests/chat-tree.test.ts tests/client-chatstate.test.ts tests/client-chats.test.ts tests/demo-m6-s1.test.ts
+bun test tests/chats.test.ts tests/chat-members.test.ts tests/chat-roles.test.ts tests/chat-publish.test.ts tests/chat-tree.test.ts tests/client-chatstate.test.ts tests/client-chats.test.ts tests/demo-m6-s1.test.ts tests/blocks.test.ts
 ```
 
-Expected: exit code 0; `32 pass`, `0 fail`.
+Expected: exit code 0; `34 pass`, `0 fail`.
 
 ## Demonstration
 
@@ -439,3 +518,5 @@ Sprint list: none
 | M6-S1-T06 | none | The project has no catalog of skills. |
 | M6-S1-T07 | none | The project has no catalog of skills. |
 | M6-S1-T08 | none | The project has no catalog of skills. |
+| M6-S1-T09 | none | The project has no catalog of skills. |
+| M6-S1-T10 | none | The project has no catalog of skills. |

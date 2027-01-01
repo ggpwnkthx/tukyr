@@ -79,6 +79,8 @@ Table 1: The states of a sent message
 A redemption of an invite is a message request until the creator decides.
 A chat to which another account adds the person is a message request too.
 The person accepts or declines a message request.
+A block is invisible to the blocked account.
+The messages of a blocked account reach the device, and the library discards them there.
 
 ### 4.5 Disappearing messages
 
@@ -132,11 +134,12 @@ It cannot stop a person who keeps a copy of a message.
 
 ### Blocking
 
-- **LIB-24** When the person blocks an account, the client library must remove the grant for that account at the gateway.
+- **LIB-24** When the person blocks an account, the client library must store the block at the gateway.
 - **LIB-25** The client library must discard each message of a blocked account in a chat.
-- **LIB-26** The client library must decline the redemption of an invite by a blocked account.
+- **LIB-26** The client library must neither report nor decide the redemption of an invite by a blocked account.
 - **LIB-27** The client library must not send a notice of the block to the blocked account.
-- **LIB-36** When the person unblocks an accepted contact, the client library must restore the grant for that account.
+- **LIB-36** When the person unblocks an account, the client library must remove the block at the gateway.
+- **LIB-42** The client library must answer each event of a blocked account with the same frames as without the block.
 - **LIB-37** The client library must give the application no message of a blocked account in a conversation.
 
 ### Disappearing messages
@@ -181,11 +184,12 @@ It cannot stop a person who keeps a copy of a message.
 | LIB-22 | Register a second device for account `a2` without a certificate of the pinned key. Make sure that the client of `a1` sends no commit for that device. |
 | LIB-23 | Mark a conversation as broken and send a message. Make sure that the message arrives in a new group. |
 | LIB-40 | Report the removal of a device of `a2` without a new device. Make sure that the conversation of `a1` keeps the device. |
-| LIB-24 | Block account `a2`. Make sure that `a1` has no grant for `a2` and that a message of `a2` gets an error. |
+| LIB-24 | Block account `a2`. Make sure that the gateway holds the block and that a message of `a2` gets the answer of a message without a block. |
 | LIB-25 | Block account `a2` in a chat of three accounts and let `a2` send a message. Make sure that the application of `a1` receives nothing and the third account receives the message. |
-| LIB-26 | Block `a2` and let `a2` redeem a new invite. Make sure that the state of the invite is `declined` and the application receives no message request. |
+| LIB-26 | Block `a2` and let `a2` redeem a new invite. Make sure that the state of the invite stays `waiting` and the application receives no message request. |
 | LIB-27 | Block `a2` and record each frame. Make sure that no frame goes to a group of `a2`. |
 | LIB-36 | Block and unblock `a2`. Make sure that a new message of `a2` arrives in the same conversation. |
+| LIB-42 | Record the frames of `a1` for a message and a commit of `a2`, block `a2` and record them again. Make sure that the types of the frames are the same. |
 | LIB-37 | Accept a message of `a2` at the gateway and block `a2` before its delivery. Make sure that the application receives nothing. |
 | LIB-28 | Set the timers 4, 5, 2419200 and 2419201 seconds. Make sure that the first and the last are refused. |
 | LIB-29 | Set a timer of 60 seconds and send a message. Make sure that the content holds the timer 60. |

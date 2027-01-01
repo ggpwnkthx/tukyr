@@ -28,8 +28,8 @@ How to read a sprint entry:
 | M4-S1 | Token exchange and bound sign-in | 64 |
 | M5-S1 | Identity keys and invite links | 41 |
 | M5-S2 | Private conversations | 44 |
-| M6-S1 | Group chats | 29 |
-| Total | 10 sprints | 424 |
+| M6-S1 | Group chats | 34 |
+| Total | 10 sprints | 429 |
 
 ## M1 gateway
 
@@ -215,8 +215,8 @@ Expected result: `chat created by a1`, `a2 and a3 joined the chat`, `message of 
 ### M6-S1 Group chats
 
 - Goal: Up to 100 accounts exchange messages in a chat whose admins control the members.
-- Requirements: LIB 25; CHT 1-28
-- Specifications: docs/specs/chats/group-chats.md, docs/specs/client/client-library.md
+- Requirements: LIB 25, 42; CHT 1-28; MSG 48-51
+- Specifications: docs/specs/chats/group-chats.md, docs/specs/client/client-library.md, docs/specs/messaging/messaging.md
 - Depends on: M5-S2
 - Deliveries:
   - An admin creates a chat and adds an account that knows the admin.
@@ -224,6 +224,7 @@ Expected result: `chat created by a1`, `a2 and a3 joined the chat`, `message of 
   - Each member gets the messages, and the post policy stops the others.
   - A new member reads the ratchet tree and joins.
   - Each client refuses a change that breaks a rule, and the script shows a chat.
+  - A person blocks an account, and the blocked account cannot see it.
 - Carried: None.
 
 ## Deferred
