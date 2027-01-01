@@ -151,6 +151,7 @@ import { verifyOperatorRequest } from "./auth/operator.ts";
 import { createRegistrationChecks } from "./auth/registration.ts";
 import { createRevokedCheck } from "./auth/revoked.ts";
 import { createTokenCheck, type TokenCheck } from "./auth/tokens.ts";
+import { openChatStore, type ChatStore } from "./chats/chats.ts";
 import { systemClock, type Clock } from "./clock.ts";
 import { httpsOrigin, loadConfig, type Config, type ExchangeIssuer } from "./config.ts";
 import { commitHandler } from "./groups/commits.ts";
@@ -302,6 +303,7 @@ interface Stores {
   devices: DeviceStore;
   revocations: RevocationStore;
   groups: GroupStore;
+  chats: ChatStore;
   pool: KeyPackagePool;
   eventLog: EventLog;
   confirmations: ConfirmationLog;
@@ -664,6 +666,7 @@ async function openStores(config: Config, dataKey: CryptoKey, clock: Clock): Pro
     devices: deviceStore.value,
     revocations: revocationStore.value,
     groups: openGroupStore(records),
+    chats: openChatStore(records),
     pool: openKeyPackagePool(records),
     eventLog: openEventLog(records),
     confirmations: openConfirmationLog(records),
@@ -980,8 +983,12 @@ function createSessionFrames(
   sync: GroupSync,
 ): FrameTable {
   const table = createFrameTable();
-  table.set("create_group", (session: Session, frame: object) => createGroup(stores.groups, config.publishPolicy, session, frame));
-  table.set("commit", commitHandler(stores.groups, stores.pool, stores.eventLog, stores.records));
+  table.set("create_group", (session: Session, frame: object) => createGroup(stores.groups, config.publishPolicy, session, frame, stores.chats));
+  table.set("commit", commitHandler(stores.groups, stores.pool, stores.eventLog, stores.records, {
+    chats: stores.chats,
+    grants: stores.grants,
+    devices: stores.devices,
+  }));
   table.set("commit_invalid", commitInvalidHandler(stores.groups));
   table.set("publish", publishFrameHandler(publishStores, publisher));
   table.set("receipt", receiptHandler(stores.dropping, stores.confirmations, clock));
