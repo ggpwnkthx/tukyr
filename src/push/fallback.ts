@@ -84,6 +84,10 @@
  *
  * ## The late receipt
  *
+ * A member without a session has no receipt that can be late: it gets its
+ * message alert at once, whatever the sessions of the other members of its
+ * group are.
+ *
  * A member with an open session receives the message on its session and gets
  * a message alert only when a receipt is late: the receipt log of
  * `src/messaging/delivery.ts` holds a send for a pending message of the member
@@ -370,7 +374,14 @@ export async function requestMessageAlerts(
     late = due.value;
   }
 
-  const outcomes = await Promise.all(allowed.map((entry) => messageAlert(records, adapters, entry, group.id, message.topic, numbers.value, late, now, limits)));
+  const outcomes = await Promise.all(
+    allowed.map((entry) => {
+      // Only a member with an open session receives the messages on its session. A member without a session has no receipt that
+      // can be late, so it gets its alert at once whatever the sessions of the other members are.
+      const open = registry.ofDevice(entry.device.account, entry.member).length > 0;
+      return messageAlert(records, adapters, entry, group.id, message.topic, numbers.value, open ? late : null, now, limits);
+    }),
+  );
   return settle(outcomes);
 }
 
@@ -597,7 +608,8 @@ export function createAlertPublisher(
  * The alert names the newest pending message of the member in the group and
  * on the topic. A member with an open session, whose late events are the
  * `late` set, gets the alert only when a pending message of the group and the
- * topic is late.
+ * topic is late. The `late` set is `null` for a member without a session,
+ * which gets the alert at once.
  */
 async function messageAlert(
   records: RecordStore,
