@@ -21,10 +21,11 @@
  * sent. The acceptance is sent in the turn of the block of the account of the
  * link, and the block is looked at again in that turn, right before the
  * request leaves: a block that holds the turn first makes the link be
- * removed without a request, and a block that waits for the turn removes the
- * grant that the request set. The account of the link is a claim: when the
- * gateway names another account, the grant that the redemption gave to that
- * account is removed at once when it is blocked.
+ * removed without a request. A block that waits for the turn removes no
+ * grant: the person redeemed the link before the block. The account of the
+ * link is a claim: when the gateway names another account that is blocked
+ * and is no accepted contact, the grant that the redemption gave to that
+ * account is removed at once.
  *
  * `requests` reads the invites of the account, opens the acceptance of each
  * invite in the state `waiting` with the stored link and gives the valid ones
@@ -60,8 +61,8 @@
  * is the answer for a read that gives `not_found` while no request for the
  * link is under way. A link that the gateway refuses then is removed, so
  * that no link stays for ever without a redemption. The link of a blocked
- * account is removed instead of being sent again: its redemption would give
- * the blocked account a grant at the gateway.
+ * account is sent again like any other: the person redeemed it before the
+ * block.
  *
  * ## A conversation
  *
@@ -177,11 +178,11 @@
  * names another account or another identity key than the pinned key, or whose
  * account is no contact, is left out, and no commit frame leaves when no
  * device of the account passes. The handler itself adds only accounts of the
- * conversation that are not blocked. It follows a removal only as the
- * replacement of a device: the same commit adds a device of the account of
- * the removed leaf, which the group engine accepts with `checkMember`. A
- * removal alone is ignored, so that a false claim of the gateway cannot
- * remove a device from a conversation.
+ * conversation. It follows a removal only as the replacement of a device: the
+ * same commit adds a device of the account of the removed leaf, which the
+ * group engine accepts with `checkMember`. A removal alone is ignored, so
+ * that a false claim of the gateway cannot remove a device from a
+ * conversation.
  *
  * A commit waits for its own event. The handler starts the commit and
  * returns, outside of the turn of the group and outside of the turn of the
@@ -197,38 +198,45 @@
  * the new group and reads no group.
  *
  * `admit` accepts the accounts that are exactly the own one and one accepted
- * contact that is not blocked, each one time. A group whose accounts hold
- * another leaf is refused with a receipt and no sign for a blocked person.
+ * contact, each one time. A group whose accounts hold another leaf is
+ * refused with a receipt.
  *
  * ## A block
  *
- * `block` stores the account and removes at the gateway the grant that lets
- * it write to this account. It sends no frame to a group, and nothing tells
- * the blocked account about the block. It removes the stored links of the
- * account as well, so that no refresh sends a redemption of it again. A
- * removal that gives no success keeps the block and is tried again after the
- * next connection. A redemption of a blocked account is declined and is no
- * message request.
+ * `block` stores the account and sets the block at the gateway, which sends
+ * no push notification for the events of the account any more. It removes no
+ * grant, it removes no stored link and it sends no frame to a group, and
+ * nothing tells the blocked account about the block. `unblock` removes the
+ * block at the gateway and the mark only then. A request of either that
+ * gives no success keeps the mark: the block holds, and the next connection
+ * sets it at the gateway again. An account that is not blocked is left as it
+ * is. `blocks` lists the blocked accounts. The calls of `block` and
+ * `unblock` for one account run one after the other, and the blocks that
+ * are set again after a connection take the same turn: each one looks at the
+ * mark of its account in the turn of that account, so that it never sets a
+ * block for an account that was unblocked after the list was read.
  *
- * The block holds in the application as well. The inbox gets an `EventRule`
- * that refuses the sender of a message whose account is blocked: such a
- * message, whatever its kind, advances the state of its group and gets its
- * receipt, and it is neither stored nor given to the application, and it
- * changes no timer. That is the fate of a message that the gateway accepted
- * before the block as well as of a message that a dishonest gateway delivers
- * after it. An event of a blocked account that is still in `undelivered`
- * when the block comes is dropped with its stored copy. The rule reads the
- * mark of the block in the storage and takes no turn.
+ * A block takes nothing away from an accepted contact. Its events reach this
+ * device and get the same answers as without the block: its messages get
+ * their receipt, its welcome is admitted, a pending device of it is added by
+ * a commit, a commit that this device cannot process is reported as an
+ * invalid one, and a conversation that it starts again is joined. Only the
+ * application gets nothing. The inbox gets an `EventRule` that refuses the
+ * sender of a message whose account is blocked: such a message, whatever its
+ * kind, advances the state of its group and gets its receipt, and it is
+ * neither stored nor given to the application, and it changes no timer. That
+ * is the fate of a message that the gateway accepted before the block as
+ * well as of a message that a dishonest gateway delivers after it. An event
+ * of a blocked account that is still in `undelivered` when the block comes
+ * is dropped with its stored copy. The rule reads the mark of the block in
+ * the storage and takes no turn.
  *
- * `unblock` sets the grant of an accepted contact at the gateway again and
- * removes the block only then: a grant that fails keeps the block. An
- * account that is no accepted contact gets no grant, and an account that is
- * not blocked is left as it is. `blocks` lists the blocked accounts. The
- * calls of `block` and `unblock` for one account run one after the other,
- * and the removal of the grants after a connection takes the same turn: it
- * looks at the block of each account in the turn of that account, so that it
- * never removes the grant of an account that was unblocked after the list
- * was read.
+ * An account that was no accepted contact gets no right while it is
+ * blocked. `open` and `redeem` refuse a blocked account, `decide` does not
+ * accept its redemption, and a welcome of an account that is no accepted
+ * contact is not admitted, with or without a block. Its redemption of an
+ * invite of this account waits at the gateway: `requests` does not name it
+ * and no refresh decides it. The person must unblock the account first.
  *
  * ## The end
  *
@@ -278,9 +286,9 @@ import { gatewayOrigin, type ConnectionTokens } from "./token.ts";
 export interface Conversations {
   /** The identifier of the unbroken conversation with an accepted contact, which is created when there is none. */
   open(account: string): Promise<Outcome<string>>;
-  /** Blocks an account: no message of it reaches this account any more, and it gets no sign of the block. */
+  /** Blocks an account: no message of it reaches the application any more, the gateway sends no push notification for it, and it gets no sign of the block. */
   block(account: string): Promise<Outcome<void>>;
-  /** Unblocks an account: an accepted contact gets its grant at the gateway again, and only then is the block removed. */
+  /** Unblocks an account: the block at the gateway is removed first, and only then the mark. */
   unblock(account: string): Promise<Outcome<void>>;
   /** The blocked accounts. */
   blocks(): Promise<Outcome<string[]>>;
@@ -449,10 +457,11 @@ interface SyncFrame {
  * Opens the conversations of a device on the encrypted storage of the library.
  *
  * The function gives the inbox its `JoinRule`: `prepare` is `refresh`, and
- * `admit` accepts the own account with one accepted contact that is not
- * blocked. A `changed_key` that waits for the decision of the person does not
- * hold a welcome back. It takes the `group_sync` frames of the `connection`
- * and reads the stored redemptions after each connection.
+ * `admit` accepts the own account with one accepted contact. A `changed_key`
+ * that waits for the decision of the person does not hold a welcome back. It
+ * takes the `group_sync` frames of the `connection`, and after each connection
+ * it reads the stored redemptions and sets at the gateway each block that is
+ * marked.
  */
 export function openConversations(
   connection: Connection,
@@ -617,17 +626,6 @@ export function openConversations(
     return success(entries);
   }
 
-  /** Declines each waiting redemption of a blocked account. */
-  async function declineBlocked(entries: InviteEntry[]): Promise<Outcome<void>> {
-    let first: Failure | Unknown | null = null;
-    for (const entry of entries) {
-      if (entry.state !== WAITING || entry.redeemer === null || !(await blocked(entry.redeemer))) continue;
-      const answer = await request("PUT", `/v1/invites/${encodeURIComponent(entry.id)}/decision`, { decision: DECISION_DECLINED });
-      if (!answer.ok) first ??= answer;
-    }
-    return first ?? success(undefined);
-  }
-
   /** Removes the stored links of the invites that the gateway holds no more. Only the names that were listed before the answer of the gateway are pruned. */
   async function pruneInvites(names: string[], entries: InviteEntry[]): Promise<Outcome<void>> {
     const known = new Set(entries.map((entry) => entry.id));
@@ -651,9 +649,8 @@ export function openConversations(
       // of that request decides, and the link stays until then.
       const now = posts.get(link.id) ?? { begun: 0, ended: 0 };
       if (before.ended < before.begun || now.begun !== before.begun) return success(undefined);
-      // No request is under way: the acceptance never arrived. The stored link is sent again, and the link of a
-      // blocked account is removed in the turn of its block.
-      return send(link, success(undefined));
+      // No request is under way: the acceptance never arrived. The stored link is sent again.
+      return send(link);
     }
     const value = json(answer.value);
     if (!value.ok) return value;
@@ -675,7 +672,7 @@ export function openConversations(
     return unknown(MESSAGES.bad_answer);
   }
 
-  /** One run of `refresh`: the stored redemptions, then the waiting redemptions of blocked accounts. */
+  /** One run of `refresh`: the stored redemptions, then the invites of this account. */
   async function runRefresh(): Promise<Refreshed> {
     if (closed) {
       const fault = unknown(MESSAGES.closed);
@@ -701,8 +698,6 @@ export function openConversations(
     if (!names.ok) return { first: first ?? names, held };
     const listed = await ownInvites();
     if (!listed.ok) return { first: first ?? listed, held };
-    const declined = await declineBlocked(listed.value);
-    if (!declined.ok) first ??= declined;
     const pruned = await pruneInvites(names.value, listed.value);
     if (!pruned.ok) first ??= pruned;
     return { first, held };
@@ -744,58 +739,52 @@ export function openConversations(
   /**
    * Removes the link of a redemption whose answer names another account than the link, and gives the failure `link`.
    *
-   * The account of a link is a claim: the gateway names the creator of the invite. A blocked creator keeps no
-   * grant that the redemption gave it, whatever the link claimed.
+   * The account of a link is a claim: the gateway names the creator of the invite. A blocked creator that is no
+   * accepted contact keeps no grant that the redemption gave it, whatever the link claimed. An accepted contact
+   * keeps its grant, whatever a link claims.
    */
   async function refuseLink(link: InviteLink, named: string | null): Promise<Outcome<void>> {
     const removed = await forget(link);
     if (!removed.ok) return removed;
     if (named === null || named === link.account || !(await blocked(named))) return failure("link", MESSAGES.link);
+    const accepted = await isAccepted(named);
+    if (!accepted.ok) return accepted;
+    if (accepted.value) return failure("link", MESSAGES.link);
     const revoked = await revoke(named);
     return revoked.ok ? failure("link", MESSAGES.link) : revoked;
   }
 
   /**
-   * Sends the acceptance of a link to the gateway, in the turn of the block of the account of the link.
-   *
-   * The block of that account is looked at in its turn, right before the request leaves: a block that holds the
-   * turn first makes the link be removed without a request, and a block that waits for the turn removes the
-   * grant that the request set. `refused` is the result for a link that is removed this way.
+   * Sends the acceptance of a link to the gateway.
    *
    * A link that the gateway refuses is removed. A link whose answer is not known stays: a later refresh reads its
    * redemption or sends it again.
    */
-  function send(link: InviteLink, refused: Outcome<void>): Promise<Outcome<void>> {
-    return onBlockTurn(link.account, async () => {
-      if (await blocked(link.account)) {
-        const removed = await forget(link);
-        return removed.ok ? refused : removed;
-      }
-      const count = posts.get(link.id) ?? { begun: 0, ended: 0 };
-      count.begun += 1;
-      posts.set(link.id, count);
-      let answer: Outcome<string>;
-      try {
-        answer = await request("POST", `/v1/invites/${encodeURIComponent(link.id)}/redemption`, {
-          key: await redemptionKey(link),
-          acceptance: await sealAcceptance(link, identity),
-        });
-      } catch {
-        return unknown(MESSAGES.fault);
-      } finally {
-        count.ended += 1;
-      }
-      if (answer.ok) return redeemed(link, answer.value);
-      // A link whose key is wrong or whose invite is gone is of no use. An invite that is used may be the
-      // redemption of this account whose answer was lost.
-      if (answer.kind !== "failure") return answer;
-      if (answer.reason === "conflict") return settleUsed(link, answer);
-      if (answer.reason === "refused" || answer.reason === "not_found" || answer.reason === "bad_request") {
-        const removed = await forget(link);
-        return removed.ok ? answer : removed;
-      }
-      return answer;
-    });
+  async function send(link: InviteLink): Promise<Outcome<void>> {
+    const count = posts.get(link.id) ?? { begun: 0, ended: 0 };
+    count.begun += 1;
+    posts.set(link.id, count);
+    let answer: Outcome<string>;
+    try {
+      answer = await request("POST", `/v1/invites/${encodeURIComponent(link.id)}/redemption`, {
+        key: await redemptionKey(link),
+        acceptance: await sealAcceptance(link, identity),
+      });
+    } catch {
+      return unknown(MESSAGES.fault);
+    } finally {
+      count.ended += 1;
+    }
+    if (answer.ok) return redeemed(link, answer.value);
+    // A link whose key is wrong or whose invite is gone is of no use. An invite that is used may be the
+    // redemption of this account whose answer was lost.
+    if (answer.kind !== "failure") return answer;
+    if (answer.reason === "conflict") return settleUsed(link, answer);
+    if (answer.reason === "refused" || answer.reason === "not_found" || answer.reason === "bad_request") {
+      const removed = await forget(link);
+      return removed.ok ? answer : removed;
+    }
+    return answer;
   }
 
   /** The answer to a redemption whose invite the gateway holds as used: it is this account's when the gateway gives its redemption. */
@@ -1252,9 +1241,15 @@ export function openConversations(
     return answer.ok ? success(undefined) : answer;
   }
 
-  /** Sets at the gateway the grant that lets an account write to this account. */
-  async function grant(account: string): Promise<Outcome<void>> {
-    const answer = await request("PUT", `/v1/accounts/${encodeURIComponent(me)}/grants/${encodeURIComponent(account)}`);
+  /** Sets at the gateway the block that stops the push notifications for the events of an account. */
+  async function storeBlock(account: string): Promise<Outcome<void>> {
+    const answer = await request("PUT", `/v1/accounts/${encodeURIComponent(me)}/blocks/${encodeURIComponent(account)}`);
+    return answer.ok ? success(undefined) : answer;
+  }
+
+  /** Removes at the gateway the block of an account. */
+  async function removeBlock(account: string): Promise<Outcome<void>> {
+    const answer = await request("DELETE", `/v1/accounts/${encodeURIComponent(me)}/blocks/${encodeURIComponent(account)}`);
     return answer.ok ? success(undefined) : answer;
   }
 
@@ -1271,18 +1266,18 @@ export function openConversations(
     return result;
   }
 
-  /** Removes the grant of each blocked account again. */
-  async function revokeBlocked(): Promise<void> {
+  /** Sets at the gateway each block that is marked, so that a request without success is made again. */
+  async function storeBlocks(): Promise<void> {
     if (closed) return;
     const names = await store.list(BLOCK_PREFIX);
     if (!names.ok) return;
     for (const name of names.value) {
       if (closed) return;
       const account = name.slice(BLOCK_PREFIX.length);
-      // The block is looked at in the turn of the account: an account that was unblocked after the list keeps its grant.
+      // The mark is looked at in the turn of the account: an account that was unblocked after the list gets no block.
       await onBlockTurn(account, async () => {
         if (!(await blocked(account))) return success(undefined);
-        return revoke(account);
+        return storeBlock(account);
       });
     }
   }
@@ -1301,11 +1296,9 @@ export function openConversations(
 
       const add: string[] = [];
       for (const addition of read.additions) {
-        // An account outside the conversation is no member, a member is no pending member, and a blocked
-        // account gets no sign: its device stays out.
+        // An account outside the conversation is no member, and a member is no pending member.
         if (addition.account === me || !entry.accounts.includes(addition.account)) continue;
         if (state.leaves.includes(addition.deviceId) || add.includes(addition.account)) continue;
-        if (await blocked(addition.account)) continue;
         add.push(addition.account);
       }
       if (add.length === 0) return;
@@ -1337,7 +1330,6 @@ export function openConversations(
       const others = accounts.filter((account) => account !== me);
       const other = others[0];
       if (accounts.length !== 2 || others.length !== 1 || other === undefined) return false;
-      if (await blocked(other)) return false;
       const accepted = await isAccepted(other);
       return accepted.ok && accepted.value;
     },
@@ -1366,13 +1358,21 @@ export function openConversations(
       if (origin === null) return failure("origin", MESSAGES.origin);
       if (link.origin !== origin) return failure("link", MESSAGES.link);
       // A redemption gives the creator of the invite a grant to write to this account: the link of a blocked
-      // account is refused before it is stored, and the block is looked at again in the turn of the request.
+      // account is refused before it is stored.
       if (await blocked(link.account)) return failure("blocked", MESSAGES.blocked);
       if (closed) return unknown(MESSAGES.closed);
 
       const stored = await store.write(`${REDEMPTION_PREFIX}${link.id}`, text);
       if (!stored.ok) return stored;
-      return send(link, failure("blocked", MESSAGES.blocked));
+      // The block is looked at again in the turn of the account, right before the request leaves: a block that
+      // holds the turn first makes the link be removed without a request.
+      return onBlockTurn(link.account, async () => {
+        if (await blocked(link.account)) {
+          const removed = await forget(link);
+          return removed.ok ? failure("blocked", MESSAGES.blocked) : removed;
+        }
+        return send(link);
+      });
     },
 
     refresh,
@@ -1381,13 +1381,10 @@ export function openConversations(
       if (closed) return unknown(MESSAGES.closed);
       const listed = await ownInvites();
       if (!listed.ok) return listed;
-      // A redemption of a blocked account is declined and is no message request. A decline that fails is
-      // tried again at the next call.
-      await declineBlocked(listed.value);
-
       const found: MessageRequest[] = [];
       for (const entry of listed.value) {
         if (entry.state !== WAITING || entry.redeemer === null || entry.acceptance === null) continue;
+        // The redemption of a blocked account waits at the gateway: it is no message request.
         if (await blocked(entry.redeemer)) continue;
         const link = await storedLink(INVITE_PREFIX, entry.id);
         if (!link.ok) return link;
@@ -1467,17 +1464,8 @@ export function openConversations(
       return onBlockTurn(account, async () => {
         const stored = await store.write(`${BLOCK_PREFIX}${account}`, MARK);
         if (!stored.ok) return stored;
-        // The stored links of the account go: a refresh must not send a redemption again that would give the
-        // blocked account a grant at the gateway.
-        const links = await storedLinks(REDEMPTION_PREFIX);
-        if (!links.ok) return links;
-        for (const link of links.value) {
-          if (link.account !== account) continue;
-          const removed = await forget(link);
-          if (!removed.ok) return removed;
-        }
-        // No frame goes to a group: the blocked account gets no sign of the block.
-        return revoke(account);
+        // No grant is removed and no frame goes to a group: the blocked account gets no sign of the block.
+        return storeBlock(account);
       });
     },
 
@@ -1487,18 +1475,15 @@ export function openConversations(
       return onBlockTurn(account, async () => {
         const marked = await store.read(`${BLOCK_PREFIX}${account}`);
         if (!marked.ok) return marked;
-        // An account that is not blocked keeps its grants as they are.
+        // An account that is not blocked is left as it is.
         if (marked.value === null) return success(undefined);
-        const accepted = await isAccepted(account);
-        if (!accepted.ok) return accepted;
-        // The grant comes first: an accepted contact may write again as soon as the block is gone. A grant that
-        // fails keeps the block, and the next connection removes the grant again.
-        if (accepted.value) {
-          const granted = await grant(account);
-          if (!granted.ok) return granted;
-        }
-        const removed = await store.remove(`${BLOCK_PREFIX}${account}`);
-        return removed.ok ? success(undefined) : removed;
+        // The block at the gateway goes first: no push notification of the account reaches the application as
+        // soon as the block is gone. A request that gives no success keeps the mark, and the next connection
+        // sets the block at the gateway again.
+        const removed = await removeBlock(account);
+        if (!removed.ok) return removed;
+        const unmarked = await store.remove(`${BLOCK_PREFIX}${account}`);
+        return unmarked.ok ? success(undefined) : unmarked;
       });
     },
 
@@ -1529,9 +1514,9 @@ export function openConversations(
     void (async () => {
       try {
         await refresh();
-        await revokeBlocked();
+        await storeBlocks();
       } catch {
-        // The next connection reads the redemptions and removes the grants again.
+        // The next connection reads the redemptions and sets the blocks again.
       }
     })();
     return Promise.resolve();

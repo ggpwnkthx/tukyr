@@ -93,8 +93,7 @@
  *
  * - a welcome that `join` refuses: the inbox sends `commit_invalid` before
  *   the receipt, and stores nothing;
- * - a welcome whose `admit` gives `false`: the receipt only, and no sign for
- *   a blocked person;
+ * - a welcome whose `admit` gives `false`: the receipt only;
  * - a welcome whose state names another group than the event, and a welcome
  *   for a group whose entry has a state: the entry stays as it is;
  * - a message whose sender the `EventRule` refuses: the state, the number and
