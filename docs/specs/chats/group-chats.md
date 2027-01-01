@@ -150,7 +150,7 @@ The welcome message carries the hash of the tree, thus the gateway cannot replac
 - **CHT-31** The client library must take an account as left only from encrypted content of that account.
 - **CHT-32** The client library must put the chat state into the encrypted part of each welcome message of a chat.
 - **CHT-33** When an account of a chat replaces its device, the client library of an admin must replace its leaf.
-- **CHT-35** If a device cannot process a commit of a chat, its client library must join again with a new welcome message.
+- **CHT-35** If a device cannot process a commit of a chat, its client library must join again with a new welcome.
 
 ## 6. Verification
 
