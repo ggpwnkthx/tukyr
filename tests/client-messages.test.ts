@@ -497,6 +497,8 @@ test("LIB-3: an event without a receipt holds back the later events of its group
   a2.raw.failWrite(isGroupKey, "before");
   expect((await a1.outbox.send(group, h.text("first"))).ok).toBe(true);
   await waitFor(() => a2.raw.stops() === 1, "the refused write of the second client");
+  // The storage fails again at the next attempt, which the event 4 starts: the event 3 stays held back.
+  a2.raw.failWrite(isGroupKey, "before");
 
   // The event 4 arrives: it is not processed and gets no receipt.
   expect((await a1.outbox.send(group, h.text("second"))).ok).toBe(true);

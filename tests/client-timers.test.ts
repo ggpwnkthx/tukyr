@@ -61,6 +61,8 @@ interface Timed extends Client {
   deleted: string[];
   /** Makes the storage stop for good at the next write or removal whose name matches. */
   stopAt(match: (key: string) => boolean, mode: "before" | "after"): void;
+  /** Makes the storage refuse the next write of a name, and work again at the write after it. */
+  refuseWrite(key: string): void;
 }
 
 const running: Harness[] = [];
@@ -80,6 +82,7 @@ async function timed(h: Harness, account: string, deviceId: string): Promise<Tim
   let armed: { match: (key: string) => boolean; mode: "before" | "after" } | null = null;
   let stopped = false;
   let open = false;
+  const refused = new Set<string>();
 
   /** The storage of a run, which stops for good at the write or the removal that is armed. */
   function storage(source: FaultStore): FaultStore {
@@ -87,6 +90,7 @@ async function timed(h: Harness, account: string, deviceId: string): Promise<Tim
       ...source,
       async write(key: string, bytes: Uint8Array): Promise<void> {
         if (stopped) throw new Error("The storage stopped.");
+        if (refused.delete(key)) throw new Error("The storage refused the write.");
         if (armed !== null && armed.mode === "before" && armed.match(key)) {
           stopped = true;
           armed = null;
@@ -122,11 +126,16 @@ async function timed(h: Harness, account: string, deviceId: string): Promise<Tim
       armed = { match, mode };
     },
 
+    refuseWrite(key: string): void {
+      refused.add(key);
+    },
+
     stop(): void {
       if (!open) return;
       open = false;
-      // The application closes its client: the timers end with it.
+      // The application closes its client: the timers and the inbox end with it.
       client.timers.close();
+      client.inbox.close();
       client.connection.close();
     },
 
@@ -136,6 +145,7 @@ async function timed(h: Harness, account: string, deviceId: string): Promise<Tim
       raw = await copyOf(raw);
       stopped = false;
       armed = null;
+      refused.clear();
 
       const store = openSealedStore(storage(raw), base.key);
       const identity = value(await loadIdentity(store, account, deviceId));
@@ -157,6 +167,7 @@ async function timed(h: Harness, account: string, deviceId: string): Promise<Tim
         engine,
         groups,
         store,
+        h.clock,
         (event) => {
           events.push(event);
         },
@@ -202,6 +213,15 @@ async function copiesOf(client: Timed, text: string): Promise<string[]> {
     if (stored.ok && stored.value !== null && stored.value.includes(text)) found.push(name);
   }
   return found;
+}
+
+/** The state of the record of the outbox of a message, or `null` when the storage holds no record. */
+async function stateOf(client: Timed, messageId: string): Promise<string | null> {
+  const stored = value(await client.store.read(`outgoing/${messageId}`));
+  if (stored === null) return null;
+  const record: unknown = JSON.parse(stored);
+  if (typeof record !== "object" || record === null || !("state" in record) || typeof record.state !== "string") return null;
+  return record.state;
 }
 
 /** A content of the kind `text` with a new identifier and a timer. */
@@ -630,4 +650,53 @@ test("LIB-34: a timer record that cannot be read goes with its message", async (
   await waitFor(() => a1.deleted.length === 3, "the sweep of the timer of the runtime");
   expect(a1.deleted).toEqual([damagedId, otherId, thirdId]);
   expect(await copiesOf(a1, "third")).toEqual([]);
+});
+
+test("LIB-30: no record sent without the end time of its message", async () => {
+  const h = await startHarness();
+  running.push(h);
+  h.clock.advance(100 - h.clock.now());
+  const a1 = await timed(h, "a1", "d1");
+  const a2 = await timed(h, "a2", "d2");
+  const group = await h.conversation(a1, a2);
+
+  // The own event of the message stays away from the inbox, so that the message stays in `outgoing`.
+  const content = timedText(h, "never stored", 60);
+  const messageId = `${group}/a1/${content.id}`;
+  a1.connection.keepEvent(3);
+
+  // The storage refuses the write of the end time at the acceptance, and then the write of the mark that takes its place. It works again for the record `sent` of the outbox.
+  a1.refuseWrite(`timer/${messageId}`);
+  a1.refuseWrite(`timer-pending/${messageId}`);
+  expect(await a1.outbox.send(group, content)).toEqual({
+    kind: "unknown",
+    ok: false,
+    cause: "The end time of the message could not be stored.",
+  });
+
+  // The outbox got no success: its record is `sending`, the message is still in `outgoing`, and no end time and no mark are stored.
+  expect(await stateOf(a1, messageId)).toBe("sending");
+  expect((await entryOf(a1, group))?.outgoing.map((item) => item.messageId)).toEqual([messageId]);
+  expect(a1.raw.keys()).not.toContain(`timer/${messageId}`);
+  expect(a1.raw.keys()).not.toContain(`timer-pending/${messageId}`);
+  expect(await copiesOf(a1, "never stored")).toEqual([`group/${group}`]);
+  expect(a1.deleted).toEqual([]);
+
+  // The next connection sends the message again 20 seconds later: the gateway gives the same acceptance, the timer starts at that moment, and the record is `sent`.
+  a1.stop();
+  h.clock.advance(20);
+  await a1.start();
+  await waitFor(() => a1.connection.count("publish") === 1, "the second attempt of the message");
+  await waitFor(() => a1.raw.keys().includes(`timer/${messageId}`), "the end time of the message");
+  expect(value(await a1.store.read(`timer/${messageId}`))).toBe('{"endsAt":180}');
+  expect(await stateOf(a1, messageId)).toBe("sent");
+  expect(a1.raw.keys()).not.toContain(`timer-pending/${messageId}`);
+
+  // The second client gets the text one time, and the timer of the sender deletes it.
+  await waitFor(() => textsOf(a2.events).length === 1, "the message of the second client");
+  expect(textsOf(a2.events)).toEqual(["never stored"]);
+  h.clock.advance(60);
+  expect(await a1.timers.sweep()).toEqual(success([messageId]));
+  expect(await copiesOf(a1, "never stored")).toEqual([]);
+  expect(a1.deleted).toEqual([messageId]);
 });

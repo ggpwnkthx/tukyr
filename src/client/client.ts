@@ -24,13 +24,41 @@
  *    `undelivered` goes to the application;
  * 5. the session.
  *
- * The function gives the client when the gateway accepted the first session,
- * so that the first `send` of the application meets an open session. A
- * session that does not open within 30 seconds of the clock gives
+ * The first start of a device, which is the start of a device that the
+ * gateway never registered, gives the client when the gateway accepted the
+ * first session, so that the first `send` of the application meets an open
+ * session. A session that does not open within 30 seconds of the clock gives
  * `unknown("The session did not open.")`.
  *
  * A step that gives no success closes every part that is open and gives the
  * result of that step.
+ *
+ * ## The start of a device that was registered before
+ *
+ * The encrypted storage holds a mark for each account and device whose
+ * registration at the gateway succeeded: `registered/<account>/<deviceId>`.
+ * A start that finds the mark does not wait for the gateway: it gives the
+ * client when the first sweep is over, and the two things that the first
+ * start waits for go on in the background.
+ *
+ * - The registration of the device runs again, so that a new push destination
+ *   reaches the gateway. An answer that is not known and a limit of the
+ *   gateway are tried again with the delays of the session: 1 second, then
+ *   twice as long after each further attempt, up to 60 seconds. The
+ *   registration is over when it succeeded or when the gateway refused it
+ *   for good. A refusal for good is told to the application with an event of
+ *   the kind `registration_refused`, which names no account, no device and
+ *   no answer of the gateway, and the registration is not tried again.
+ * - The session connects again after each fault with its own delays. A close
+ *   with code 4403 ends it for good only after the registration is over,
+ *   because a gateway that holds no device yet closes the session of a
+ *   device that is being registered with that code.
+ *
+ * A `send` at such a start meets no open session: the text of a conversation
+ * that exists is stored and `unknown("The session is not open.")` is given,
+ * and the text goes out with the first session. A mark that cannot be stored
+ * changes nothing but the next start, which registers the device as the
+ * first start does.
  *
  * ## The timer of a text
  *
@@ -45,10 +73,12 @@
  *
  * ## The end
  *
- * `close` ends the timers and closes the connection: no timer of the runtime
- * runs any more and the socket is closed. The library tells the application
- * about a message that the timers deleted with an event of the kind `deleted`
- * through `emit`, which names the group and the message.
+ * `close` ends the timers and the inbox, ends the registration that runs in
+ * the background and closes the connection: their timers of the runtime run
+ * no more and the socket is closed. No event reaches `emit` after `close`.
+ * The library tells the application about a message that the timers deleted
+ * with an event of the kind `deleted` through `emit`, which names the group
+ * and the message.
  *
  * This module is the only module of the library that an application imports:
  * it gives the types of its signatures back, so that an application names
@@ -61,11 +91,12 @@
 
 import type { Clock } from "../clock.ts";
 import { success, unknown, type Outcome } from "../result.ts";
-import { openConnection, type Connection } from "./connection.ts";
+import { openConnection, retryDelay, type Connection } from "./connection.ts";
 import { openContactBook, type ContactBook } from "./contacts.ts";
 import type { Content } from "./content.ts";
 import { openConversations, type Conversations, type Invitations } from "./conversations.ts";
 import { openGroupBook, type GroupEntry } from "./groups.ts";
+import type { Identity } from "./identity.ts";
 import { loadIdentity } from "./identity.ts";
 import { openInbox, type ClientEvent } from "./inbox.ts";
 import { openGroupEngine } from "./mls.ts";
@@ -97,7 +128,7 @@ export interface Client {
   timers: Timers;
   /** The contacts of the device. */
   contacts: ContactBook;
-  /** Ends the timers and closes the session. */
+  /** Ends the timers and the inbox, ends the registration that runs in the background and closes the session. */
   close(): void;
 }
 
@@ -110,6 +141,18 @@ const TIMER = "timer";
 /** The kind of the event that tells the application that the timers deleted a message. */
 const DELETED = "deleted";
 
+/** The kind of the event that tells the application that the gateway refused the registration of the device for good. */
+const REFUSED = "registration_refused";
+
+/** The prefix of the name under which the encrypted storage holds the mark of a device that the gateway registered. */
+const REGISTERED_PREFIX = "registered/";
+
+/** The value of the mark of a device that the gateway registered. */
+const MARK = "1";
+
+/** The reason of a refusal of the gateway that passes: the registration is tried again after the delay. */
+const RATE_LIMITED = "rate_limited";
+
 /** The seconds of the clock within which the first session must be open. */
 const SESSION_SECONDS = 30;
 
@@ -117,28 +160,32 @@ const SESSION_SECONDS = 30;
 const TICK_MILLISECONDS = 100;
 
 const MESSAGES = {
-  closed: "The session closed before the answer.",
   no_session: "The session did not open.",
+  not_open: "The session is not open.",
 } as const;
-
-/** A frame that a part gave to the connection before the session existed. */
-interface WaitingFrame {
-  frame: object;
-  resolve(outcome: Outcome<object>): void;
-}
 
 /** The connection over which the parts of a client are built before the session exists. */
 interface PendingConnection extends Connection {
-  /** Gives the connection of the session to the parts: it registers their handlers and sends the frames that they gave it. */
+  /** Gives the connection of the session to the parts: it registers their handlers. */
   attach(connection: Connection): void;
+}
+
+/** The registration of a device that the gateway registered before, which runs in the background. */
+interface Registration {
+  /** Whether the registration is over: it succeeded, or the gateway refused it for good. */
+  settled(): boolean;
+  /** Ends the registration: no attempt leaves after it. */
+  stop(): void;
 }
 
 /**
  * Starts the client library of one device of one account.
  *
- * The steps are those of the header of this module. The client is given when
- * the gateway accepted the first session; a step that gives no success closes
- * every part that is open and gives the result of that step.
+ * The steps are those of the header of this module. The first start of a
+ * device gives the client when the gateway accepted the first session, and
+ * the start of a device that was registered before gives it when the first
+ * sweep is over. A step that gives no success closes every part that is open
+ * and gives the result of that step.
  */
 export async function createClient(options: {
   source: TokenSource;
@@ -150,7 +197,12 @@ export async function createClient(options: {
   clock: Clock;
   emit: (event: ClientEvent) => void;
 }): Promise<Outcome<Client>> {
-  const { source, account, deviceId, push, clock, emit } = options;
+  const { source, account, deviceId, push, clock } = options;
+  let closed = false;
+  // Nothing reaches the application after `close`.
+  const emit = (event: ClientEvent): void => {
+    if (!closed) options.emit(event);
+  };
 
   const store = openSealedStore(options.store, options.storageKey);
   const loaded = await loadIdentity(store, account, deviceId);
@@ -158,13 +210,21 @@ export async function createClient(options: {
   const identity = loaded.value;
   const contacts = openContactBook(store);
   const tokens = openConnectionTokens(source, identity, clock);
-  const registered = await ensureDevice(source, identity, push, clock);
-  if (!registered.ok) return registered;
+
+  const marked = await store.read(registeredKey(account, deviceId));
+  if (!marked.ok) return marked;
+  const known = marked.value === MARK;
+  if (!known) {
+    const registered = await ensureDevice(source, identity, push, clock);
+    if (!registered.ok) return registered;
+    // A mark that cannot be stored costs the next start its start without the network, and nothing else.
+    await store.write(registeredKey(account, deviceId), MARK);
+  }
 
   const engine = openGroupEngine(identity, contacts, store);
   const groups = openGroupBook(store);
   const pending = pendingConnection();
-  const inbox = openInbox(pending, identity, engine, groups, store, emit);
+  const inbox = openInbox(pending, identity, engine, groups, store, clock, emit);
   const outbox = openOutbox(pending, tokens, identity, engine, groups, contacts, store, clock);
   const conversations = openConversations(pending, tokens, identity, engine, groups, contacts, inbox, outbox, store);
   const timers = openTimers(outbox, groups, store, clock, (messageId: string) => {
@@ -172,11 +232,13 @@ export async function createClient(options: {
   });
 
   let connection: Connection = pending;
-  let closed = false;
+  let registration: Registration | null = null;
   const close = (): void => {
     if (closed) return;
     closed = true;
+    registration?.stop();
     timers.close();
+    inbox.close();
     connection.close();
   };
 
@@ -187,14 +249,22 @@ export async function createClient(options: {
     return swept;
   }
 
-  connection = openConnection(tokens, identity, clock, (url: string) => new WebSocket(url));
-  // The handler of the first session is registered before the handlers of the parts: it waits for none of them.
-  const opened = firstSession(connection, clock);
-  pending.attach(connection);
-  const session = await opened;
-  if (!session.ok) {
-    close();
-    return session;
+  if (known) {
+    // The device was registered before: the registration and the session go on in the background.
+    const again = registerAgain(source, identity, push, clock, emit);
+    registration = again;
+    connection = openConnection(tokens, identity, clock, (url: string) => new WebSocket(url), () => again.settled());
+    pending.attach(connection);
+  } else {
+    connection = openConnection(tokens, identity, clock, (url: string) => new WebSocket(url));
+    // The handler of the first session is registered before the handlers of the parts: it waits for none of them.
+    const opened = firstSession(connection, clock);
+    pending.attach(connection);
+    const session = await opened;
+    if (!session.ok) {
+      close();
+      return session;
+    }
   }
 
   const client: Client = {
@@ -246,6 +316,74 @@ function timerOf(entry: GroupEntry | null): number | null {
   return entry.timer;
 }
 
+/** The name under which the encrypted storage holds the mark of a device that the gateway registered. */
+function registeredKey(account: string, deviceId: string): string {
+  return `${REGISTERED_PREFIX}${encodeURIComponent(account)}/${encodeURIComponent(deviceId)}`;
+}
+
+/**
+ * Registers a device again that the gateway registered before, in the background.
+ *
+ * The first attempt leaves at once. An answer that is not known and a limit of
+ * the gateway are tried again with the delays of the session. The registration
+ * is over when it succeeded, or when the gateway refused it for good: the
+ * application is told with an event of the kind `registration_refused`.
+ */
+function registerAgain(
+  source: TokenSource,
+  identity: Identity,
+  push: PushDestination | null,
+  clock: Clock,
+  emit: (event: ClientEvent) => void,
+): Registration {
+  let over = false;
+  let running = false;
+  let failures = 0;
+  let nextAt = 0;
+  const timer = setInterval(tick, TICK_MILLISECONDS);
+
+  function finish(): void {
+    over = true;
+    clearInterval(timer);
+  }
+
+  function wait(): void {
+    failures += 1;
+    nextAt = clock.now() + retryDelay(failures);
+  }
+
+  function tick(): void {
+    if (over || running || clock.now() < nextAt) return;
+    running = true;
+    void ensureDevice(source, identity, push, clock).then(
+      (outcome) => {
+        running = false;
+        if (over) return;
+        if (outcome.ok) {
+          finish();
+          return;
+        }
+        if (outcome.kind === "failure" && outcome.reason !== RATE_LIMITED) {
+          finish();
+          emit({ kind: REFUSED, groupId: "", messageId: null, sender: null, content: null, missing: 0 });
+          return;
+        }
+        wait();
+      },
+      () => {
+        running = false;
+        if (!over) wait();
+      },
+    );
+  }
+
+  tick();
+  return {
+    settled: () => over,
+    stop: finish,
+  };
+}
+
 /** The event that tells the application that the timers deleted a message. */
 function deletedEvent(messageId: string): ClientEvent {
   const slash = messageId.indexOf("/");
@@ -289,18 +427,18 @@ function firstSession(connection: Connection, clock: Clock): Promise<Outcome<voi
 }
 
 /**
- * A connection that keeps what the parts register and give it until the
- * connection of the session exists.
+ * A connection that keeps what the parts register until the connection of the
+ * session exists.
  *
  * The handlers of the frames and of an open session are registered on the
  * connection of the session when it exists, before its first frame can
- * arrive. A frame that a part gave before that time is sent then, and its
- * answer goes to that part.
+ * arrive. A frame that a part sends before that time, or after `close`, meets
+ * no session: it gets `unknown("The session is not open.")` at once, as a
+ * frame that is sent while no session is open.
  */
 function pendingConnection(): PendingConnection {
   const handlers = new Map<string, (frame: object) => Promise<void>>();
   const openHandlers: (() => Promise<void>)[] = [];
-  const waiting: WaitingFrame[] = [];
   let connection: Connection | null = null;
   let closed = false;
 
@@ -314,26 +452,19 @@ function pendingConnection(): PendingConnection {
     },
 
     send(frame: object): Promise<Outcome<object>> {
-      if (closed) return Promise.resolve(unknown(MESSAGES.closed));
-      if (connection !== null) return connection.send(frame);
-      return new Promise((resolve) => {
-        waiting.push({ frame, resolve });
-      });
+      if (closed || connection === null) return Promise.resolve(unknown(MESSAGES.not_open));
+      return connection.send(frame);
     },
 
     attach(real: Connection): void {
       connection = real;
       for (const [type, handler] of handlers) real.onFrame(type, handler);
       for (const handler of openHandlers) real.onOpen(handler);
-      for (const item of waiting.splice(0)) {
-        real.send(item.frame).then(item.resolve, () => item.resolve(unknown(MESSAGES.closed)));
-      }
     },
 
     close(): void {
       closed = true;
       connection?.close();
-      for (const item of waiting.splice(0)) item.resolve(unknown(MESSAGES.closed));
     },
   };
 }

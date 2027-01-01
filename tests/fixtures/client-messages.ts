@@ -756,6 +756,7 @@ export async function startHarness(overrides: Record<string, string | undefined>
         openGroupEngine(identity, openContactBook(store), store),
         openGroupBook(store),
         store,
+        clock,
         () => undefined,
       ),
       outbox: openOutbox(
@@ -774,6 +775,7 @@ export async function startHarness(overrides: Record<string, string | undefined>
 
       stop(): void {
         client.connection.close();
+        client.inbox.close();
       },
 
       async start(run: ClientOptions = {}): Promise<void> {
@@ -793,6 +795,7 @@ export async function startHarness(overrides: Record<string, string | undefined>
           engine,
           groups,
           store,
+          clock,
           run.inbox === false
             ? () => undefined
             : (event) => {

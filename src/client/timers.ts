@@ -31,6 +31,15 @@
  * end time is no timer: the outbox sends the message again after the next
  * connection and calls the handler again.
  *
+ * A record `sent` is written only when the end time of its message or the
+ * mark of its acceptance is stored. When the storage refuses both writes, the
+ * record `sent` is not written and the outbox gets
+ * `unknown("The end time of the message could not be stored.")`: it keeps the
+ * message `sending`, sends it again after the next connection, and the
+ * gateway gives the same acceptance again, which calls the handler again. A
+ * message that the outbox marked `sent` would never get its end time, and its
+ * text would stay on the device for ever.
+ *
  * A second start of the timer of one message changes nothing: the first end
  * time that is stored stays.
  *
@@ -165,6 +174,7 @@ const MESSAGES = {
   timer: "The timer is not valid.",
   closed: "The timers are closed.",
   fault: "The timers could not be swept.",
+  landing: "The end time of the message could not be stored.",
 } as const;
 
 /** The end time of a message. */
@@ -238,7 +248,7 @@ export function openTimers(
   /** The messages whose mark is stored, as far as this run knows. */
   const gone = new Set<string>();
   /** The operation that stores the end time of each acceptance, which the record `sent` of the outbox waits for. */
-  const landings = new Map<string, Promise<void>>();
+  const landings = new Map<string, Promise<Outcome<void>>>();
   /** Whether the next sweep is the sweep of the start. */
   let atStart = true;
   /** The sweeps and the looks at the marks, one after the other. */
@@ -372,41 +382,52 @@ export function openTimers(
     });
   }
 
-  /** Stores the time of an acceptance whose timer is not known, and then the end time of the message. */
-  function mark(messageId: string, at: number): Promise<void> {
+  /**
+   * Stores the time of an acceptance whose timer is not known, and then the end time of the message.
+   *
+   * The result is the result of the mark: the record `sent` of the outbox waits for it.
+   */
+  function mark(messageId: string, at: number): Promise<Outcome<void>> {
     // The write starts here, before the outbox writes its record `sent`, which waits for it.
     return store.write(pendingKey(messageId), JSON.stringify({ at })).then(
       (written) => {
         begun.delete(messageId);
-        if (!written.ok) return;
+        if (!written.ok) return written;
         void complete(messageId, at).then(
           (completed) => {
             if (completed.ok) arm();
           },
           () => undefined,
         );
+        return written;
       },
       () => {
         begun.delete(messageId);
+        return unknown(MESSAGES.landing);
       },
     );
   }
 
-  /** Stores the end time of a message that the gateway accepted. */
-  function start(messageId: string, at: number, seconds: number): Promise<void> {
+  /**
+   * Stores the end time of a message that the gateway accepted.
+   *
+   * The result is the result of the write of the end time, or of the mark that takes its place: the record `sent` of the outbox waits for it.
+   */
+  function start(messageId: string, at: number, seconds: number): Promise<Outcome<void>> {
     // The write starts here, before the outbox writes its record `sent`, which waits for it.
     return store.write(timerKey(messageId), JSON.stringify({ endsAt: at + seconds })).then(
       async (written) => {
         begun.delete(messageId);
         if (written.ok) {
           arm();
-          return;
+          return written;
         }
         // The end time is not stored: the time of the acceptance is, and the next sweep stores the end time.
-        await store.write(pendingKey(messageId), JSON.stringify({ at }));
+        return store.write(pendingKey(messageId), JSON.stringify({ at }));
       },
       () => {
         begun.delete(messageId);
+        return unknown(MESSAGES.landing);
       },
     );
   }
@@ -538,12 +559,13 @@ export function openTimers(
     void enqueue(reconcile).catch(() => undefined);
   });
 
-  // Two writes that start one after the other are encrypted at the same moment and can land in the other order: a record `sent` waits for the end time of its message.
+  // Two writes that start one after the other are encrypted at the same moment and can land in the other order: a record `sent` waits for the end time of its message, and it is not written at all when that end time could not be stored.
   const write = store.write.bind(store);
   store.write = (key: string, value: string): Promise<Outcome<void>> => {
     const messageId = key.startsWith(outgoingKey("")) ? sentMessage(key, value) : null;
     const landing = messageId === null ? undefined : landings.get(messageId);
-    return landing === undefined ? write(key, value) : landing.then(() => write(key, value));
+    if (landing === undefined) return write(key, value);
+    return landing.then((landed) => (landed.ok ? write(key, value) : unknown(MESSAGES.landing)));
   };
 
   const send = outbox.send.bind(outbox);
@@ -572,16 +594,11 @@ export function openTimers(
       begun.delete(messageId);
       return;
     }
-    const landing = seconds === undefined ? mark(messageId, at) : start(messageId, at, seconds);
-    const settled = landing.then(
-      () => {
-        if (landings.get(messageId) === settled) landings.delete(messageId);
-      },
-      () => {
-        if (landings.get(messageId) === settled) landings.delete(messageId);
-      },
-    );
-    landings.set(messageId, settled);
+    const landing = (seconds === undefined ? mark(messageId, at) : start(messageId, at, seconds)).then((landed) => {
+      if (landings.get(messageId) === landing) landings.delete(messageId);
+      return landed;
+    });
+    landings.set(messageId, landing);
   });
 
   function sweep(): Promise<Outcome<string[]>> {

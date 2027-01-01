@@ -68,6 +68,23 @@
  * for it, until that number succeeded. This holds for a welcome whose
  * `prepare` gave no success as well.
  *
+ * A storage that fails for a moment would freeze the conversation of that
+ * event until the next start, and the gateway may drop the event in the
+ * meantime. The inbox therefore keeps the frame of the event in memory, one
+ * frame for each group, and processes it again
+ *
+ * - before the next event of its group,
+ * - when the connection opens again,
+ * - 5 seconds of the clock after its last attempt.
+ *
+ * A later event of the group is never kept: it gets no receipt, and the
+ * gateway sends it again after the next connection. A retry that succeeds
+ * releases the group at once; a retry that fails keeps the frame and waits
+ * for the next one. The frames are bounded: the inbox keeps the frames of 32
+ * groups at most. A group beyond that number is held by its number alone,
+ * like a group whose event was never kept, until the gateway sends its events
+ * again.
+ *
  * ## Events that end with a receipt and nothing else
  *
  * The gateway sends at most 32 events without a receipt, so an event that
@@ -159,11 +176,12 @@
  * from the number of its accounts, counted without repetition.
  *
  * The inbox holds no state of a group beside the entry of `GroupBook`, and it
- * keeps no event in memory. It uses only the text codec of a browser, it
- * writes nothing to a log, and no failure names a key, a token or a text of a
- * message.
+ * keeps in memory only the events that are held back, for a short time. It
+ * uses only the text codec of a browser, it writes nothing to a log, and no
+ * failure names a key, a token or a text of a message.
  */
 
+import type { Clock } from "../clock.ts";
 import { failure, success, unknown, type Failure, type Outcome, type Unknown } from "../result.ts";
 import type { Connection } from "./connection.ts";
 import { decodeContent, type Content } from "./content.ts";
@@ -218,6 +236,8 @@ export interface Inbox {
   onJoin(rule: JoinRule): void;
   /** Gives the inbox the rule that decides which messages reach the application. A later rule replaces an earlier one. */
   onEvent(rule: EventRule): void;
+  /** Ends the inbox: no event is processed any more, and no timer of the runtime runs. */
+  close(): void;
 }
 
 /** The type of the frames that the inbox handles. */
@@ -238,11 +258,21 @@ const UNDECRYPTABLE = "undecryptable";
 /** The kind of the content that changes the timer of a conversation. */
 const TIMER = "timer";
 
+/** The seconds of the clock after which an event that is held back is processed again. */
+const RETRY_SECONDS = 5;
+
+/** The largest number of groups whose event the inbox keeps in memory. */
+const MAX_HELD = 32;
+
+/** The milliseconds between two looks at the clock while an event is held back. */
+const TICK_MILLISECONDS = 100;
+
 const MESSAGES = {
   event: "The event frame is not valid.",
   held: "An earlier event of the group is not processed yet.",
   emit: "The application could not take the event.",
   fault: "The event could not be processed.",
+  closed: "The inbox is closed.",
 } as const;
 
 /** An `event` frame after its keys are read. */
@@ -270,6 +300,14 @@ type Action =
 /** An `event` frame as the inbox reads it. */
 type Read = { kind: "event"; event: EventFrame } | { kind: "malformed"; groupId: string | null; number: number | null };
 
+/** An event that ended without a receipt before its number was stored, which the inbox keeps in memory. */
+interface Kept {
+  /** The event. */
+  event: EventFrame;
+  /** The time of the last attempt to process it. */
+  at: number;
+}
+
 /** The entry that a change gives back, with what the inbox does next. */
 interface Change {
   entry: GroupEntry | null;
@@ -283,6 +321,10 @@ interface Change {
  * processes them one after the other. A call of `handle` runs after the calls
  * before it ended, so the events reach the application in the order of their
  * numbers. The application must not call `handle` from `emit`.
+ *
+ * An event that ends without a receipt before its number was stored is kept
+ * in memory and processed again before the next event of its group, when the
+ * connection opens and 5 seconds of the `clock` after its last attempt.
  */
 export function openInbox(
   connection: Connection,
@@ -290,14 +332,21 @@ export function openInbox(
   engine: GroupEngine & GroupCrypto,
   groups: GroupBook,
   store: SealedStore,
+  clock: Clock,
   emit: (event: ClientEvent) => void,
 ): Inbox {
   let joinRule: JoinRule | null = null;
   let eventRule: EventRule | null = null;
   let started = false;
+  let closed = false;
   let chain: Promise<unknown> = Promise.resolve();
   /** For each group, the number of the event that ended without a receipt before its number was stored. */
   const heldBack = new Map<string, number>();
+  /** For each group whose event is kept in memory, that event and the time of its last attempt. */
+  const kept = new Map<string, Kept>();
+  /** Whether a retry of the events that are due is waiting or running. */
+  let retrying = false;
+  let timer: ReturnType<typeof setInterval> | null = null;
 
   /** Whether a message of this sender may be stored and given to the application. */
   async function admits(sender: string | null): Promise<boolean> {
@@ -313,6 +362,7 @@ export function openInbox(
 
   /** Gives an event to the application. An application that throws gets no mark of delivery. */
   function deliver(event: ClientEvent): Outcome<void> {
+    if (closed) return unknown(MESSAGES.closed);
     try {
       emit(event);
     } catch {
@@ -350,6 +400,7 @@ export function openInbox(
         if (!dropped.ok) return dropped;
         continue;
       }
+      if (closed) return success(undefined);
       if (event.messageId !== null) {
         const stored = await store.read(messageKey(event.messageId));
         if (!stored.ok) return stored;
@@ -386,18 +437,69 @@ export function openInbox(
   /**
    * Ends an event whose processing gave a result that is not a success.
    *
-   * When the number of the event was not stored, no later event of its group is processed until this number succeeded.
+   * When the number of the event was not stored, no later event of its group is processed until this number succeeded: the event is held back, and it is kept in memory when the inbox has room for it.
    */
-  async function settle(groupId: string, number: number, outcome: Outcome<void>): Promise<Outcome<void>> {
+  async function settle(event: EventFrame, outcome: Outcome<void>): Promise<Outcome<void>> {
     if (outcome.ok) {
-      const held = heldBack.get(groupId);
-      if (held !== undefined && number >= held) heldBack.delete(groupId);
+      const number = heldBack.get(event.groupId);
+      if (number !== undefined && event.number >= number) release(event.groupId);
       return outcome;
     }
-    const found = await groups.read(groupId);
-    const stored = found.ok && found.value !== null && found.value.number >= number;
-    if (!stored) heldBack.set(groupId, number);
+    const found = await groups.read(event.groupId);
+    const stored = found.ok && found.value !== null && found.value.number >= event.number;
+    if (!stored) hold(event);
     return outcome;
+  }
+
+  /** Keeps an event whose number was not stored: no later event of its group is processed until it succeeded. */
+  function hold(event: EventFrame): void {
+    if (closed) return;
+    const number = heldBack.get(event.groupId);
+    // An earlier event of the group is held already, and it goes first.
+    if (number !== undefined && number < event.number) return;
+    heldBack.set(event.groupId, event.number);
+    // The frame of a group that is held already is the same event, and a group beyond the limit is held by its number alone.
+    if (kept.has(event.groupId) || kept.size < MAX_HELD) {
+      kept.set(event.groupId, { event, at: clock.now() });
+      timer ??= setInterval(tick, TICK_MILLISECONDS);
+    }
+  }
+
+  /** Releases a group whose held event succeeded. */
+  function release(groupId: string): void {
+    heldBack.delete(groupId);
+    kept.delete(groupId);
+    if (kept.size > 0 || timer === null) return;
+    clearInterval(timer);
+    timer = null;
+  }
+
+  /** Processes the event of a group again that is kept in memory. */
+  async function again(groupId: string): Promise<Outcome<void>> {
+    const event = kept.get(groupId);
+    if (event === undefined || closed) return success(undefined);
+    return settle(event.event, await run(event.event));
+  }
+
+  /** Processes each event again that was kept in memory, 5 seconds of the clock after its last attempt. */
+  function tick(): void {
+    if (closed || retrying) return;
+    const now = clock.now();
+    const due = [...kept].filter(([, event]) => now - event.at >= RETRY_SECONDS).map(([groupId]) => groupId);
+    if (due.length === 0) return;
+    retrying = true;
+    const next = chain
+      .then(async () => {
+        for (const groupId of due) {
+          if (closed) return;
+          await again(groupId);
+        }
+      })
+      .then(settled, settled)
+      .then(() => {
+        retrying = false;
+      });
+    chain = next;
   }
 
   /** Processes one frame, in the order of the frames that the inbox got. */
@@ -409,8 +511,12 @@ export function openInbox(
       return receipt(read.groupId, read.number);
     }
     const event = read.event;
-    if (isHeldBack(event.groupId, event.number)) return failure("held", MESSAGES.held);
-    return settle(event.groupId, event.number, await run(event));
+    if (isHeldBack(event.groupId, event.number)) {
+      // The event of the group that ended without a receipt goes first: it is processed again before this one.
+      await again(event.groupId);
+      if (isHeldBack(event.groupId, event.number)) return failure("held", MESSAGES.held);
+    }
+    return settle(event, await run(event));
   }
 
   /** Processes one event whose keys are read. */
@@ -443,6 +549,7 @@ export function openInbox(
         if (!marked.ok) return marked;
         return receipt(event.groupId, event.number);
       }
+      if (closed) return unknown(MESSAGES.closed);
       if (clientEvent.messageId !== null) {
         const written = await store.write(messageKey(clientEvent.messageId), JSON.stringify(clientEvent));
         if (!written.ok) return written;
@@ -621,7 +728,7 @@ export function openInbox(
   const inbox: Inbox = {
     handle(frame: object): Promise<Outcome<void>> {
       const result = chain
-        .then(() => process(readEvent(frame)))
+        .then(() => (closed ? unknown(MESSAGES.closed) : process(readEvent(frame))))
         .catch(() => unknown(MESSAGES.fault));
       chain = result.then(settled, settled);
       return result;
@@ -640,16 +747,34 @@ export function openInbox(
     onEvent(rule: EventRule): void {
       eventRule = rule;
     },
+
+    close(): void {
+      closed = true;
+      kept.clear();
+      heldBack.clear();
+      if (timer === null) return;
+      clearInterval(timer);
+      timer = null;
+    },
   };
 
   connection.onFrame(EVENT_TYPE, async (frame: object) => {
     await inbox.handle(frame);
   });
-  // The events that are still in `undelivered` go out when the connection opens, before the next event.
+  // The events that are still in `undelivered` go out when the connection opens, before the next event, and then the events that are held back are processed again.
   connection.onOpen(() => {
-    const run = chain.then(() => flushAll()).then(settled, settled);
-    chain = run;
-    return run;
+    const next = chain
+      .then(async () => {
+        if (closed) return;
+        await flushAll();
+        for (const groupId of [...kept.keys()]) {
+          if (closed) return;
+          await again(groupId);
+        }
+      })
+      .then(settled, settled);
+    chain = next;
+    return next;
   });
   return inbox;
 }
