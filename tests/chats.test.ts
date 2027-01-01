@@ -253,6 +253,10 @@ test("CHT-1: a chat is created at epoch 0", async () => {
 
   live.send({ type: "create_group", kind: "chat", accounts: ["a1"], service: null, group_id: id });
   expect(await live.next("group_created")).toEqual({ type: "group_created", group_id: id, epoch: 0 });
+
+  // A chat starts with the account of its creator alone.
+  live.send({ type: "create_group", kind: "chat", accounts: ["a1", "a2"], service: null, group_id: groupId() });
+  expect(await live.next("error")).toMatchObject({ type: "error", code: "bad_request" });
 });
 
 test("CHT-2: the creator is the only account and admin", async () => {
@@ -282,13 +286,4 @@ test("CHT-3: one account can have two chats", async () => {
 
   expect(created.map((frame) => frame.group_id).sort()).toEqual([first, second].sort());
   expect(live.count("error")).toBe(0);
-});
-
-test("CHT-1: a chat with two accounts at its creation is refused", async () => {
-  const h = await start();
-  const a1 = await h.member("a1", "d1");
-  const live = await h.session(a1);
-
-  live.send({ type: "create_group", kind: "chat", accounts: ["a1", "a2"], service: null, group_id: groupId() });
-  expect(await live.next("error")).toMatchObject({ type: "error", code: "bad_request" });
 });
