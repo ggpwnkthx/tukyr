@@ -23,11 +23,39 @@
  * the events of that group that are still in `undelivered` to the application.
  *
  * A stop between two steps loses no message: the event whose entry was
- * written is in `undelivered` and reaches the application at the next start,
- * before the first event, even when the gateway sends no event again. A stop
- * between the call of `emit` and the mark of its delivery gives the
- * application that event a second time at the next start: the library cannot
- * tell whether the application got it.
+ * written is in `undelivered` and reaches the application at the next start
+ * and whenever the connection opens, before the next event, even when the
+ * gateway sends no event again. A stop between the call of `emit` and the
+ * mark of its delivery gives the application that event a second time at the
+ * next start: the library cannot tell whether the application got it.
+ *
+ * ## An event without a receipt holds its group back
+ *
+ * An event that ends without a receipt before its number was stored would be
+ * lost if a later event of its group were processed: the later event stores a
+ * larger number, and the first event, when it comes again, counts as one that
+ * was processed. So the inbox keeps the group and the number of such an event
+ * in memory and processes no later event of that group, and sends no receipt
+ * for it, until that number succeeded. This holds for a welcome whose
+ * `prepare` gave no success as well.
+ *
+ * ## Events that end with a receipt and nothing else
+ *
+ * The gateway sends at most 32 events without a receipt, so an event that
+ * never gets one lets a hostile contact silence a device. These events get
+ * their receipt and change nothing:
+ *
+ * - a welcome that `join` refuses: the inbox sends `commit_invalid` before
+ *   the receipt, and stores nothing;
+ * - a welcome whose `admit` gives `false`: the receipt only, and no sign for
+ *   a blocked person;
+ * - a welcome whose state names another group than the event, and a welcome
+ *   for a group whose entry has a state: the entry stays as it is;
+ * - an event of a group that the device does not hold, unless an earlier
+ *   event of that group holds it back;
+ * - a frame that is malformed but names a valid `group_id` and `number`.
+ *
+ * A result that is `unknown` gets no receipt.
  *
  * ## The sender of a message
  *
@@ -53,9 +81,25 @@
  * ## A commit
  *
  * `process` gets a rule that accepts only leaves of the accounts of the
- * group. A commit that `process` refuses is not applied: the inbox stores the
- * number of the event, sends a `commit_invalid` frame and then the receipt.
- * An `unknown` result of `process` gets no receipt.
+ * group. A commit that `process` refuses is not applied. The inbox leaves the
+ * entry unchanged, sends a `commit_invalid` frame, stores then the number of
+ * the event and the mark `stalled`, and sends the receipt: a stop between two
+ * of these steps never reports the same commit as refused without storing its
+ * number. An `unknown` result of `process` gets no receipt.
+ *
+ * The state of a pending commit is taken here and nowhere else: at the event
+ * of that commit, which arrives in order, after the messages of the epoch
+ * before it. A commit of another member that is newer than a pending commit
+ * clears the pending commit, which lost the race. Every applied commit
+ * clears the mark `stalled`.
+ *
+ * A commit in an event of the kind `message` is refused: the rule of
+ * `process` there accepts no commit.
+ *
+ * The accounts of an entry stay the accounts that the group was made for: a
+ * commit changes no account of a group of the kind `device`, `service` or
+ * `conversation`. The rule of a commit and the recipient of a message use
+ * these accounts.
  *
  * ## A welcome
  *
@@ -63,7 +107,8 @@
  * then `admit`. It writes the entry and then calls `joined`. A `prepare` that
  * gives no success gets no receipt, and an `admit` that gives `false` stores
  * no entry and gets the receipt. Without a rule the inbox joins every welcome
- * whose members the group engine accepts.
+ * whose members the group engine accepts. The kind of a joined group follows
+ * from the number of its accounts, counted without repetition.
  *
  * The inbox holds no state of a group beside the entry of `GroupBook`, and it
  * keeps no event in memory. It uses only the text codec of a browser, it
@@ -130,8 +175,7 @@ const UNDECRYPTABLE = "undecryptable";
 
 const MESSAGES = {
   event: "The event frame is not valid.",
-  group: "The group is not known.",
-  group_id: "The group identifier of the state is not the one of the event.",
+  held: "An earlier event of the group is not processed yet.",
   emit: "The application could not take the event.",
   fault: "The event could not be processed.",
 } as const;
@@ -151,7 +195,15 @@ interface EventFrame {
 }
 
 /** What the inbox does after it stored the entry of an event. */
-type Action = { kind: "receipt" } | { kind: "message"; event: ClientEvent } | { kind: "invalid" } | { kind: "joined" };
+type Action =
+  | { kind: "receipt" }
+  | { kind: "message"; event: ClientEvent }
+  /** `commit_invalid`, and then the number and the mark `stalled` when `keep` is true. */
+  | { kind: "invalid"; keep: boolean }
+  | { kind: "joined" };
+
+/** An `event` frame as the inbox reads it. */
+type Read = { kind: "event"; event: EventFrame } | { kind: "malformed"; groupId: string | null; number: number | null };
 
 /** The entry that a change gives back, with what the inbox does next. */
 interface Change {
@@ -178,6 +230,14 @@ export function openInbox(
   let joinRule: JoinRule | null = null;
   let started = false;
   let chain: Promise<unknown> = Promise.resolve();
+  /** For each group, the number of the event that ended without a receipt before its number was stored. */
+  const heldBack = new Map<string, number>();
+
+  /** Whether an event comes after the event of its group that ended without a receipt before its number was stored. */
+  function isHeldBack(groupId: string, number: number): boolean {
+    const held = heldBack.get(groupId);
+    return held !== undefined && number > held;
+  }
 
   /** Gives an event to the application. An application that throws gets no mark of delivery. */
   function deliver(event: ClientEvent): Outcome<void> {
@@ -236,13 +296,43 @@ export function openInbox(
   }
 
   /** Sends the receipt of an event, the last step of the event. */
-  async function receipt(event: EventFrame): Promise<Outcome<void>> {
-    const answer = await connection.send({ type: "receipt", group_id: event.groupId, number: event.number });
+  async function receipt(groupId: string, number: number): Promise<Outcome<void>> {
+    const answer = await connection.send({ type: "receipt", group_id: groupId, number });
     return answer.ok ? success(undefined) : answer;
   }
 
+  /**
+   * Ends an event whose processing gave a result that is not a success.
+   *
+   * When the number of the event was not stored, no later event of its group is processed until this number succeeded.
+   */
+  async function settle(groupId: string, number: number, outcome: Outcome<void>): Promise<Outcome<void>> {
+    if (outcome.ok) {
+      const held = heldBack.get(groupId);
+      if (held !== undefined && number >= held) heldBack.delete(groupId);
+      return outcome;
+    }
+    const found = await groups.read(groupId);
+    const stored = found.ok && found.value !== null && found.value.number >= number;
+    if (!stored) heldBack.set(groupId, number);
+    return outcome;
+  }
+
+  /** Processes one frame, in the order of the frames that the inbox got. */
+  async function process(read: Read): Promise<Outcome<void>> {
+    if (read.kind === "malformed") {
+      // A frame that names a valid group and number gets its receipt, so that it cannot fill the window of the events without a receipt.
+      if (read.groupId === null || read.number === null) return failure("event", MESSAGES.event);
+      if (isHeldBack(read.groupId, read.number)) return failure("held", MESSAGES.held);
+      return receipt(read.groupId, read.number);
+    }
+    const event = read.event;
+    if (isHeldBack(event.groupId, event.number)) return failure("held", MESSAGES.held);
+    return settle(event.groupId, event.number, await run(event));
+  }
+
   /** Processes one event whose keys are read. */
-  async function process(event: EventFrame): Promise<Outcome<void>> {
+  async function run(event: EventFrame): Promise<Outcome<void>> {
     if (!started) {
       started = true;
       const flushed = await flushAll();
@@ -278,10 +368,19 @@ export function openInbox(
       if (!joined.ok) return joined;
     }
     if (action.kind === "invalid") {
+      // The entry stays unchanged until the gateway got the report.
       const reported = await connection.send({ type: "commit_invalid", group_id: event.groupId });
       if (!reported.ok) return reported;
+      if (action.keep) {
+        const marked = await groups.update(event.groupId, (entry) => {
+          if (entry === null) return Promise.resolve(success({ entry, result: undefined }));
+          const pending = entry.pending !== null && event.epoch > entry.pending.epoch ? null : entry.pending;
+          return Promise.resolve(success({ entry: { ...entry, number: event.number, pending, stalled: true }, result: undefined }));
+        });
+        if (!marked.ok) return marked;
+      }
     }
-    return receipt(event);
+    return receipt(event.groupId, event.number);
   }
 
   /** The rule of a group: only leaves of the accounts of the group enter the group or leave it. */
@@ -304,7 +403,8 @@ export function openInbox(
       outgoing = entry.outgoing.filter((item) => item !== own);
       client = { kind: own.content.kind, groupId: event.groupId, messageId: own.messageId, sender: identity.account, content: own.content, missing };
     } else {
-      const processed = await engine.process(state, event.message ?? "", ruleOf(entry));
+      // No commit is applied in an event of the kind `message`.
+      const processed = await engine.process(state, event.message ?? "", () => false);
       if (!processed.ok) {
         // A storage that cannot tell whether it worked gets no receipt.
         if (processed.kind === "unknown") return processed;
@@ -345,37 +445,47 @@ export function openInbox(
   async function applyCommit(event: EventFrame, entry: GroupEntry, state: GroupState): Promise<Outcome<Change>> {
     const pending = entry.pending;
     if (pending !== null && pending.commit === event.payload) {
+      // The commit of this device: the state that the outbox made for it, after the messages of the epoch before it.
       const next = pending.state;
-      return changed({ ...entry, state: next, accounts: next.accounts, number: event.number, pending: null }, { kind: "receipt" });
+      return changed({ ...entry, state: next, accounts: accountsOf(entry, next), number: event.number, pending: null, stalled: false }, { kind: "receipt" });
     }
     // The events of a group arrive in the order of their numbers: a commit whose epoch is not larger than the epoch of the state was applied already.
     if (event.epoch <= state.epoch) {
       return changed({ ...entry, number: event.number }, { kind: "receipt" });
     }
+    // A commit of another member that is newer than the pending commit: the pending commit lost the race and is cleared.
+    const lost = pending !== null && event.epoch > pending.epoch;
+    const rest = pending === null || !lost ? entry.pending : null;
     const processed = event.payload === null ? null : await engine.process(state, event.payload, ruleOf(entry));
     if (processed === null || !processed.ok) {
       if (processed !== null && processed.kind === "unknown") return processed;
-      return changed({ ...entry, number: event.number }, { kind: "invalid" });
+      // The entry stays unchanged until the report is sent.
+      return changed(entry, { kind: "invalid", keep: true });
     }
     if (processed.value.content !== null) {
-      return changed({ ...entry, number: event.number }, { kind: "invalid" });
+      return changed(entry, { kind: "invalid", keep: true });
     }
     const next = processed.value.state;
-    return changed({ ...entry, state: next, accounts: next.accounts, number: event.number }, { kind: "receipt" });
+    return changed({ ...entry, state: next, accounts: accountsOf(entry, next), number: event.number, pending: rest, stalled: false }, { kind: "receipt" });
   }
 
   /** Processes a welcome in the turn of the group. */
   async function applyWelcome(event: EventFrame, entry: GroupEntry | null): Promise<Outcome<Change>> {
     const payload = event.payload ?? "";
-    if (entry !== null && event.number <= entry.number) return changed(entry, { kind: "joined" });
+    // A welcome for a group that the device holds never replaces the entry: a second group with the same identifier would take the place of the conversation.
+    if (entry !== null && entry.state !== null) return changed(entry, { kind: "joined" });
 
     const rule: JoinRule = joinRule ?? { prepare: () => Promise.resolve(success(undefined)), admit: () => Promise.resolve(true) };
     const prepared = await rule.prepare();
     if (!prepared.ok) return prepared;
     const joined = await engine.join(payload, null);
-    if (!joined.ok) return joined;
+    if (!joined.ok) {
+      // A storage that cannot tell whether it worked gets no receipt; a welcome that is refused gets `commit_invalid` and the receipt, and nothing is stored.
+      if (joined.kind === "unknown") return joined;
+      return changed(entry, { kind: "invalid", keep: false });
+    }
     const state = joined.value;
-    if (state.groupId !== event.groupId) return failure("group_id", MESSAGES.group_id);
+    if (state.groupId !== event.groupId) return changed(entry, { kind: "receipt" });
     if (!(await rule.admit(state.accounts))) return changed(entry, { kind: "receipt" });
 
     const next: GroupEntry = {
@@ -388,6 +498,7 @@ export function openInbox(
       outgoing: [],
       undelivered: [],
       timer: null,
+      stalled: false,
     };
     return changed(next, { kind: "joined" });
   }
@@ -396,16 +507,16 @@ export function openInbox(
   function apply(event: EventFrame, entry: GroupEntry | null): Promise<Outcome<Change>> {
     if (event.kind === "welcome") return applyWelcome(event, entry);
     const state = entry?.state ?? null;
-    if (entry === null || state === null) return Promise.resolve(failure("group", MESSAGES.group));
+    // An event of a group that the device does not hold is dropped with its receipt.
+    if (entry === null || state === null) return Promise.resolve(changed(entry, { kind: "receipt" }));
     if (event.number <= entry.number) return Promise.resolve(changed(entry, { kind: "receipt" }));
     return event.kind === "commit" ? applyCommit(event, entry, state) : applyMessage(event, entry, state);
   }
 
   const inbox: Inbox = {
     handle(frame: object): Promise<Outcome<void>> {
-      const read = readEvent(frame);
       const result = chain
-        .then(() => (read.ok ? process(read.value) : Promise.resolve(read)))
+        .then(() => process(readEvent(frame)))
         .catch(() => unknown(MESSAGES.fault));
       chain = result.then(settled, settled);
       return result;
@@ -425,6 +536,12 @@ export function openInbox(
   connection.onFrame(EVENT_TYPE, async (frame: object) => {
     await inbox.handle(frame);
   });
+  // The events that are still in `undelivered` go out when the connection opens, before the next event.
+  connection.onOpen(() => {
+    const run = chain.then(() => flushAll()).then(settled, settled);
+    chain = run;
+    return run;
+  });
   return inbox;
 }
 
@@ -439,33 +556,44 @@ function gap(sequence: number | null, next: number | null): number {
   return next - sequence - 1;
 }
 
+/** The accounts of an entry after a commit: the accounts that the group was made for stay. */
+function accountsOf(entry: GroupEntry, state: GroupState): string[] {
+  const made = entry.kind === "device" || entry.kind === "service" || entry.kind === "conversation";
+  return made ? entry.accounts : state.accounts;
+}
+
 /** The kind of a group that the device joined: the gateway names no kind in the event of a welcome. */
 function kindOf(accounts: string[]): string {
-  if (accounts.length === 1) return "device";
-  return accounts.length === 2 ? "conversation" : "chat";
+  const count = new Set(accounts).size;
+  if (count === 1) return "device";
+  return count === 2 ? "conversation" : "chat";
 }
 
 /** Reads the keys of an `event` frame. */
-function readEvent(frame: object): Outcome<EventFrame> {
-  if (own(frame, "type") !== EVENT_TYPE) return refused();
+function readEvent(frame: object): Read {
   const groupId = own(frame, "group_id");
   const number = own(frame, "number");
+  const malformed: Read = {
+    kind: "malformed",
+    groupId: isGroupId(groupId) ? groupId : null,
+    number: isWhole(number) && number >= 1 ? number : null,
+  };
+  if (own(frame, "type") !== EVENT_TYPE) return malformed;
   const kind = own(frame, "kind");
   const epoch = own(frame, "epoch");
-  if (!isGroupId(groupId) || !isWhole(number) || number < 1 || typeof kind !== "string" || !KINDS.includes(kind)) return refused();
-  if (!isWhole(epoch)) return refused();
+  if (!isGroupId(groupId) || !isWhole(number) || number < 1 || typeof kind !== "string" || !KINDS.includes(kind)) return malformed;
+  if (!isWhole(epoch)) return malformed;
 
   if (kind === "message") {
     const message = own(frame, "message");
     const sequence = own(frame, "sequence");
-    if (typeof message !== "string" || message === "") return refused();
-    if (sequence !== null && !isWhole(sequence)) return refused();
-    return success({ groupId, number, kind, epoch, message, payload: null, sequence });
+    if (typeof message !== "string" || message === "") return malformed;
+    if (sequence !== null && !isWhole(sequence)) return malformed;
+    return { kind: "event", event: { groupId, number, kind, epoch, message, payload: null, sequence } };
   }
   const payload = own(frame, "payload");
-  // A commit or a welcome without a text cannot be processed: the gateway sends no receipt for it.
-  if (typeof payload !== "string" || payload === "") return refused();
-  return success({ groupId, number, kind, epoch, message: null, payload, sequence: null });
+  if (typeof payload !== "string" || payload === "") return malformed;
+  return { kind: "event", event: { groupId, number, kind, epoch, message: null, payload, sequence: null } };
 }
 
 /** The own field of a frame. */
@@ -486,9 +614,4 @@ function isWhole(value: unknown): value is number {
 /** The value of an operation that is done, whatever its result. */
 function settled(): undefined {
   return undefined;
-}
-
-/** The failure of an event frame that is not valid. */
-function refused(): Failure {
-  return failure("event", MESSAGES.event);
 }

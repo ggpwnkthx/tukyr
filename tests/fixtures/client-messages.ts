@@ -111,6 +111,10 @@ export interface FaultConnection extends Connection {
   tamperEvent(change: (frame: object) => object): void;
   /** Keeps the `event` frames of these numbers from the inbox. */
   keepEvent(...numbers: number[]): void;
+  /** Gives the `event` frame of a number to the inbox after `release`. */
+  holdEvent(number: number, release: Promise<void>): void;
+  /** Every `event` frame that the session received, in the order of the frames. */
+  readonly received: Record<string, unknown>[];
 }
 
 /** One client device of a test. */
@@ -147,6 +151,8 @@ export interface Client {
 export interface ClientOptions {
   /** Whether the run opens an inbox. A run without an inbox processes no event of the gateway. */
   inbox?: boolean;
+  /** The numbers of the `event` frames that the run keeps from the inbox. */
+  keepEvent?: number[];
 }
 
 /** The gateway of a test, with what the test needs to talk to it. */
@@ -340,12 +346,15 @@ export function wrapConnection(real: Connection): FaultConnection {
   const answers: object[] = [];
   const faults = new Map<string, { kind: "drop" | "lose" | "hold"; release: Promise<void>; after: boolean }>();
   const kept = new Set<number>();
+  const held = new Map<number, Promise<void>>();
+  const received: Record<string, unknown>[] = [];
   let tamper: ((frame: object) => object) | null = null;
 
   return {
     frames,
     sent,
     answers,
+    received,
     count: (type: string) => frames.filter((frame) => textOf(frame, "type") === type).length,
     countSent: (type: string) => sent.filter((frame) => textOf(frame, "type") === type).length,
 
@@ -367,6 +376,10 @@ export function wrapConnection(real: Connection): FaultConnection {
 
     keepEvent(...numbers: number[]): void {
       for (const number of numbers) kept.add(number);
+    },
+
+    holdEvent(number: number, release: Promise<void>): void {
+      held.set(number, release);
     },
 
     async send(frame: object): Promise<Outcome<object>> {
@@ -394,8 +407,16 @@ export function wrapConnection(real: Connection): FaultConnection {
         return;
       }
       real.onFrame(type, async (frame: object) => {
+        received.push(frame as Record<string, unknown>);
         const number = numberOf(frame, "number");
         if (number !== null && kept.has(number)) return;
+        if (number !== null) {
+          const release = held.get(number);
+          if (release !== undefined) {
+            held.delete(number);
+            await release;
+          }
+        }
         await handler(tamper === null ? frame : tamper(frame));
       });
     },
@@ -499,6 +520,7 @@ export async function localGroup(client: LocalClient, kind: string, accounts: st
     outgoing: [],
     undelivered: [],
     timer: null,
+    stalled: false,
   };
   value(await client.groups.update(groupId, () => Promise.resolve(success({ entry, result: undefined }))));
   return groupId;
@@ -694,6 +716,7 @@ export async function startHarness(overrides: Record<string, string | undefined>
           return new WebSocket(`ws://127.0.0.1:${gateway.port}/v1/connect`, { headers: { origin: ALLOWED_ORIGIN } });
         });
         const connection = wrapConnection(real);
+        connection.keepEvent(...(run.keepEvent ?? []));
         const events: ClientEvent[] = [];
         const accepted: { messageId: string; at: number }[] = [];
         const inbox = openInbox(
@@ -780,6 +803,7 @@ export async function startHarness(overrides: Record<string, string | undefined>
         outgoing: [],
         undelivered: [],
         timer: null,
+        stalled: false,
       };
       value(await first.groups.update(groupId, () => Promise.resolve(success({ entry, result: undefined }))));
       return groupId;
@@ -822,7 +846,7 @@ export async function startHarness(overrides: Record<string, string | undefined>
         ...(mls === undefined ? {} : { mls }),
       };
       const signature = await client.identity.sign(new TextEncoder().encode(JSON.stringify(body)));
-      const response = await call(client, "POST", "/v1/services/p1/key-packages", { ...body, signature });
+      const response = await call(client, "POST", "/v1/services/client/key-packages", { ...body, signature });
       if (response.status !== 201) {
         throw new Error(`The gateway did not take the key package ${id} of ${client.account}/${client.deviceId}: status ${response.status}.`);
       }

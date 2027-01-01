@@ -13,7 +13,20 @@
  * writes nothing.
  *
  * A value that is no entry of its group gives the failure `group`: nothing of
- * a stored value is trusted because it was stored.
+ * a stored value is trusted because it was stored. An entry that was stored
+ * before the member `stalled` existed counts as one without the mark.
+ *
+ * Two members of an entry belong together:
+ *
+ * - `pending` is a commit that the outbox made and whose answer is not known
+ *   yet. It keeps the frame of the commit: its epoch and its proposals beside
+ *   its text and the state after it, so that the outbox can send the same
+ *   frame again. Only the inbox takes the state of a pending commit, when the
+ *   event of that commit arrives.
+ * - `stalled` says that the group is broken: the inbox refused a commit, or
+ *   the outbox got a `conflict` and no newer commit came within 30 seconds.
+ *   The gateway tells nobody that a group is broken, so the mark lets the
+ *   caller start a new conversation. Every commit that is applied clears it.
  *
  * ## The turn of a group
  *
@@ -64,6 +77,8 @@ export interface GroupEntry {
   undelivered: ClientEvent[];
   /** The timer of the conversation in seconds, or `null` for no timer. */
   timer: number | null;
+  /** Whether the group is broken: a commit was refused, or a `conflict` brought no newer commit within 30 seconds. */
+  stalled: boolean;
 }
 
 /** A commit that was made and whose answer is not known yet. */
@@ -72,6 +87,10 @@ export interface PendingCommit {
   commit: string;
   /** The state of the group after the commit. */
   state: GroupState;
+  /** The epoch of the group that the commit was made for. */
+  epoch: number;
+  /** The proposals of the commit, as the frame of the commit carries them. */
+  proposals: object[];
 }
 
 /** A message that the outbox encrypted for a group. */
@@ -294,8 +313,9 @@ function parseEntry(text: string, groupId: string): GroupEntry | null {
     return null;
   }
   if (!isRecord(value)) return null;
-  const { kind, accounts, state, number, sequence, pending, outgoing, undelivered, timer } = value;
+  const { kind, accounts, state, number, sequence, pending, outgoing, undelivered, timer, stalled } = value;
   if (!isText(kind) || !isTexts(accounts) || !isWhole(number)) return null;
+  if (stalled !== undefined && typeof stalled !== "boolean") return null;
   if (sequence !== null && !isWhole(sequence)) return null;
   if (timer !== null && !isWhole(timer)) return null;
   if (!Array.isArray(outgoing) || !Array.isArray(undelivered)) return null;
@@ -328,6 +348,7 @@ function parseEntry(text: string, groupId: string): GroupEntry | null {
     outgoing: readOutgoing,
     undelivered: readEvents,
     timer,
+    stalled: stalled === true,
   };
 }
 
@@ -342,10 +363,15 @@ function parseState(value: unknown, groupId: string): GroupState | null {
 /** The pending commit that a stored value holds, or `null` if it holds none that is valid. */
 function parsePending(value: unknown, groupId: string): PendingCommit | null {
   if (!isRecord(value)) return null;
-  const { commit, state } = value;
-  if (!isText(commit)) return null;
+  const { commit, state, epoch, proposals } = value;
+  if (!isText(commit) || !isWhole(epoch) || !Array.isArray(proposals)) return null;
+  const readProposals: object[] = [];
+  for (const proposal of proposals) {
+    if (!isRecord(proposal)) return null;
+    readProposals.push(proposal);
+  }
   const readState = parseState(state, groupId);
-  return readState === null ? null : { commit, state: readState };
+  return readState === null ? null : { commit, state: readState, epoch, proposals: readProposals };
 }
 
 /** The outgoing message that a stored value holds, or `null` if it holds none that is valid. */

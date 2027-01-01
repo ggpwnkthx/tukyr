@@ -13,7 +13,14 @@
  *
  * The frame carries the topic `chat`, the identifier of the group, the epoch
  * of the message, the recipient and the channel of the group, the idempotency
- * key of the message and no display text.
+ * key of the message and no display text. The recipient and the channel
+ * follow from the accounts of the entry, which are the accounts that the
+ * group was made for. A recipient that has no leaf in the state gives
+ * `failure("group", ...)`: nobody could read the message.
+ *
+ * A message whose identifier is in the outgoing messages of the group or is
+ * stored already gives `failure("duplicate", "The message was sent
+ * already.")`, and nothing is encrypted.
  *
  * The outbox keeps what it knows of a message under `outgoing/<messageId>`,
  * a record with the idempotency key of the message, its state and the time of
@@ -24,7 +31,7 @@
  * | --- | --- |
  * | `sending` | The outbox keeps the message and has no answer. |
  * | `sent` | The gateway accepted the message. |
- * | `failed` | The gateway refused the message. The outbox deletes it and its record. |
+ * | `failed` | The gateway refused the message. The outbox deletes it and its record, and calls the handlers of `onFailed` once. |
  *
  * The record is written after the entry, and deleted before a message leaves
  * `outgoing` for another reason than the inbox taking it over. A record of a
@@ -41,7 +48,7 @@
  * | --- | --- |
  * | `published` | It marks the message `sent` and calls the handlers of `onAccepted` with the time of the acceptance. |
  * | `unknown` | It keeps the message `sending`. `resume`, which runs after each connection, sends the same bytes with the same key again. |
- * | `conflict` | It waits for the newer commit, encrypts the content again on the new epoch with the same key, stores the advanced state and sends the new bytes. |
+ * | `conflict` | It waits for the newer commit, encrypts the content again on the new epoch with the same key, stores the advanced state and sends the new bytes. When no newer commit comes within 30 seconds, it marks the group `stalled`, keeps the message `sending` and tries it again after 60 seconds, as after `rate_limited`. |
  * | `rate_limited` | It keeps the message `sending` and tries again after 60 seconds. |
  * | another code | It sets the state `failed` and gives `failure("refused", "The gateway refused the message.")`. |
  *
@@ -88,13 +95,26 @@
  *   packages once for a call of `commit` and sends the same key packages with
  *   every further attempt of that call.
  *
- * The outbox stores `pending`, the commit and the state after it, in the turn
- * of the group, and sends the `commit` frame after that write. It takes
- * `pending.state` only after an accepted `commit_result` or after the inbox
- * processed the event of the own commit. A `commit_result` with the code
- * `conflict` ends the attempt: the outbox waits for the newer commit, at most
- * 30 seconds, and tries again on the new state. After five more attempts it
- * gives `failure("conflict", "The group changes too often.")`.
+ * The outbox stores `pending`, the frame of the commit and the state after
+ * it, in the turn of the group, and sends the `commit` frame after that
+ * write. While a pending commit exists the outbox plans no new commit: a
+ * further call of `commit` and `resume` send the frame of the pending commit
+ * again, and `resume` leaves it to the call of `commit` that runs for the
+ * group at that moment. The state of a pending commit is taken by the inbox alone, at the
+ * event of the own commit, which arrives in order, after the messages of the
+ * epoch before it. After an accepted `commit_result` the outbox waits for
+ * that event, at most 30 seconds, and gives `unknown` when it does not come:
+ * the pending commit stays.
+ *
+ * A `commit_result` with the code `conflict` for a commit that was sent again
+ * does not clear the pending commit: the outbox waits for the event of that
+ * epoch. If it is the own event, the state of the pending commit is taken; if
+ * it is the commit of another member, the inbox clears the pending commit and
+ * the outbox plans anew. The first `conflict` for a new commit ends that
+ * attempt: the outbox waits for the newer commit, at most 30 seconds, and
+ * tries again on the new state. After five more attempts it gives
+ * `failure("conflict", "The group changes too often.")`. When no newer commit
+ * comes within 30 seconds, the outbox marks the group `stalled`.
  *
  * ## The key packages of the device
  *
@@ -113,7 +133,7 @@ import { failure, success, unknown, type Failure, type Outcome } from "../result
 import type { Connection } from "./connection.ts";
 import type { ContactBook } from "./contacts.ts";
 import { decodeContent, encodeContent, type Content } from "./content.ts";
-import { onGroupChange, outgoingKey, type GroupBook, type GroupEntry, type OutgoingMessage } from "./groups.ts";
+import { messageKey, onGroupChange, outgoingKey, type GroupBook, type GroupEntry, type OutgoingMessage, type PendingCommit } from "./groups.ts";
 import type { Identity } from "./identity.ts";
 import { toBase64Url } from "./keys.ts";
 import type { GroupCrypto, GroupEngine, GroupState } from "./mls.ts";
@@ -124,6 +144,8 @@ import { gatewayOrigin, type ConnectionTokens } from "./token.ts";
 export interface Outbox {
   /** Calls a handler with the identifier of each message that the gateway accepted and the time of the acceptance. */
   onAccepted(handler: (messageId: string, at: number) => void): void;
+  /** Calls a handler once with the identifier of each message that becomes failed. */
+  onFailed(handler: (messageId: string) => void): void;
   /** Sends a message to a group and gives the identifier of the message. */
   send(groupId: string, content: Content): Promise<Outcome<string>>;
   /** Makes one commit that adds the devices of the accounts of `add` and removes the leaves of `remove`. */
@@ -165,7 +187,7 @@ const KEY_PACKAGE_MINIMUM = 3;
  * The gateway binds no rule to the segment `{service}` of the path (see
  * `src/groups/keypackages.ts`).
  */
-const KEY_PACKAGE_SERVICE = "p1";
+const KEY_PACKAGE_SERVICE = "client";
 
 /** The milliseconds between two ticks of the timer of the runtime. */
 const TICK_MILLISECONDS = 100;
@@ -182,6 +204,8 @@ const REFUSALS: ReadonlySet<string> = new Set(["certificate", "leaf_key", "unkno
 const MESSAGES = {
   group: "The group is not known.",
   channel: "The group has no recipient.",
+  recipient: "The recipient is no member of the group.",
+  duplicate: "The message was sent already.",
   changed_key: "The identity key of the contact changed.",
   refused: "The gateway refused the message.",
   conflict: "The group changes too often.",
@@ -201,6 +225,8 @@ const MESSAGES = {
   fault: "The message could not be sent.",
   commit_fault: "The commit could not be made.",
   commit_refused: "The gateway refused the commit.",
+  commit_accepted: "The event of the accepted commit did not arrive.",
+  commit_conflict: "The event of the commit after the conflict did not arrive.",
 } as const;
 
 const encoder = new TextEncoder();
@@ -228,7 +254,7 @@ interface Held {
 type Plan =
   | { kind: "none"; state: GroupState }
   | { kind: "refused"; failure: Failure }
-  | { kind: "commit"; epoch: number; commit: string; proposals: object[] };
+  | { kind: "commit"; pending: PendingCommit };
 
 /** An entry of the directory of the key packages of an account. */
 interface DirectoryEntry {
@@ -242,6 +268,8 @@ interface Waiter {
   due: () => Promise<boolean>;
   deadline: number;
   resolve: (ready: boolean) => void;
+  /** The check that runs at this moment: the checks of one wait never overlap. */
+  running: Promise<void>;
 }
 
 /**
@@ -263,6 +291,7 @@ export function openOutbox(
 ): Outbox {
   const origin = gatewayOrigin(tokens);
   const handlers: ((messageId: string, at: number) => void)[] = [];
+  const failedHandlers: ((messageId: string) => void)[] = [];
   /** The delivery of each message that runs at this moment, by the identifier of the message. */
   const deliveries = new Map<string, Promise<Outcome<string>>>();
   /** The time at which each message that the gateway limited is sent again. */
@@ -304,21 +333,27 @@ export function openOutbox(
     stopTimerIfIdle();
   }
 
-  async function check(waiter: Waiter): Promise<void> {
-    let ready = false;
-    try {
-      ready = await waiter.due();
-    } catch {
-      // A check that fails is a check that is not ready.
-      ready = false;
-    }
-    if (ready) finish(waiter, true);
+  function check(waiter: Waiter): Promise<void> {
+    // The checks of one wait run one after the other: the first one that sees the wait is due decides.
+    const run = waiter.running.then(async () => {
+      if (!waiters.has(waiter)) return;
+      let ready = false;
+      try {
+        ready = await waiter.due();
+      } catch {
+        // A check that fails is a check that is not ready.
+        ready = false;
+      }
+      if (ready) finish(waiter, true);
+    });
+    waiter.running = run.catch(() => undefined);
+    return run;
   }
 
   /** Waits for a change of a group that makes `due` true, at most `seconds` of the clock. */
   function waitFor(groupId: string, due: () => Promise<boolean>, seconds: number): Promise<boolean> {
     return new Promise((resolve) => {
-      const waiter: Waiter = { groupId, due, deadline: clock.now() + seconds, resolve };
+      const waiter: Waiter = { groupId, due, deadline: clock.now() + seconds, resolve, running: Promise.resolve() };
       waiters.add(waiter);
       startTimer();
       void check(waiter);
@@ -550,28 +585,39 @@ export function openOutbox(
       Promise.resolve(
         success({
           entry: entry === null ? null : { ...entry, outgoing: entry.outgoing.filter((item) => item.messageId !== messageId) },
-          result: undefined,
+          result: entry !== null && entry.outgoing.some((item) => item.messageId === messageId),
         }),
       ),
     );
     if (!updated.ok) return updated;
+    // The message is failed from here on: one call of each handler.
+    if (updated.value) {
+      for (const handler of failedHandlers) {
+        try {
+          handler(messageId);
+        } catch {
+          // A handler that fails stops no other handler and changes no state of the message.
+        }
+      }
+    }
     return failure("refused", MESSAGES.refused);
   }
 
-  /** Keeps a message `sending` and sends it again after 60 seconds. */
-  async function limit(groupId: string, messageId: string): Promise<Outcome<string>> {
+  /** Keeps a message `sending` and sends it again after 60 seconds, and marks the group `stalled` when the message waits for a newer commit. */
+  async function limit(groupId: string, messageId: string, stalled: boolean): Promise<Outcome<string>> {
     const at = clock.now() + RATE_LIMIT_SECONDS;
     const limited = await groups.update(groupId, async (entry) => {
       const message = entry?.outgoing.find((item) => item.messageId === messageId);
       if (entry === null || message === undefined) return success({ entry, result: false });
       const written = await store.write(outgoingKey(messageId), JSON.stringify({ key: message.key, state: SENDING, nextAt: at }));
-      return written.ok ? success({ entry, result: true }) : written;
+      if (!written.ok) return written;
+      return success({ entry: stalled ? { ...entry, stalled: true } : entry, result: true });
     });
     if (!limited.ok) return limited;
     if (!limited.value) return accept(groupId, messageId);
     retries.set(messageId, { groupId, at });
     startTimer();
-    return unknown(MESSAGES.limited);
+    return unknown(stalled ? MESSAGES.epoch : MESSAGES.limited);
   }
 
   /** Whether the state of a group moved beyond an epoch, or the message is in no group any more. */
@@ -611,8 +657,10 @@ export function openOutbox(
       // The inbox took the own event of the message: the gateway accepted it.
       if (entry === null || message === undefined) return accept(groupId, messageId);
       const state = entry.state;
-      const target = state === null ? null : targetOf(entry, state, identity.account);
+      const target = state === null ? null : targetOf(entry, identity.account);
       if (state === null || target === null) return failure("group", state === null ? MESSAGES.group : MESSAGES.channel);
+      // The message stays `sending`: the next connection tries it again, when the recipient has a leaf in the state.
+      if (!state.accounts.includes(target.recipient)) return failure("group", MESSAGES.recipient);
 
       const answer = await connection.send({
         type: "publish",
@@ -636,11 +684,11 @@ export function openOutbox(
         const again = await groups.update(groupId, (current) => encryptAgain(current, messageId));
         if (!again.ok) return again;
         if (again.value === "gone") return accept(groupId, messageId);
-        // No newer commit came: the message stays `sending`, and the next connection sends the same bytes again.
-        if (again.value === "same") return unknown(MESSAGES.epoch);
+        // No newer commit came within 30 seconds: the group is marked, and the message is tried again after 60 seconds.
+        if (again.value === "same") return limit(groupId, messageId, true);
         continue;
       }
-      if (code === "rate_limited") return limit(groupId, messageId);
+      if (code === "rate_limited") return limit(groupId, messageId, false);
       return fail(groupId, messageId);
     }
   }
@@ -667,21 +715,30 @@ export function openOutbox(
   ): Promise<Outcome<{ entry: GroupEntry | null; result: { messageId: string; key: string } }>> {
     const state = entry?.state ?? null;
     if (entry === null || state === null) return failure("group", MESSAGES.group);
-    if (targetOf(entry, state, identity.account) === null) return failure("group", MESSAGES.channel);
+    const target = targetOf(entry, identity.account);
+    if (target === null) return failure("group", MESSAGES.channel);
+    // Nobody could read the message: the recipient has no leaf in the state.
+    if (!state.accounts.includes(target.recipient)) return failure("group", MESSAGES.recipient);
+    const encoded = encodeContent(content);
+    if (!encoded.ok) return encoded;
+    const checked = decodeContent(encoded.value);
+    if (!checked.ok) return checked;
+    // A message that was sent already is not encrypted a second time.
+    const messageId = `${groupId}/${identity.account}/${checked.value.id}`;
+    if (entry.outgoing.some((item) => item.messageId === messageId)) return failure("duplicate", MESSAGES.duplicate);
+    const stored = await store.read(messageKey(messageId));
+    if (!stored.ok) return stored;
+    if (stored.value !== null) return failure("duplicate", MESSAGES.duplicate);
     for (const account of state.accounts) {
       if (account === identity.account) continue;
       const contact = await book.read(account);
       if (!contact.ok) return contact;
       if (contact.value !== null && contact.value.state === "changed") return failure("changed_key", MESSAGES.changed_key);
     }
-    const encoded = encodeContent(content);
-    if (!encoded.ok) return encoded;
-    const checked = decodeContent(encoded.value);
-    if (!checked.ok) return checked;
     const encrypted = await engine.encrypt(state, encoded.value);
     if (!encrypted.ok) return encrypted;
     const outgoing: OutgoingMessage = {
-      messageId: `${groupId}/${identity.account}/${checked.value.id}`,
+      messageId,
       key: toBase64Url(crypto.getRandomValues(new Uint8Array(KEY_BYTES))),
       epoch: state.epoch,
       message: encrypted.value.message,
@@ -708,9 +765,13 @@ export function openOutbox(
     for (;;) {
       const changed = await engine.change(state, remaining.map((item) => item.entry), remove, true);
       if (changed.ok) {
-        const proposals = proposalsOf(remaining, changed.value.welcome, remove);
-        const pending = { commit: changed.value.commit, state: changed.value.state };
-        return success({ entry: { ...entry, pending }, result: { kind: "commit", epoch: state.epoch, commit: pending.commit, proposals } });
+        const pending: PendingCommit = {
+          commit: changed.value.commit,
+          state: changed.value.state,
+          epoch: state.epoch,
+          proposals: proposalsOf(remaining, changed.value.welcome, remove),
+        };
+        return success({ entry: { ...entry, pending }, result: { kind: "commit", pending } });
       }
       if (changed.kind !== "failure" || !REFUSALS.has(changed.reason)) return changed;
 
@@ -739,70 +800,159 @@ export function openOutbox(
     }
   }
 
-  /** Takes `pending.state` when it is the state of the commit that the gateway accepted. */
-  async function takePending(groupId: string, commit: string): Promise<Outcome<GroupState>> {
-    const taken = await groups.update(groupId, (entry) => {
-      const pending = entry?.pending ?? null;
-      if (entry === null || pending === null || pending.commit !== commit) {
-        return Promise.resolve(success({ entry, result: entry?.state ?? null }));
-      }
-      return Promise.resolve(success({ entry: { ...entry, state: pending.state, accounts: pending.state.accounts, pending: null }, result: pending.state }));
-    });
-    if (!taken.ok) return taken;
-    const state = taken.value;
+  /** The state of a group, or the failure `group` when it holds none. */
+  async function stateOf(groupId: string): Promise<Outcome<GroupState>> {
+    const found = await groups.read(groupId);
+    if (!found.ok) return found;
+    const state = found.value?.state ?? null;
     return state === null ? failure("group", MESSAGES.group) : success(state);
+  }
+
+  /** The frame of a pending commit, which is sent again as it is. */
+  function frameOf(groupId: string, pending: PendingCommit): object {
+    return {
+      type: "commit",
+      group_id: groupId,
+      epoch: pending.epoch,
+      sender: identity.deviceId,
+      proposals: pending.proposals,
+      payload: pending.commit,
+    };
+  }
+
+  /** Clears the pending commit, when it is still the commit that is named. */
+  function clearPending(groupId: string, commit: string): Promise<Outcome<void>> {
+    return groups.update(groupId, (entry) =>
+      Promise.resolve(
+        success({
+          entry: entry !== null && entry.pending?.commit === commit ? { ...entry, pending: null } : entry,
+          result: undefined,
+        }),
+      ),
+    );
+  }
+
+  /** Marks a group `stalled`: a `conflict` brought no newer commit within 30 seconds. */
+  function markStalled(groupId: string): Promise<Outcome<void>> {
+    return groups.update(groupId, (entry) =>
+      Promise.resolve(success({ entry: entry === null ? null : { ...entry, stalled: true }, result: undefined })),
+    );
+  }
+
+  /**
+   * Waits for the event of a pending commit, at most 30 seconds of the clock.
+   *
+   * The inbox clears a pending commit in two ways: the own event takes its state, or a newer commit of another member ends it.
+   */
+  async function waitForPending(groupId: string, pending: PendingCommit): Promise<"own" | "other" | null> {
+    let verdict: "own" | "other" | null = null;
+    const due = async (): Promise<boolean> => {
+      const found = await groups.read(groupId);
+      if (!found.ok) return false;
+      const entry = found.value;
+      if (entry === null || entry.pending !== null) return false;
+      verdict ??= entry.state?.bytes === pending.state.bytes ? "own" : "other";
+      return true;
+    };
+    await waitFor(groupId, due, CONFLICT_WAIT_SECONDS);
+    return verdict;
+  }
+
+  /** Sends the frame of a pending commit again, without waiting for the event of that epoch. */
+  async function resendPending(groupId: string, pending: PendingCommit): Promise<void> {
+    const answer = await connection.send(frameOf(groupId, pending));
+    if (!answer.ok) return;
+    const type = textOf(answer.value, "type");
+    const code = textOf(answer.value, "code");
+    // The own event takes the state, and after a `conflict` the event of that epoch decides.
+    if (type === "commit_result" && (code === null || code === "conflict")) return;
+    if (type !== "commit_result" && type !== "error") return;
+    // The gateway refused this very frame: it was not accepted before.
+    await clearPending(groupId, pending.commit);
   }
 
   /** Makes one commit of a group: it takes key packages, stores `pending` and sends the frame outside of the turn of the group. */
   async function commitGroup(groupId: string, add: string[], remove: string[]): Promise<Outcome<GroupState>> {
     let held: Held[] | null = null;
-    for (let attempt = 0; attempt <= MAX_ATTEMPTS; attempt += 1) {
+    let conflicts = 0;
+    for (;;) {
+      const found = await groups.read(groupId);
+      if (!found.ok) return found;
+      const entry = found.value;
+      const state = entry?.state ?? null;
+      if (entry === null || state === null) return failure("group", MESSAGES.group);
+      const pending = entry.pending;
+
+      if (pending !== null) {
+        // A commit whose answer is not known is sent again as it is, and no new commit is planned.
+        const answer = await connection.send(frameOf(groupId, pending));
+        if (!answer.ok) return answer;
+        const type = textOf(answer.value, "type");
+        const code = textOf(answer.value, "code");
+        if (type === "commit_result" && code === null) {
+          // The gateway accepted this frame: the own event takes the state.
+          const verdict = await waitForPending(groupId, pending);
+          return verdict === null ? unknown(MESSAGES.commit_accepted) : stateOf(groupId);
+        }
+        if (code === "conflict") {
+          // The frame is in doubt until the event of that epoch comes: the own event, or the commit of another member.
+          const verdict = await waitForPending(groupId, pending);
+          if (verdict === "own") return stateOf(groupId);
+          if (verdict === null) {
+            const marked = await markStalled(groupId);
+            if (!marked.ok) return marked;
+            return unknown(MESSAGES.commit_conflict);
+          }
+          conflicts += 1;
+          if (conflicts > MAX_ATTEMPTS) return failure("conflict", MESSAGES.conflict);
+          continue;
+        }
+        if (type !== "commit_result" && type !== "error") return unknown(MESSAGES.answer);
+        // The gateway refused this very frame: it was not accepted before.
+        const cleared = await clearPending(groupId, pending.commit);
+        if (!cleared.ok) return cleared;
+        return failure(code ?? "refused", MESSAGES.commit_refused);
+      }
+
       if (held === null) {
-        const found = await groups.read(groupId);
-        if (!found.ok) return found;
-        const state = found.value?.state ?? null;
-        if (state === null) return failure("group", MESSAGES.group);
         const taken = await takeFor(state, add);
         if (!taken.ok) return taken;
         held = taken.value;
       }
-      const planned = await groups.update(groupId, (entry) => plan(entry, held ?? [], remove, add.length > 0));
+      const planned = await groups.update(groupId, (current) => plan(current, held ?? [], remove, add.length > 0));
       if (!planned.ok) return planned;
       const next = planned.value;
       if (next.kind === "none") return success(next.state);
       if (next.kind === "refused") return next.failure;
+      const made = next.pending;
 
-      const answer = await connection.send({
-        type: "commit",
-        group_id: groupId,
-        epoch: next.epoch,
-        sender: identity.deviceId,
-        proposals: next.proposals,
-        payload: next.commit,
-      });
+      const answer = await connection.send(frameOf(groupId, made));
       if (!answer.ok) return answer;
       const type = textOf(answer.value, "type");
       const code = textOf(answer.value, "code");
-      if (type === "commit_result" && code === null) return takePending(groupId, next.commit);
+      if (type === "commit_result" && code === null) {
+        // The gateway accepted the commit: the own event takes the state, after the messages of the epoch before it.
+        const verdict = await waitForPending(groupId, made);
+        return verdict === null ? unknown(MESSAGES.commit_accepted) : stateOf(groupId);
+      }
       if (code !== "conflict") {
         if (type !== "commit_result" && type !== "error") return unknown(MESSAGES.answer);
+        const cleared = await clearPending(groupId, made.commit);
+        if (!cleared.ok) return cleared;
         return failure(code ?? "refused", MESSAGES.commit_refused);
       }
 
       // The gateway refused the commit: it is not in doubt any more, and a newer commit moves the group on.
-      const cleared = await groups.update(groupId, (entry) =>
-        Promise.resolve(
-          success({
-            entry: entry !== null && entry.pending?.commit === next.commit ? { ...entry, pending: null } : entry,
-            result: undefined,
-          }),
-        ),
-      );
+      const cleared = await clearPending(groupId, made.commit);
       if (!cleared.ok) return cleared;
-      if (attempt === MAX_ATTEMPTS) return failure("conflict", MESSAGES.conflict);
-      await waitFor(groupId, () => newer(groupId, next.epoch), CONFLICT_WAIT_SECONDS);
+      conflicts += 1;
+      if (conflicts > MAX_ATTEMPTS) return failure("conflict", MESSAGES.conflict);
+      const ready = await waitFor(groupId, () => newer(groupId, made.epoch), CONFLICT_WAIT_SECONDS);
+      if (!ready) {
+        const marked = await markStalled(groupId);
+        if (!marked.ok) return marked;
+      }
     }
-    return failure("conflict", MESSAGES.conflict);
   }
 
   /** Whether the state of a group moved beyond an epoch. */
@@ -819,10 +969,13 @@ export function openOutbox(
       const ids = await groups.list();
       if (!ids.ok) return;
       const messages = new Map<string, { groupId: string; message: OutgoingMessage }>();
+      const commits: Promise<unknown>[] = [];
       for (const id of ids.value) {
         const found = await groups.read(id);
         if (!found.ok || found.value === null) continue;
         for (const message of found.value.outgoing) messages.set(message.messageId, { groupId: id, message });
+        // A commit whose answer is not known is sent again as it is, unless a call of `commit` for the group is running and sends it.
+        if (found.value.pending !== null && !commitTurns.has(id)) commits.push(resendPending(id, found.value.pending));
       }
       const names = await store.list(outgoingKey(""));
       if (!names.ok) return;
@@ -856,7 +1009,7 @@ export function openOutbox(
       for (const [messageId, held] of messages) {
         if (!known.has(messageId)) attempts.push(startDelivery(held.groupId, messageId));
       }
-      await Promise.all(attempts);
+      await Promise.all([...attempts, ...commits]);
     } catch {
       // A resume that fails leaves every message as it is.
     }
@@ -865,6 +1018,10 @@ export function openOutbox(
   const outbox: Outbox = {
     onAccepted(handler: (messageId: string, at: number) => void): void {
       handlers.push(handler);
+    },
+
+    onFailed(handler: (messageId: string) => void): void {
+      failedHandlers.push(handler);
     },
 
     async send(groupId: string, content: Content): Promise<Outcome<string>> {
@@ -899,10 +1056,11 @@ export function openOutbox(
 }
 
 /** The recipient and the channel of a message of a group, or `null` when the group has no recipient for this device. */
-function targetOf(entry: GroupEntry, state: GroupState, account: string): { channel: string; recipient: string } | null {
+function targetOf(entry: GroupEntry, account: string): { channel: string; recipient: string } | null {
   if (entry.kind === "device") return { channel: "device", recipient: account };
   if (entry.kind !== "conversation" && entry.kind !== "service") return null;
-  const others = state.accounts.filter((name) => name !== account);
+  // The accounts that the group was made for: they stay when a commit removed a member.
+  const others = entry.accounts.filter((name) => name !== account);
   const recipient = others[0];
   return others.length === 1 && recipient !== undefined ? { channel: entry.kind, recipient } : null;
 }

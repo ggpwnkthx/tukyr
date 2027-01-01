@@ -251,6 +251,7 @@ test("LIB-3: the turn of a group is its own", async () => {
     outgoing: [],
     undelivered: [],
     timer: null,
+    stalled: false,
   };
   value(await a1.groups.update(other, () => Promise.resolve(success({ entry, result: undefined }))));
   const hold = deferred();
@@ -340,7 +341,8 @@ test("LIB-3: the own commit adopts the pending state after a restart", async () 
     const entry = await entryOf(a1, group);
     return entry?.state?.epoch === 1 && entry.pending === null && entry.number === 1;
   }, "the state of the own commit after the restart");
-  expect(a1.connection.count("commit")).toBe(0);
+  // The outbox sent the frame of the pending commit again, and the gateway refused it with `conflict`.
+  expect(a1.connection.count("commit")).toBe(1);
   expect(a1.connection.count("receipt")).toBe(1);
   // The second client gets its welcome on its next session.
   a2.stop();
@@ -358,7 +360,8 @@ test("LIB-14: the same bytes go first and a conflict encrypts again", async () =
   running.push(h);
 
   // The answer of the gateway to a message is lost, and the other client moves the epoch of the group on.
-  const a1 = await h.client("a1", "d1", { inbox: false });
+  // The first client keeps the event of its own message from its inbox, so that the message stays in its outbox until the retry.
+  const a1 = await h.client("a1", "d1", { keepEvent: [3] });
   const a2 = await h.client("a2", "d2");
   const group = await h.conversation(a1, a2);
   a1.connection.loseAnswer("publish", true);
@@ -369,7 +372,7 @@ test("LIB-14: the same bytes go first and a conflict encrypts again", async () =
 
   // After the next connection the outbox sends the same bytes with the same key, although the group is at the epoch 2.
   a1.stop();
-  await a1.start({ inbox: false });
+  await a1.start({ keepEvent: [3] });
   await waitFor(() => a1.connection.count("publish") === 1, "the second frame of the first client");
   const again = framesOf(a1.connection, "publish")[0];
   expect(again?.message).toBe(lost?.message);
@@ -456,4 +459,319 @@ test("LIB-15: the sender comes from the group engine", async () => {
   expect(logs).not.toContain("from a1");
   expect(logs).not.toContain("from a2");
   expect(logs).not.toContain(token);
+});
+
+/** A frame of a group that no client holds, which the inbox processes after the events that it got before it. */
+function probe(): object {
+  return {
+    type: "event",
+    group_id: toBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+    number: 1,
+    kind: "message",
+    epoch: 0,
+    sender: "d1",
+    message: "AAAA",
+    sequence: 1,
+  };
+}
+
+/** The number of receipts that a client sent for a group. */
+function receiptsOf(client: Client, groupId: string): number {
+  return framesOf(client.connection, "receipt").filter((frame) => textOf(frame, "group_id") === groupId).length;
+}
+
+/** The number of `event` frames of a number that a client received. */
+function receivedOf(client: Client, number: number): number {
+  return client.connection.received.filter((frame) => numberOf(frame, "number") === number).length;
+}
+
+test("LIB-3: an event without a receipt holds back the later events of its group", async () => {
+  const h = await startHarness();
+  running.push(h);
+  const a1 = await h.client("a1", "d1");
+  const a2 = await h.client("a2", "d2");
+  const group = await h.conversation(a1, a2);
+  const receipts = receiptsOf(a2, group);
+
+  // The write of the entry of the event 3 fails: the event ends without a receipt before its number was stored.
+  a2.raw.failWrite(isGroupKey, "before");
+  expect((await a1.outbox.send(group, h.text("first"))).ok).toBe(true);
+  await waitFor(() => a2.raw.stops() === 1, "the refused write of the second client");
+
+  // The event 4 arrives: it is not processed and gets no receipt.
+  expect((await a1.outbox.send(group, h.text("second"))).ok).toBe(true);
+  await waitFor(() => receivedOf(a2, 4) === 1, "the event 4 at the second client");
+  await a2.inbox.handle(probe());
+  expect(receiptsOf(a2, group)).toBe(receipts);
+  expect(a2.events).toEqual([]);
+  expect((await entryOf(a2, group))?.number).toBe(2);
+
+  // After the restart the event 3 comes again: it is processed, and then the event 4.
+  a2.stop();
+  a2.raw.heal();
+  await a2.start();
+  await waitFor(() => textsOf(a2.events).length === 2, "the two messages after the restart");
+  expect(textsOf(a2.events)).toEqual(["first", "second"]);
+  expect((await entryOf(a2, group))?.number).toBe(4);
+});
+
+test("LIB-3: a welcome whose prepare fails holds back the later events of its group", async () => {
+  const h = await startHarness();
+  running.push(h);
+  const a1 = await h.client("a1", "d1");
+  const a2 = await h.client("a2", "d2");
+  const group = await h.group(a1, a2);
+  let ready = false;
+  a2.inbox.onJoin({
+    prepare: () => Promise.resolve(ready ? success(undefined) : failure("refused", "The application is not ready.")),
+    admit: () => Promise.resolve(true),
+  });
+
+  // The welcome gets no receipt: its prepare gives no success.
+  expect((await a1.outbox.commit(group, ["a2"], [])).ok).toBe(true);
+  await waitFor(() => receivedOf(a2, 2) === 1, "the welcome at the second client");
+  await a2.inbox.handle(probe());
+  expect(receiptsOf(a2, group)).toBe(0);
+
+  // A later message of the group is not processed and gets no receipt.
+  expect((await a1.outbox.send(group, h.text("later"))).ok).toBe(true);
+  await waitFor(() => receivedOf(a2, 3) === 1, "the message at the second client");
+  await a2.inbox.handle(probe());
+  expect(receiptsOf(a2, group)).toBe(0);
+  expect(a2.events).toEqual([]);
+  expect(await entryOf(a2, group)).toBeNull();
+
+  // After the restart the welcome comes again: it is joined, and then the message is processed.
+  ready = true;
+  a2.stop();
+  await a2.start();
+  await waitFor(() => textsOf(a2.events).includes("later"), "the message after the restart");
+  expect(receiptsOf(a2, group)).toBe(2);
+});
+
+test("LIB-16: a refused welcome, an unknown group and a malformed frame get a receipt", async () => {
+  const h = await startHarness();
+  running.push(h);
+  const a1 = await h.client("a1", "d1");
+  const a2 = await h.client("a2", "d2");
+  const group = await h.group(a1, a2);
+  const stranger = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+  const other = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+
+  // An event of a group without an entry gets a receipt and is dropped.
+  expect(await a2.inbox.handle({ ...probe(), group_id: stranger })).toEqual(success(undefined));
+  expect(receiptsOf(a2, stranger)).toBe(1);
+  expect(await entryOf(a2, stranger)).toBeNull();
+  expect(a2.events).toEqual([]);
+
+  // A frame that is malformed but names a valid group_id and number gets a receipt and is dropped.
+  expect(await a2.inbox.handle({ type: "event", group_id: group, number: 7, kind: "message", epoch: 1, sender: "d1" })).toEqual(success(undefined));
+  expect(receiptsOf(a2, group)).toBe(1);
+  expect(await entryOf(a2, group)).toBeNull();
+  expect(a2.events).toEqual([]);
+
+  // A welcome of another group, whose identifier differs from the one of the event, gets a receipt and is dropped.
+  const listed = (await h.available(a1, "a2"))[0];
+  if (listed === undefined) throw new Error("The second client has no key package.");
+  const taken = await h.call(a1, "POST", `/v1/accounts/a2/key-packages/${listed.id}/take`, { device_id: a1.deviceId });
+  expect(taken.status).toBe(200);
+  const answer: unknown = await taken.json();
+  if (typeof answer !== "object" || answer === null) throw new Error("The take route gave no key package.");
+  const made = value(await a1.engine.change(value(await a1.engine.create(other)), [JSON.stringify({ ...answer, account: "a2" })], [], true));
+  expect(await a2.inbox.handle({ type: "event", group_id: group, number: 1, kind: "welcome", epoch: 1, sender: "d1", payload: made.welcome })).toEqual(
+    success(undefined),
+  );
+  expect(receiptsOf(a2, group)).toBe(2);
+  expect(await entryOf(a2, group)).toBeNull();
+
+  // A welcome that join refuses gets commit_invalid and then the receipt, and nothing is stored.
+  for (const key of a2.raw.keys().filter((name) => name.startsWith("mls/key-package/"))) await a2.raw.remove(key);
+  const invalid = a2.connection.count("commit_invalid");
+  expect((await a1.outbox.commit(group, ["a2"], [])).ok).toBe(true);
+  await waitFor(() => receiptsOf(a2, group) === 3, "the receipt of the refused welcome");
+  expect(a2.connection.count("commit_invalid")).toBe(invalid + 1);
+  expect(await entryOf(a2, group)).toBeNull();
+  expect(a2.events).toEqual([]);
+});
+
+test("LIB-3: the state of a commit is taken at its own event", async () => {
+  const h = await startHarness();
+  running.push(h);
+  const a1 = await h.client("a1", "d1");
+  const a2 = await h.client("a2", "d2");
+  const group = await h.conversation(a1, a2);
+
+  // The message of the second client is on its way to the inbox of the first client.
+  const gate = deferred();
+  a1.connection.holdEvent(3, gate.promise);
+  expect((await a2.outbox.send(group, h.text("old epoch"))).ok).toBe(true);
+  await waitFor(() => receivedOf(a1, 3) === 1, "the message at the first client");
+
+  // The first client commits: the answer of the gateway comes before the inbox processes the message.
+  const committing = a1.outbox.commit(group, [], []);
+  await waitFor(() => a1.connection.count("commit") === 2, "the commit of the first client");
+  await waitFor(
+    () => a1.connection.answers.some((answer) => textOf(answer, "type") === "commit_result" && textOf(answer, "code") === null),
+    "the answer of the gateway to the commit",
+  );
+  // This change of the group runs after everything that the outbox did with the answer of the gateway.
+  await a1.groups.update(group, (entry) => Promise.resolve(success({ entry, result: undefined })));
+  expect((await entryOf(a1, group))?.state?.epoch).toBe(1);
+
+  // The inbox processes the message of the old epoch, and then the own commit takes the state of the pending commit.
+  gate.resolve();
+  const committed = await within(committing, "the commit of the first client");
+  expect(committed.ok && committed.value.epoch).toBe(2);
+  await waitFor(() => textsOf(a1.events).length === 1, "the message of the old epoch");
+  expect(a1.events.map((event) => event.kind)).toEqual(["text"]);
+  expect(textsOf(a1.events)).toEqual(["old epoch"]);
+});
+
+test("LIB-18: a refused commit is reported before its number is stored", async () => {
+  const h = await startHarness();
+  running.push(h);
+  const a1 = await h.client("a1", "d1");
+  const a2 = await h.client("a2", "d2");
+  const group = await h.conversation(a1, a2);
+  const before = await entryOf(a2, group);
+  // The first client runs without an inbox from here on: it sends a frame that no outbox made.
+  a1.stop();
+  await a1.start({ inbox: false });
+
+  // A commit of another group, which the gateway forwards without reading it.
+  const foreign = value(await a1.engine.change(value(await a1.engine.create(toBase64Url(crypto.getRandomValues(new Uint8Array(32))))), [], [], true));
+  // The storage of the second client refuses the next write of the entry of the group.
+  a2.raw.failWrite(isGroupKey, "before");
+  const answer = await a1.connection.send({ type: "commit", group_id: group, epoch: 1, sender: "d1", proposals: [], payload: foreign.commit });
+  expect(textOf(answer.ok ? answer.value : {}, "type")).toBe("commit_result");
+  await waitFor(() => receivedOf(a2, 3) === 1, "the commit at the second client");
+
+  // The second client reports the commit before it stores anything, and the refused write is the one that follows the report.
+  await waitFor(() => a2.connection.count("commit_invalid") === 1, "the report of the second client");
+  expect(receiptsOf(a2, group)).toBe(1);
+  expect(await entryOf(a2, group)).toEqual(before);
+
+  // After the restart the commit comes again: it is reported, its number and the mark are stored, and the receipt leaves.
+  a2.stop();
+  a2.raw.heal();
+  await a2.start();
+  await waitFor(() => receiptsOf(a2, group) === 1, "the receipt after the restart");
+  const entry = await entryOf(a2, group);
+  expect(entry?.number).toBe(3);
+  expect(entry?.stalled).toBe(true);
+  expect(entry?.state?.epoch).toBe(1);
+});
+
+test("LIB-18: an applied commit clears the mark of a stalled group", async () => {
+  const h = await startHarness();
+  running.push(h);
+  const a1 = await h.client("a1", "d1");
+  const a2 = await h.client("a2", "d2");
+  const group = await h.conversation(a1, a2);
+  value(
+    await a2.groups.update(group, (entry) =>
+      Promise.resolve(success({ entry: entry === null ? null : { ...entry, stalled: true }, result: undefined })),
+    ),
+  );
+  expect((await entryOf(a2, group))?.stalled).toBe(true);
+
+  // The commit of the first client is applied in the inbox of the second client.
+  expect((await a1.outbox.commit(group, [], [])).ok).toBe(true);
+  await waitFor(async () => (await entryOf(a2, group))?.state?.epoch === 2, "the commit in the inbox of the second client");
+  expect((await entryOf(a2, group))?.stalled).toBe(false);
+  expect((await entryOf(a2, group))?.number).toBe(3);
+});
+
+test("LIB-3: undelivered events go out when the connection opens", async () => {
+  const h = await startHarness();
+  running.push(h);
+  const a1 = await h.client("a1", "d1");
+  const a2 = await h.client("a2", "d2");
+  const group = await h.conversation(a1, a2);
+
+  // The message itself is not written: the event is stored in the undelivered events of the group.
+  a2.raw.failWrite(isMessageKey, "before");
+  expect((await a1.outbox.send(group, h.text("once"))).ok).toBe(true);
+  await waitFor(() => a2.raw.stops() === 1, "the refused write of the message");
+  expect(textsOf(a2.events)).toEqual([]);
+  expect((await entryOf(a2, group))?.undelivered).toHaveLength(1);
+
+  // After the restart the gateway sends the event again, and the test keeps it from the inbox.
+  a2.stop();
+  a2.raw.heal();
+  await a2.start({ keepEvent: [3] });
+  expect(textsOf(a2.events)).toEqual(["once"]);
+  expect((await entryOf(a2, group))?.undelivered).toEqual([]);
+  // The event that the test kept from the inbox gets no receipt.
+  expect(receiptsOf(a2, group)).toBe(0);
+});
+
+test("LIB-16: a commit in an event of the kind message is not applied", async () => {
+  const h = await startHarness();
+  running.push(h);
+  const a1 = await h.client("a1", "d1");
+  const a2 = await h.client("a2", "d2");
+  const group = await h.conversation(a1, a2);
+  const sender = await entryOf(a1, group);
+  if (sender?.state === null || sender === null) throw new Error("The first client has no state of the group.");
+  const made = value(await a1.engine.change(sender.state, [], [], true));
+
+  // The commit of the first client arrives in an event of the kind `message`.
+  expect(
+    await a2.inbox.handle({ type: "event", group_id: group, number: 3, kind: "message", epoch: 2, sender: "d1", message: made.commit, sequence: 1 }),
+  ).toEqual(success(undefined));
+  expect(a2.events.map((event) => event.kind)).toEqual(["undecryptable"]);
+  expect(receiptsOf(a2, group)).toBe(2);
+  const entry = await entryOf(a2, group);
+  expect(entry?.state?.epoch).toBe(1);
+  expect(entry?.number).toBe(3);
+});
+
+test("LIB-18: the accounts of an entry stay the accounts of its group", async () => {
+  const h = await startHarness();
+  running.push(h);
+  const a1 = await h.client("a1", "d1");
+  const a2 = await h.client("a2", "d2");
+  const group = await h.conversation(a1, a2);
+
+  // The first client removes the device of the second client.
+  const removed = await a1.outbox.commit(group, [], ["d2"]);
+  expect(removed.ok).toBe(true);
+  const entry = await entryOf(a1, group);
+  expect(entry?.accounts).toEqual(["a1", "a2"]);
+  expect(entry?.state?.leaves).toEqual(["d1"]);
+
+  // The recipient has no leaf in the state: nobody could read the message.
+  const outcome = await a1.outbox.send(group, h.text("nobody"));
+  expect(outcome.ok).toBe(false);
+  expect(!outcome.ok && outcome.kind === "failure" && outcome.reason).toBe("group");
+  expect(a1.connection.countSent("publish")).toBe(0);
+  expect((await entryOf(a1, group))?.outgoing).toEqual([]);
+});
+
+test("LIB-3: a welcome for a group that the device holds does not replace the entry", async () => {
+  const h = await startHarness();
+  running.push(h);
+  const a1 = await h.client("a1", "d1");
+  const a2 = await h.client("a2", "d2");
+  const group = await h.conversation(a1, a2);
+  const before = await entryOf(a2, group);
+  const receipts = receiptsOf(a2, group);
+
+  // A second welcome for the same group, which another state of the first client made with another key package of the second client.
+  const listed = (await h.available(a1, "a2"))[0];
+  if (listed === undefined) throw new Error("The second client has no key package.");
+  const taken = await h.call(a1, "POST", `/v1/accounts/a2/key-packages/${listed.id}/take`, { device_id: a1.deviceId });
+  expect(taken.status).toBe(200);
+  const answer: unknown = await taken.json();
+  if (typeof answer !== "object" || answer === null) throw new Error("The take route gave no key package.");
+  const made = value(await a1.engine.change(value(await a1.engine.create(group)), [JSON.stringify({ ...answer, account: "a2" })], [], true));
+
+  // The entry of the second client stays as it is, and the event gets its receipt.
+  expect(await a2.inbox.handle({ type: "event", group_id: group, number: 9, kind: "welcome", epoch: 2, sender: "d1", payload: made.welcome })).toEqual(
+    success(undefined),
+  );
+  expect(await entryOf(a2, group)).toEqual(before);
+  expect(receiptsOf(a2, group)).toBe(receipts + 1);
+  expect(a2.events).toEqual([]);
 });

@@ -14,6 +14,7 @@
 
 import { expect, test } from "bun:test";
 import type { Content } from "../src/client/content.ts";
+import type { GroupEntry } from "../src/client/groups.ts";
 import type { Identity } from "../src/client/identity.ts";
 import { toBase64Url } from "../src/client/keys.ts";
 import { openOutbox, type Outbox } from "../src/client/outbox.ts";
@@ -29,6 +30,7 @@ import {
   type MlsKeyPackage,
 } from "ts-mls";
 import {
+  deferred,
   entryOf,
   framesOf,
   isOutgoingKey,
@@ -39,6 +41,7 @@ import {
   startHarness,
   stubConnection,
   stubTokens,
+  textsOf,
   textOf,
   tick,
   value,
@@ -107,7 +110,7 @@ async function takeFor(h: Harness, taker: Client, account: string, count: number
 async function stubOutbox(
   clock: ManualClock,
   answer: (frame: object) => Outcome<object>,
-): Promise<{ group: string; connection: FaultConnection; outbox: Outbox; read: () => Promise<number> }> {
+): Promise<{ group: string; connection: FaultConnection; outbox: Outbox; read: () => Promise<number>; entry: () => Promise<GroupEntry | null> }> {
   const client = await localClient("a1", "d1");
   const group = await localGroup(client, "device", ["a1"]);
   const connection = stubConnection(answer);
@@ -117,6 +120,7 @@ async function stubOutbox(
     connection,
     outbox,
     read: async () => value(await client.groups.read(group))?.outgoing.length ?? 0,
+    entry: async () => value(await client.groups.read(group)),
   };
 }
 
@@ -290,9 +294,12 @@ test("LIB-18: an account whose devices are members already gets no commit", asyn
 test("LIB-18: a commit that lost a race sends its key packages again", async () => {
   const h = await startHarness();
   try {
+    // The first client keeps its storage to itself: no session of the gateway opens over it, so that no `resume` sends its pending commit.
     const a1 = await h.client("a1", "d1");
     const a2 = await h.client("a2", "d2");
-    const group = await h.group(a1, a2);
+    const client = await localClient("a1", "d1");
+    value(await client.book.pin("a2", a2.identity.identityKey, "invited"));
+    const group = await localGroup(client, "conversation", ["a1", "a2"]);
     const taken = (await h.available(a1, "a2"))[0];
     if (taken === undefined) throw new Error("The second client has no key package.");
     const takePath = `/v1/accounts/a2/key-packages/${taken.id}/take`;
@@ -306,7 +313,7 @@ test("LIB-18: a commit that lost a race sends its key packages again", async () 
         ? success({ type: "commit_result", group_id: group, epoch: 0, code: "conflict" })
         : success({ type: "commit_result", group_id: group, epoch: 1 });
     });
-    const outbox = openOutbox(connection, a1.tokens, a1.identity, a1.engine, a1.groups, a1.book, a1.store, h.clock);
+    const outbox = openOutbox(connection, a1.tokens, client.identity, client.engine, client.groups, client.book, client.store, h.clock);
 
     const pending = outbox.commit(group, ["a2"], []);
     await waitFor(() => connection.count("commit") === 1, "the first commit");
@@ -316,9 +323,21 @@ test("LIB-18: a commit that lost a race sends its key packages again", async () 
       return connection.count("commit") === 2;
     }, "the second commit after the wait of 30 seconds");
 
+    // No event of the accepted commit comes: after 30 seconds the call gives `unknown`, and the pending commit stays.
+    let done = false;
+    void pending.then(() => {
+      done = true;
+    });
+    for (let count = 0; count < 4 && !done; count += 1) {
+      h.clock.advance(30);
+      await tick();
+    }
     const committed = await within(pending, "the accepted commit");
-    expect(committed.ok).toBe(true);
-    expect(committed.ok && committed.value.epoch).toBe(1);
+    expect(committed).toEqual(unknown("The event of the accepted commit did not arrive."));
+    const entry = value(await client.groups.read(group));
+    expect(entry?.pending?.epoch).toBe(0);
+    expect(entry?.pending?.state.epoch).toBe(1);
+    expect(entry?.state?.epoch).toBe(0);
     // The key package was taken one time for the two attempts, and the second commit names it again.
     expect(h.requests("POST", takePath)).toBe(1);
     const frames = framesOf(connection, "commit");
@@ -341,7 +360,7 @@ test("LIB-9: the key packages are filled again after a taken key package", async
     const a2 = await h.client("a2", "d2");
     const a3 = await h.client("a3", "d3");
     const group = await h.group(a1, a2);
-    const path = "/v1/services/p1/key-packages";
+    const path = "/v1/services/client/key-packages";
 
     // The third client takes three of the five key packages of the first client, whose session stays open.
     await takeFor(h, a3, "a1", 3, "d1");
@@ -451,4 +470,170 @@ test("LIB-14: the outbox keeps no record of a message that it deleted", async ()
   const outbox = openOutbox(connection, stubTokens(clock), client.identity, client.engine, client.groups, client.book, client.store, clock);
   expect((await outbox.send(group, content(clock))).ok).toBe(false);
   expect(client.raw.keys().filter(isOutgoingKey)).toEqual([]);
+});
+
+test("LIB-18: a pending commit is sent again and is never replaced", async () => {
+  const h = await startHarness();
+  try {
+    const a1 = await h.client("a1", "d1");
+    const a2 = await h.client("a2", "d2");
+    const group = await h.group(a1, a2);
+
+    // The gateway accepts the commit and its answer is lost; the event of the commit waits in front of the inbox.
+    const gate = deferred();
+    a1.connection.holdEvent(1, gate.promise);
+    a1.connection.loseAnswer("commit", true);
+    expect(await a1.outbox.commit(group, ["a2"], [])).toEqual(unknown("The answer is lost."));
+    expect((await entryOf(a1, group))?.pending?.epoch).toBe(0);
+
+    // A second call plans no new commit: it sends the frame of the pending commit again.
+    const second = a1.outbox.commit(group, [], []);
+    await waitFor(() => a1.connection.count("commit") === 2, "the frame of the pending commit again");
+    const frames = framesOf(a1.connection, "commit");
+    expect(frames[1]?.payload).toBe(frames[0]?.payload);
+    expect(frames[1]?.epoch).toBe(0);
+    expect(frames[1]?.proposals).toEqual(frames[0]?.proposals);
+
+    // The gateway refuses the frame again with `conflict`; the own event takes the state of the pending commit.
+    gate.resolve();
+    const committed = await within(second, "the second call");
+    expect(committed.ok && committed.value.epoch).toBe(1);
+    const entry = await entryOf(a1, group);
+    expect(entry?.pending).toBeNull();
+    expect(entry?.state?.epoch).toBe(1);
+    expect(a1.connection.count("commit_invalid")).toBe(0);
+  } finally {
+    await h.stop();
+  }
+});
+
+test("LIB-18: a newer commit of another member clears the pending commit", async () => {
+  const h = await startHarness();
+  try {
+    const a1 = await h.client("a1", "d1");
+    const a2 = await h.client("a2", "d2");
+    const group = await h.conversation(a1, a2);
+
+    // The commit frame of the first client does not reach the gateway: its answer is not known.
+    a1.connection.dropNext("commit");
+    expect(await a1.outbox.commit(group, [], [])).toEqual(unknown("The frame is lost."));
+    expect((await entryOf(a1, group))?.pending).not.toBeNull();
+
+    // The second client commits at the epoch 1.
+    const committed = await a2.outbox.commit(group, [], []);
+    expect(committed.ok && committed.value.epoch).toBe(2);
+    await waitFor(async () => (await entryOf(a1, group))?.state?.epoch === 2, "the commit of the second client in the inbox of the first client");
+
+    // The inbox of the first client cleared the pending commit, and the next commit is planned at the epoch 2.
+    expect((await entryOf(a1, group))?.pending).toBeNull();
+    const again = await a1.outbox.commit(group, [], []);
+    expect(again.ok && again.value.epoch).toBe(3);
+    expect(framesOf(a1.connection, "commit").at(-1)?.epoch).toBe(2);
+  } finally {
+    await h.stop();
+  }
+});
+
+test("LIB-18: a conflict without a newer commit marks the group stalled", async () => {
+  const clock = manualClock();
+  let conflict = true;
+  const { group, connection, outbox, read, entry } = await stubOutbox(clock, (frame) =>
+    textOf(frame, "type") !== "publish"
+      ? failure("unexpected", "The stub session answers no such frame.")
+      : conflict
+        ? refused(frame, "conflict")
+        : published(frame),
+  );
+  const accepted: string[] = [];
+  outbox.onAccepted((messageId) => {
+    accepted.push(messageId);
+  });
+
+  const sending = outbox.send(group, content(clock));
+  await waitFor(() => connection.count("publish") === 1, "the frame of the message");
+  // No newer commit arrives within 30 seconds: the group is marked, and the message stays in the outbox.
+  clock.advance(30);
+  await tick();
+  expect(await within(sending, "the message")).toEqual(unknown("The gateway refused the message for its epoch."));
+  expect((await entry())?.stalled).toBe(true);
+  expect(await read()).toBe(1);
+  expect(connection.count("publish")).toBe(1);
+
+  // The message is tried again after 60 seconds, without a new connection.
+  conflict = false;
+  clock.advance(59);
+  await tick();
+  expect(connection.count("publish")).toBe(1);
+  clock.advance(1);
+  await waitFor(() => accepted.length === 1, "the message after 60 seconds");
+  expect(accepted).toEqual([`${group}/a1/m1`]);
+});
+
+test("LIB-14: a message that becomes failed is reported", async () => {
+  const clock = manualClock();
+  let open = false;
+  const { group, outbox } = await stubOutbox(clock, (frame) => {
+    if (textOf(frame, "type") !== "publish") return failure("unexpected", "The stub session answers no such frame.");
+    return open ? refused(frame, "forbidden") : unknown("The session is not open.");
+  });
+  const failed: string[] = [];
+  outbox.onFailed((messageId) => {
+    failed.push(messageId);
+  });
+
+  // The gateway refuses the message while it is sent.
+  open = true;
+  expect((await outbox.send(group, content(clock))).ok).toBe(false);
+  expect(failed).toEqual([`${group}/a1/m1`]);
+
+  // A second message stays in the outbox, and the gateway refuses it at the next start.
+  open = false;
+  expect(await outbox.send(group, { ...content(clock), id: "m2" })).toEqual(unknown("The session is not open."));
+  expect(failed).toEqual([`${group}/a1/m1`]);
+  open = true;
+  await outbox.resume();
+  expect(failed).toEqual([`${group}/a1/m1`, `${group}/a1/m2`]);
+  await outbox.resume();
+  expect(failed).toEqual([`${group}/a1/m1`, `${group}/a1/m2`]);
+});
+
+test("LIB-14: a message in the outgoing messages is sent once", async () => {
+  const clock = manualClock();
+  const { group, connection, outbox } = await stubOutbox(clock, () => unknown("The session is not open."));
+  expect(await outbox.send(group, content(clock))).toEqual(unknown("The session is not open."));
+  expect(await outbox.send(group, content(clock))).toEqual({
+    kind: "failure",
+    ok: false,
+    reason: "duplicate",
+    message: "The message was sent already.",
+  });
+  expect(connection.count("publish")).toBe(1);
+});
+
+test("LIB-14: a message that was sent already is refused", async () => {
+  const h = await startHarness();
+  try {
+    const a1 = await h.client("a1", "d1");
+    const a2 = await h.client("a2", "d2");
+    const group = await h.conversation(a1, a2);
+    const content = h.text("once");
+    expect(await a1.outbox.send(group, content)).toEqual(success(`${group}/a1/m1`));
+
+    // The inbox stored the own message: it is not in the outgoing messages any more.
+    await waitFor(async () => (await entryOf(a1, group))?.outgoing.length === 0, "the own event of the first client");
+    const frames = a1.connection.countSent("publish");
+    const state = (await entryOf(a1, group))?.state;
+    expect(await a1.outbox.send(group, content)).toEqual({
+      kind: "failure",
+      ok: false,
+      reason: "duplicate",
+      message: "The message was sent already.",
+    });
+    expect(a1.connection.countSent("publish")).toBe(frames);
+    expect((await entryOf(a1, group))?.state?.bytes).toBe(state?.bytes);
+    await waitFor(() => textsOf(a2.events).length === 1, "the message at the second client");
+    expect(textsOf(a2.events)).toEqual(["once"]);
+  } finally {
+    await h.stop();
+  }
 });

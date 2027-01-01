@@ -109,8 +109,8 @@ test("LIB-14: no state encrypts two messages", async () => {
 test("LIB-14: a retry uses the same idempotency key", async () => {
   const h = await startHarness();
   running.push(h);
-  // The first client runs without an inbox, so that its own message stays in its outbox until the retry.
-  const a1 = await h.client("a1", "d1", { inbox: false });
+  // The first client keeps the event of its own message from its inbox, so that the message stays in its outbox until the retry.
+  const a1 = await h.client("a1", "d1", { keepEvent: [3] });
   const a2 = await h.client("a2", "d2");
   const group = await h.conversation(a1, a2);
   const content = h.text("one message");
@@ -125,7 +125,7 @@ test("LIB-14: a retry uses the same idempotency key", async () => {
 
   // After the next connection the outbox sends the same bytes with the same key again.
   a1.stop();
-  await a1.start({ inbox: false });
+  await a1.start({ keepEvent: [3] });
   await waitFor(() => textsOf(a2.events).length === 1, "the message of the second client");
   const again = framesOf(a1.connection, "publish");
   expect(again).toHaveLength(1);
@@ -233,7 +233,7 @@ test("LIB-9: the key packages are filled again", async () => {
   running.push(h);
   const a1 = await h.client("a1", "d1");
   const a2 = await h.client("a2", "d2");
-  const path = "/v1/services/p1/key-packages";
+  const path = "/v1/services/client/key-packages";
   expect(h.requests("POST", path)).toBe(10);
   expect(await h.available(a1, "a1")).toHaveLength(5);
 
