@@ -98,6 +98,10 @@ interface Sockets {
   frames: SentFrame[];
   /** The next `event` frame of the kind `message` that the device receives is kept from its client. */
   holdMessage(deviceId: string): void;
+  /** Whether an `event` frame is kept from the client of the device. */
+  keepsMessage(deviceId: string): boolean;
+  /** Gives the `event` frame that was kept from the client of the device, if there is one. */
+  releaseMessage(deviceId: string): void;
   /** No socket opens any more. */
   refuse(): void;
   /** The number of sockets that were refused. */
@@ -189,11 +193,16 @@ const socketState = {
  * interface and records what the client sends.
  *
  * A test keeps the next `event` frame of the kind `message` of a device from
- * its client: that is an own event that the inbox of the device never gets.
+ * its client: that is an own event that the inbox of the device never gets,
+ * unless the test gives it to the client later.
  */
 class TestSocket extends RealSocket {
   /** The device of the session of the socket, which its `authenticate` frame names. */
   device: string | null = null;
+  /** The event that a test kept from the client of the socket. */
+  kept: MessageEvent | null = null;
+  /** The handler of the messages of the socket, which the client set. */
+  handler: ((event: MessageEvent) => void) | null = null;
 
   constructor(url: string | URL) {
     if (socketState.refuse) {
@@ -203,17 +212,25 @@ class TestSocket extends RealSocket {
     super(loopbackAddress(url), { headers: { origin: ALLOWED_ORIGIN } });
     socketState.open.push(this);
     const setter = Object.getOwnPropertyDescriptor(RealSocket.prototype, "onmessage")?.set;
-    let handler: ((event: MessageEvent) => void) | null = null;
     Object.defineProperty(this, "onmessage", {
       configurable: true,
-      get: () => handler,
+      get: () => this.handler,
       set: (value: ((event: MessageEvent) => void) | null) => {
-        handler = value;
+        this.handler = value;
         setter?.call(this, (event: MessageEvent) => {
-          if (value !== null && !kept(this, event.data)) value(event);
+          if (value === null) return;
+          if (keeps(this, event.data)) this.kept = event;
+          else value(event);
         });
       },
     });
+  }
+
+  /** Gives the event that a test kept to the client of the socket. */
+  release(): void {
+    const event = this.kept;
+    this.kept = null;
+    if (event !== null) this.handler?.(event);
   }
 
   override send(data: Parameters<WebSocket["send"]>[0]): void {
@@ -234,6 +251,16 @@ const sockets: Sockets = {
 
   holdMessage(deviceId: string): void {
     socketState.held.add(deviceId);
+  },
+
+  keepsMessage(deviceId: string): boolean {
+    return socketState.open.some((socket) => socket.device === deviceId && socket.kept !== null);
+  },
+
+  releaseMessage(deviceId: string): void {
+    for (const socket of socketState.open) {
+      if (socket.device === deviceId) socket.release();
+    }
   },
 
   refuse(): void {
@@ -269,7 +296,7 @@ function loopbackAddress(url: string | URL): string {
 }
 
 /** Whether a frame of the gateway is the `event` frame of a message that a test keeps from a device. */
-function kept(socket: TestSocket, data: unknown): boolean {
+function keeps(socket: TestSocket, data: unknown): boolean {
   if (typeof data !== "string" || socket.device === null || !socketState.held.has(socket.device)) return false;
   const frame = frameOf(data);
   if (frame === null || frame.type !== "event" || frame.kind !== "message") return false;
@@ -718,6 +745,40 @@ test("LIB-3 LIB-15: a restart loses no message", async () => {
   expect(value(await again.conversations.open("a1"))).toBe(groupOf(value(await first.send("a2", "third text"))));
   await a2.received("third text");
   expect(textsOf(a2)).toEqual(["first text", "second text", "third text"]);
+}, TEST_MS);
+
+test("LIB-24: a block holds in the application, and after an unblock both persons write again", async () => {
+  const run = await startRun();
+  const a1 = await person(run, "a1", "d1");
+  const a2 = await person(run, "a2", "d2");
+  const { a1: first, a2: second, group } = await connect(a1, a2);
+
+  // The gateway accepts a text of a2 before the block, and the event of that text is kept at the socket of a1.
+  run.sockets.holdMessage("d1");
+  value(await second.send("a1", "before the block"));
+  await a2.sent("before the block");
+  await waitFor(() => run.sockets.keepsMessage("d1"), "the event at the socket of a1");
+
+  // The block comes, and then the gateway delivers the event: it is not given to the application of a1.
+  value(await first.conversations.block("a2"));
+  expect(value(await first.conversations.blocks())).toEqual(["a2"]);
+  run.sockets.releaseMessage("d1");
+  await waitFor(() => run.sockets.count("d1", "receipt") >= 2, "the receipt of the event of the blocked account");
+  expect(textsOf(a1)).toEqual([]);
+  expect(await a1.store.list("message/")).toEqual([]);
+  expect((await second.send("a1", "while blocked")).ok).toBe(false);
+
+  // The unblock sets the grant again, and both persons write in the same conversation.
+  value(await first.conversations.unblock("a2"));
+  expect(value(await first.conversations.blocks())).toEqual([]);
+  const again = value(await second.send("a1", "after the unblock"));
+  expect(groupOf(again)).toBe(group);
+  await a1.received("after the unblock");
+  const mine = value(await first.send("a2", "from a1 again"));
+  expect(groupOf(mine)).toBe(group);
+  await a2.received("from a1 again");
+  expect(textsOf(a1)).toEqual(["after the unblock"]);
+  expect(textsOf(a2)).toEqual(["from a1 again"]);
 }, TEST_MS);
 
 test("LIB-2: the gateway holds no text", async () => {

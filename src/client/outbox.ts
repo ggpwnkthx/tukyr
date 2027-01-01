@@ -116,6 +116,35 @@
  * `failure("conflict", "The group changes too often.")`. When no newer commit
  * comes within 30 seconds, the outbox marks the group `stalled`.
  *
+ * ## A replacement
+ *
+ * `commit(groupId, add, remove, replace)` removes a leaf of `replace` only
+ * when the commit adds a device of the account of that leaf, and a leaf that
+ * names no leaf of that account is left out. A device that `change` refuses,
+ * an account whose devices are members already and an account without an
+ * available key package therefore leave the leaf in the group: the outbox
+ * never removes a leaf alone, whatever the gateway claims about the members
+ * of the group. A call whose additions and removals come to nothing sends no
+ * commit and gives the state of the group as a success.
+ *
+ * ## One attempt
+ *
+ * `probe(groupId)` sends one commit without proposals and gives the state
+ * after it. The first `conflict` ends it: it waits for no newer commit and
+ * plans no further commit. The gateway accepts a commit only for a group
+ * that it holds and that is unbroken, so a success proves both, and a
+ * `conflict` tells that the group is broken or that the gateway holds a
+ * newer commit.
+ *
+ * ## The codes of the gateway
+ *
+ * The code of a `commit_result` or `error` frame is the reason of the failure
+ * of `commit` and `probe` when it is one of the seven codes of table 4 of the
+ * specification of messaging, which are the codes that the gateway documents
+ * for an `error` frame. Every other code, and an answer without a code, gives
+ * the reason `refused`. A `publish` frame gives `refused` for every code but
+ * `conflict` and `rate_limited`.
+ *
  * ## The key packages of the device
  *
  * After each connection and after each key package that it took, the outbox
@@ -148,10 +177,24 @@ export interface Outbox {
   onFailed(handler: (messageId: string) => void): void;
   /** Sends a message to a group and gives the identifier of the message. */
   send(groupId: string, content: Content): Promise<Outcome<string>>;
-  /** Makes one commit that adds the devices of the accounts of `add` and removes the leaves of `remove`. */
-  commit(groupId: string, add: string[], remove: string[]): Promise<Outcome<GroupState>>;
+  /**
+   * Makes one commit that adds the devices of the accounts of `add` and removes the leaves of `remove`.
+   *
+   * A leaf of `replace` is removed only when the commit adds a device of the account of that leaf.
+   */
+  commit(groupId: string, add: string[], remove: string[], replace?: Replacement[]): Promise<Outcome<GroupState>>;
+  /** Sends one commit without proposals and gives the state after it; the first `conflict` ends it. */
+  probe(groupId: string): Promise<Outcome<GroupState>>;
   /** Sends each message in the state `sending` again, after a connection. */
   resume(): Promise<void>;
+}
+
+/** A leaf that a commit removes only when the commit adds a device of the same account. */
+export interface Replacement {
+  /** The account of the leaf. */
+  account: string;
+  /** The device identifier of the leaf, as `GroupState.leaves` holds it. */
+  leaf: string;
 }
 
 /** The topic of every message of the library. */
@@ -201,6 +244,33 @@ const KEY_BYTES = 16;
 /** The reasons of `change` that refuse one key package and no other part of the change. */
 const REFUSALS: ReadonlySet<string> = new Set(["certificate", "leaf_key", "unknown_member", "changed_key", "other_account", "key_package"]);
 
+/** The codes of table 4 of the specification of messaging: the codes that the gateway documents for an `error` frame. */
+const DOCUMENTED_CODES: ReadonlySet<string> = new Set([
+  "bad_request",
+  "unauthorized",
+  "forbidden",
+  "not_found",
+  "conflict",
+  "too_large",
+  "rate_limited",
+]);
+
+/**
+ * The reason of a failure for the code of an answer of the gateway.
+ *
+ * A code that the gateway documents is the reason; every other code, and an
+ * answer without a code, gives `refused`.
+ */
+export function frameReason(code: string | null): string {
+  return code !== null && DOCUMENTED_CODES.has(code) ? code : "refused";
+}
+
+/** Whether the record that is stored for a message says that the gateway accepted it. */
+export function isSentRecord(text: string | null): boolean {
+  const record = parseRecord(text);
+  return record !== null && record.state === SENT;
+}
+
 const MESSAGES = {
   group: "The group is not known.",
   channel: "The group has no recipient.",
@@ -236,6 +306,21 @@ interface OutgoingRecord {
   key: string;
   state: string;
   nextAt: number;
+}
+
+/** The record of a message, or `null` when the storage holds no valid record. */
+function parseRecord(text: string | null): OutgoingRecord | null {
+  if (text === null) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!isRecord(value)) return null;
+  const { key, state, nextAt } = value;
+  if (typeof key !== "string" || (state !== SENDING && state !== SENT) || !isWhole(nextAt)) return null;
+  return { key, state, nextAt };
 }
 
 /** A key package that the outbox took for a device of an account of `add`. */
@@ -529,21 +614,6 @@ export function openOutbox(
     return refilling;
   }
 
-  /** The record of a message, or `null` when the storage holds no valid record. */
-  function parseRecord(text: string | null): OutgoingRecord | null {
-    if (text === null) return null;
-    let value: unknown;
-    try {
-      value = JSON.parse(text);
-    } catch {
-      return null;
-    }
-    if (!isRecord(value)) return null;
-    const { key, state, nextAt } = value;
-    if (typeof key !== "string" || (state !== SENDING && state !== SENT) || !isWhole(nextAt)) return null;
-    return { key, state, nextAt };
-  }
-
   /**
    * Marks a message `sent` and calls the handlers of `onAccepted`.
    *
@@ -753,6 +823,7 @@ export function openOutbox(
     held: Held[],
     remove: string[],
     named: boolean,
+    replace: Replacement[],
   ): Promise<Outcome<{ entry: GroupEntry | null; result: Plan }>> {
     const state = entry?.state ?? null;
     if (entry === null || state === null) return failure("group", MESSAGES.group);
@@ -763,13 +834,15 @@ export function openOutbox(
     let firstRefusal: Failure | null = null;
     const refused = new Set<string>();
     for (;;) {
-      const changed = await engine.change(state, remaining.map((item) => item.entry), remove, true);
+      // The leaves of `replace` go with the devices that are still in the commit: a leaf whose account gets no device stays.
+      const removals = removalsOf(state, remaining, remove, replace);
+      const changed = await engine.change(state, remaining.map((item) => item.entry), removals, true);
       if (changed.ok) {
         const pending: PendingCommit = {
           commit: changed.value.commit,
           state: changed.value.state,
           epoch: state.epoch,
-          proposals: proposalsOf(remaining, changed.value.welcome, remove),
+          proposals: proposalsOf(remaining, changed.value.welcome, removals),
         };
         return success({ entry: { ...entry, pending }, result: { kind: "commit", pending } });
       }
@@ -778,7 +851,7 @@ export function openOutbox(
       // The set is refused as a whole: each key package alone tells which device is left out.
       const good: Held[] = [];
       for (const candidate of remaining) {
-        const alone = await engine.change(state, [candidate.entry], remove, true);
+        const alone = await engine.change(state, [candidate.entry], removals, true);
         if (alone.ok) {
           good.push(candidate);
           continue;
@@ -871,8 +944,12 @@ export function openOutbox(
     await clearPending(groupId, pending.commit);
   }
 
-  /** Makes one commit of a group: it takes key packages, stores `pending` and sends the frame outside of the turn of the group. */
-  async function commitGroup(groupId: string, add: string[], remove: string[]): Promise<Outcome<GroupState>> {
+  /**
+   * Makes one commit of a group: it takes key packages, stores `pending` and sends the frame outside of the turn of the group.
+   *
+   * `attempts` is the number of further commits that a `conflict` may cost: the first `conflict` beyond it ends the call.
+   */
+  async function commitGroup(groupId: string, add: string[], remove: string[], replace: Replacement[], attempts: number): Promise<Outcome<GroupState>> {
     let held: Held[] | null = null;
     let conflicts = 0;
     for (;;) {
@@ -904,14 +981,14 @@ export function openOutbox(
             return unknown(MESSAGES.commit_conflict);
           }
           conflicts += 1;
-          if (conflicts > MAX_ATTEMPTS) return failure("conflict", MESSAGES.conflict);
+          if (conflicts > attempts) return failure("conflict", MESSAGES.conflict);
           continue;
         }
         if (type !== "commit_result" && type !== "error") return unknown(MESSAGES.answer);
         // The gateway refused this very frame: it was not accepted before.
         const cleared = await clearPending(groupId, pending.commit);
         if (!cleared.ok) return cleared;
-        return failure(code ?? "refused", MESSAGES.commit_refused);
+        return failure(frameReason(code), MESSAGES.commit_refused);
       }
 
       if (held === null) {
@@ -919,7 +996,7 @@ export function openOutbox(
         if (!taken.ok) return taken;
         held = taken.value;
       }
-      const planned = await groups.update(groupId, (current) => plan(current, held ?? [], remove, add.length > 0));
+      const planned = await groups.update(groupId, (current) => plan(current, held ?? [], remove, add.length > 0 || replace.length > 0, replace));
       if (!planned.ok) return planned;
       const next = planned.value;
       if (next.kind === "none") return success(next.state);
@@ -939,14 +1016,14 @@ export function openOutbox(
         if (type !== "commit_result" && type !== "error") return unknown(MESSAGES.answer);
         const cleared = await clearPending(groupId, made.commit);
         if (!cleared.ok) return cleared;
-        return failure(code ?? "refused", MESSAGES.commit_refused);
+        return failure(frameReason(code), MESSAGES.commit_refused);
       }
 
       // The gateway refused the commit: it is not in doubt any more, and a newer commit moves the group on.
       const cleared = await clearPending(groupId, made.commit);
       if (!cleared.ok) return cleared;
       conflicts += 1;
-      if (conflicts > MAX_ATTEMPTS) return failure("conflict", MESSAGES.conflict);
+      if (conflicts > attempts) return failure("conflict", MESSAGES.conflict);
       const ready = await waitFor(groupId, () => newer(groupId, made.epoch), CONFLICT_WAIT_SECONDS);
       if (!ready) {
         const marked = await markStalled(groupId);
@@ -961,6 +1038,19 @@ export function openOutbox(
     if (!found.ok) return false;
     const state = found.value?.state ?? null;
     return state !== null && state.epoch > epoch;
+  }
+
+  /** Runs a call of `commit` or `probe` for a group after the calls that were started before it for that group. */
+  function inCommitTurn<T>(groupId: string, operation: () => Promise<Outcome<T>>): Promise<Outcome<T>> {
+    const previous = commitTurns.get(groupId) ?? Promise.resolve();
+    const result = previous.then(operation).catch(() => unknown(MESSAGES.commit_fault));
+    const tail = result.then(settled, settled);
+    commitTurns.set(groupId, tail);
+    void tail.then(() => {
+      // A later call has its own entry, which stays until that call is done.
+      if (commitTurns.get(groupId) === tail) commitTurns.delete(groupId);
+    });
+    return result;
   }
 
   /** Sends each message in the state `sending` again, with the bytes and the key that are stored for it. */
@@ -1034,16 +1124,12 @@ export function openOutbox(
       return startDelivery(groupId, messageId);
     },
 
-    commit(groupId: string, add: string[], remove: string[]): Promise<Outcome<GroupState>> {
-      const previous = commitTurns.get(groupId) ?? Promise.resolve();
-      const result = previous.then(() => commitGroup(groupId, add, remove)).catch(() => unknown(MESSAGES.commit_fault));
-      const tail = result.then(settled, settled);
-      commitTurns.set(groupId, tail);
-      void tail.then(() => {
-        // A later call has its own entry, which stays until that call is done.
-        if (commitTurns.get(groupId) === tail) commitTurns.delete(groupId);
-      });
-      return result;
+    commit(groupId: string, add: string[], remove: string[], replace: Replacement[] = []): Promise<Outcome<GroupState>> {
+      return inCommitTurn(groupId, () => commitGroup(groupId, add, remove, replace, MAX_ATTEMPTS));
+    },
+
+    probe(groupId: string): Promise<Outcome<GroupState>> {
+      return inCommitTurn(groupId, () => commitGroup(groupId, [], [], [], 0));
     },
 
     resume,
@@ -1063,6 +1149,22 @@ function targetOf(entry: GroupEntry, account: string): { channel: string; recipi
   const others = entry.accounts.filter((name) => name !== account);
   const recipient = others[0];
   return others.length === 1 && recipient !== undefined ? { channel: entry.kind, recipient } : null;
+}
+
+/**
+ * The leaves that a commit removes: the leaves of `remove`, and the leaves of `replace` whose account gets a device in the commit.
+ *
+ * A leaf of `replace` that is no leaf of its account is left out, like a leaf whose account gets no device.
+ */
+function removalsOf(state: GroupState, remaining: Held[], remove: string[], replace: Replacement[]): string[] {
+  const leaves = [...remove];
+  for (const item of replace) {
+    const index = state.leaves.indexOf(item.leaf);
+    if (index === -1 || state.accounts[index] !== item.account) continue;
+    if (!remaining.some((held) => held.account === item.account) || leaves.includes(item.leaf)) continue;
+    leaves.push(item.leaf);
+  }
+  return leaves;
 }
 
 /** The proposals of a commit: one add for each taken key package, then one remove for each leaf. */

@@ -32,6 +32,24 @@
  * `open` when the contact is not accepted yet, and before the inbox joins a
  * group.
  *
+ * A redemption is under way from the moment its link is stored until the
+ * answer of the gateway to its request. The gateway answers a read of the
+ * redemption with `not_found` when it holds no redemption of this account
+ * for the invite, and a read that it took before the request of the
+ * redemption says so although the redemption arrives right after it. A
+ * refresh therefore leaves a link alone when a request for it was under way
+ * when its read started, or started while its read was on its way: the
+ * answer of that request decides, and the link stays. It happens by itself
+ * when a client redeems a link right after its start, because the connection
+ * runs a refresh as it opens.
+ *
+ * A stored link whose request never arrived, because the application stopped
+ * between the two or because the answer was lost, is sent again by the next
+ * refresh: the link is stored, so its acceptance can be sealed again. That
+ * is the answer for a read that gives `not_found` while no request for the
+ * link is under way. A link that the gateway refuses then is removed, so
+ * that no link stays for ever without a redemption.
+ *
  * ## A conversation
  *
  * `open` gives the identifier of the unbroken conversation with an accepted
@@ -68,7 +86,9 @@
  *   group. The entry lost to the group of the other side: it is removed, and
  *   `open` takes the old conversation or waits for the welcome of the other
  *   group.
- * - Any other refusal removes the entry as well.
+ * - Any other refusal removes the entry as well. Its code is the reason of
+ *   the failure when the gateway documents that code; every other code gives
+ *   `refused`.
  *
  * An entry with a pending commit, or one whose creation this module saw, is
  * not asked again. A commit may give `unknown` although it succeeds later:
@@ -80,11 +100,29 @@
  * proves that the old group is broken. `open` stores the entry of a new
  * group and sends `create_group` for it. When the gateway answers
  * `conflict` and this device holds a stalled entry of the same accounts, the
- * old group is intact: the new entry is removed, the mark is taken off the
- * old entry and its identifier is given at once. When `create_group`
- * succeeds, the old group was broken: the texts that are still in `outgoing`
- * of the old group are sent in the new conversation with the same content
- * id, each one time.
+ * gateway holds an unbroken group of these accounts: the old one, whose mark
+ * was a suspicion, or a new one that the other side created at this moment.
+ * The new entry is removed, and one commit without proposals goes to the
+ * old group, which the gateway accepts only for a group that is unbroken.
+ * Then:
+ *
+ * - the commit is accepted: the old group is intact, its mark is taken off
+ *   and its identifier is given at once;
+ * - the welcome of another group of the same accounts arrives: a group that
+ *   was joined by a welcome for the same two accounts is proof that the old
+ *   one is over. `open` gives the identifier of the new group, and the texts
+ *   that are still in `outgoing` of the old group are sent in the new
+ *   conversation with the same content id, each one time;
+ * - a newer commit of the old group arrives: the old group is intact, and
+ *   its identifier is given;
+ * - none of them comes within 30 seconds: the failure `conflict` is given.
+ *
+ * So two devices that hold the same broken group as stalled and that open at
+ * one moment end in the conversation of the side whose `create_group`
+ * succeeded, and no text is sent to the broken group in between. When
+ * `create_group` succeeds, the old group was broken: the texts that are
+ * still in `outgoing` of the old group are sent in the new conversation with
+ * the same content id, each one time.
  *
  * A conversation that is over is replaced in the same way. The gateway
  * refuses a second unbroken group of the same accounts, so this device
@@ -99,6 +137,16 @@
  * to be moved into it. A move that a stop interrupted is finished when the
  * conversations open and by the next `open`; a text that is in the new
  * conversation already is not sent again.
+ *
+ * A text that the gateway accepted in the old conversation is not moved: its
+ * own event takes it over in the old group, and a second copy in the new
+ * conversation would reach the receiver twice. A text whose answer is not
+ * known is moved. A text that stays in the old group is sent again there
+ * after every connection, although the gateway refuses a group that is
+ * broken: it reaches nobody, and no failure tells the person. A text that
+ * is moved reaches the receiver twice only when the gateway accepted it in
+ * the old group and its answer was lost; both copies carry the same content
+ * id.
  *
  * When the gateway answers `create_group` with `conflict` and this device
  * holds no stalled or over entry, the other side created the conversation:
@@ -116,8 +164,11 @@
  * names another account or another identity key than the pinned key, or whose
  * account is no contact, is left out, and no commit frame leaves when no
  * device of the account passes. The handler itself adds only accounts of the
- * conversation that are not blocked, and it commits each pending removal that
- * names a leaf of the group other than the leaf of this device.
+ * conversation that are not blocked. It follows a removal only as the
+ * replacement of a device: the same commit adds a device of the account of
+ * the removed leaf, which the group engine accepts with `checkMember`. A
+ * removal alone is ignored, so that a false claim of the gateway cannot
+ * remove a device from a conversation.
  *
  * A commit waits for its own event. The handler starts the commit and
  * returns, outside of the turn of the group and outside of the turn of the
@@ -144,6 +195,26 @@
  * the block and is tried again after the next connection. A redemption of a
  * blocked account is declined and is no message request.
  *
+ * The block holds in the application as well. The inbox gets an `EventRule`
+ * that refuses the sender of a message whose account is blocked: such a
+ * message, whatever its kind, advances the state of its group and gets its
+ * receipt, and it is neither stored nor given to the application, and it
+ * changes no timer. That is the fate of a message that the gateway accepted
+ * before the block as well as of a message that a dishonest gateway delivers
+ * after it. An event of a blocked account that is still in `undelivered`
+ * when the block comes is dropped with its stored copy. The rule reads the
+ * mark of the block in the storage and takes no turn.
+ *
+ * `unblock` sets the grant of an accepted contact at the gateway again and
+ * removes the block only then: a grant that fails keeps the block. An
+ * account that is no accepted contact gets no grant, and an account that is
+ * not blocked is left as it is. `blocks` lists the blocked accounts. The
+ * calls of `block` and `unblock` for one account run one after the other,
+ * and the removal of the grants after a connection takes the same turn: it
+ * looks at the block of each account in the turn of that account, so that it
+ * never removes the grant of an account that was unblocked after the list
+ * was read.
+ *
  * ## What is stored
  *
  * | Name | Value |
@@ -164,11 +235,11 @@ import type { Connection } from "./connection.ts";
 import type { ContactBook } from "./contacts.ts";
 import { messageKey, onGroupChange, outgoingKey, type GroupBook, type GroupEntry } from "./groups.ts";
 import type { Identity } from "./identity.ts";
-import type { Inbox, JoinRule } from "./inbox.ts";
+import type { EventRule, Inbox, JoinRule } from "./inbox.ts";
 import { createInviteLink, openAcceptance, parseInviteLink, redemptionKey, sealAcceptance, type InviteLink } from "./invites.ts";
 import { toBase64Url } from "./keys.ts";
 import type { GroupCrypto, GroupEngine } from "./mls.ts";
-import type { Outbox } from "./outbox.ts";
+import { frameReason, isSentRecord, type Outbox, type Replacement } from "./outbox.ts";
 import type { SealedStore } from "./store.ts";
 import { gatewayOrigin, type ConnectionTokens } from "./token.ts";
 
@@ -178,6 +249,10 @@ export interface Conversations {
   open(account: string): Promise<Outcome<string>>;
   /** Blocks an account: no message of it reaches this account any more, and it gets no sign of the block. */
   block(account: string): Promise<Outcome<void>>;
+  /** Unblocks an account: an accepted contact gets its grant at the gateway again, and only then is the block removed. */
+  unblock(account: string): Promise<Outcome<void>>;
+  /** The blocked accounts. */
+  blocks(): Promise<Outcome<string[]>>;
   /** Whether an account is blocked. A storage that cannot tell counts as blocked. */
   blocked(account: string): Promise<boolean>;
 }
@@ -321,6 +396,14 @@ interface Refreshed {
   held: Failure | Unknown | null;
 }
 
+/** What the requests that send the acceptance of an invite had done. */
+interface Posts {
+  /** The number of requests that started. */
+  begun: number;
+  /** The number of requests that ended. */
+  ended: number;
+}
+
 /** The pending changes of a group in a `group_sync` frame. */
 interface SyncFrame {
   groupId: string;
@@ -352,6 +435,10 @@ export function openConversations(
   const me = identity.account;
   /** The call of `open` that runs for each account. */
   const opens = new Map<string, Promise<unknown>>();
+  /** The call of `block` or `unblock` that runs for each account. */
+  const blockTurns = new Map<string, Promise<unknown>>();
+  /** The requests that send the acceptance of an invite, by the identifier of the invite. */
+  const posts = new Map<string, Posts>();
   /** The run of `refresh` that runs, after the runs that were started before it. */
   let refreshing: Promise<unknown> = Promise.resolve();
   /** The identifiers of the groups whose creation this module saw. */
@@ -491,11 +578,18 @@ export function openConversations(
 
   /** Reads one stored redemption: it pins the key of the link for the state `accepted` and removes the link for `declined`. */
   async function refreshOne(link: InviteLink): Promise<Outcome<void>> {
+    // The counts are copied: the requests that start from now on change the counts of the map.
+    const before = { ...(posts.get(link.id) ?? { begun: 0, ended: 0 }) };
     const answer = await request("GET", `/v1/invites/${encodeURIComponent(link.id)}/redemption`);
     if (!answer.ok) {
-      // The invite is gone, or another account redeemed it: the link is of no use any more.
-      if (answer.kind === "failure" && answer.reason === "not_found") return forget(link);
-      return answer;
+      if (answer.kind !== "failure" || answer.reason !== "not_found") return answer;
+      // The gateway holds no redemption of this account for the invite. A request that was under way when the read
+      // started, or that started while the read was on its way, may come after the read at the gateway: the answer
+      // of that request decides, and the link stays until then.
+      const now = posts.get(link.id) ?? { begun: 0, ended: 0 };
+      if (before.ended < before.begun || now.begun !== before.begun) return success(undefined);
+      // No request is under way: the acceptance never arrived, and the stored link is sent again.
+      return send(link);
     }
     const value = await json(answer.value);
     if (!value.ok) return value;
@@ -578,6 +672,39 @@ export function openConversations(
       return removed.ok ? failure("link", MESSAGES.link) : removed;
     }
     return success(undefined);
+  }
+
+  /**
+   * Sends the acceptance of a link to the gateway.
+   *
+   * A link that the gateway refuses is removed. A link whose answer is not known stays: a later refresh reads its
+   * redemption or sends it again.
+   */
+  async function send(link: InviteLink): Promise<Outcome<void>> {
+    const count = posts.get(link.id) ?? { begun: 0, ended: 0 };
+    count.begun += 1;
+    posts.set(link.id, count);
+    let answer: Outcome<Response>;
+    try {
+      answer = await request("POST", `/v1/invites/${encodeURIComponent(link.id)}/redemption`, {
+        key: await redemptionKey(link),
+        acceptance: await sealAcceptance(link, identity),
+      });
+    } catch {
+      return unknown(MESSAGES.fault);
+    } finally {
+      count.ended += 1;
+    }
+    if (answer.ok) return redeemed(link, answer.value);
+    // A link whose key is wrong or whose invite is gone is of no use. An invite that is used may be the
+    // redemption of this account whose answer was lost.
+    if (answer.kind !== "failure") return answer;
+    if (answer.reason === "conflict") return settleUsed(link, answer);
+    if (answer.reason === "refused" || answer.reason === "not_found" || answer.reason === "bad_request") {
+      const removed = await forget(link);
+      return removed.ok ? answer : removed;
+    }
+    return answer;
   }
 
   /** The answer to a redemption whose invite the gateway holds as used: it is this account's when the gateway gives its redemption. */
@@ -697,6 +824,10 @@ export function openConversations(
    * sender and that content id. The outbox refuses a text that is in the new conversation already, so a move that
    * is repeated sends nothing twice. A text that is in the new conversation, or that the gateway refused, leaves
    * the old group with its record; a text that is in neither stays for the next move.
+   *
+   * A text that the gateway accepted in the old conversation stays there with its record: its own event takes it
+   * over, and a copy in the new conversation would reach the receiver a second time. A text whose answer is not
+   * known is moved. A record that cannot be read ends the move before that text: nothing is decided on a guess.
    */
   async function moveTexts(sourceId: string, newId: string): Promise<Outcome<void>> {
     const found = await groups.read(sourceId);
@@ -705,6 +836,9 @@ export function openConversations(
     if (entry === null) return success(undefined);
     let first: Failure | Unknown | null = null;
     for (const message of [...entry.outgoing]) {
+      const record = await store.read(outgoingKey(message.messageId));
+      if (!record.ok) return record;
+      if (isSentRecord(record.value)) continue;
       const sent = await outbox.send(newId, message.content);
       // The outbox stores a message in its group before it sends it: a text that is there is moved, whatever became of its frame.
       const over =
@@ -743,8 +877,14 @@ export function openConversations(
     return remember(account, { group: target, from: null });
   }
 
-  /** Waits for the welcome of a conversation that the other side created, at most 30 seconds of the runtime. */
-  function waitForWelcome(account: string): Promise<Outcome<string>> {
+  /**
+   * Waits for the welcome of a conversation that the other side created, at most 30 seconds of the runtime.
+   *
+   * With `old`, the wait ends as well when a commit of the group `old.id` moved its state beyond the epoch
+   * `old.epoch`: the gateway accepted a commit for that group, so it holds the group as one that is unbroken, and
+   * the identifier of that group is given.
+   */
+  function waitForWelcome(account: string, old: { id: string; epoch: number } | null): Promise<Outcome<string>> {
     return new Promise((resolve) => {
       let finished = false;
       const finish = (outcome: Outcome<string>): void => {
@@ -759,6 +899,10 @@ export function openConversations(
           const found = await groups.read(groupId);
           if (!found.ok || found.value === null) return;
           const entry = found.value;
+          if (old !== null && groupId === old.id) {
+            if (entry.state !== null && entry.state.epoch > old.epoch) finish(success(old.id));
+            return;
+          }
           if (entry.state === null || entry.stalled || !isConversation(entry, account) || !isUsable(entry, account)) return;
           const remembered = await remember(account, { group: groupId, from: null });
           finish(remembered.ok ? success(groupId) : remembered);
@@ -796,7 +940,7 @@ export function openConversations(
         const code = textOf(answer.value, "code");
         if (code !== "conflict") {
           const removed = await remove(id);
-          return removed.ok ? failure(code ?? "refused", MESSAGES.group) : removed;
+          return removed.ok ? failure(frameReason(code), MESSAGES.group) : removed;
         }
         // The gateway holds an unbroken group of these accounts: this one, whose answer was lost, or another one.
         // The commit of `join` tells the two apart.
@@ -822,6 +966,34 @@ export function openConversations(
     created.add(id);
     const settled = await settle(account, sources, id);
     return settled.ok ? success(id) : settled;
+  }
+
+  /** Gives the identifier of an old group that is intact: its mark is taken off, and a move that a stop interrupted is still to be finished. */
+  async function intact(account: string, groupId: string, pending: string | null): Promise<Outcome<string>> {
+    const cleared = await clearStalled(groupId);
+    if (!cleared.ok) return cleared;
+    const remembered = await remember(account, { group: groupId, from: pending !== groupId ? pending : null });
+    return remembered.ok ? success(groupId) : remembered;
+  }
+
+  /**
+   * Decides which conversation with an account is the one, after the gateway answered `conflict` to the creation of a new group while this device holds a stalled entry of the same accounts.
+   *
+   * The gateway holds an unbroken group of these accounts: the old one, whose mark was a suspicion, or a new one
+   * that the other side created. One commit without proposals goes to the old group, which the gateway accepts only
+   * for a group that is unbroken. A refusal leaves two proofs to wait for: the welcome of another group of the same
+   * accounts, which proves that the old one is over, or a newer commit of the old group, which proves that it is
+   * unbroken. Without either within 30 seconds the failure `conflict` is given.
+   */
+  async function afterConflict(account: string, source: Conversation, epoch: number, pending: string | null): Promise<Outcome<string>> {
+    const probed = await outbox.probe(source.id);
+    const proof = probed.ok ? success(source.id) : await waitForWelcome(account, { id: source.id, epoch });
+    if (!proof.ok) return proof;
+    if (proof.value === source.id) return intact(account, source.id, pending);
+    // The texts that wait in the old group go into the group of the other side.
+    const sources = [...new Set([source.id, pending].filter((id): id is string => id !== null && id !== undefined))];
+    const settled = await settle(account, sources, proof.value);
+    return settled.ok ? success(proof.value) : settled;
   }
 
   /** Creates the conversation with an account and adds the account to it. */
@@ -865,18 +1037,19 @@ export function openConversations(
       // The identifier is new and the gateway refused it: the entry is removed.
       const removed = await remove(groupId);
       if (!removed.ok) return removed;
-      if (code !== "conflict") return failure(code ?? "refused", MESSAGES.group);
-      if (source === null) return waitForWelcome(account);
-      // The old group is intact.
+      if (code !== "conflict") return failure(frameReason(code), MESSAGES.group);
+      if (source === null) return waitForWelcome(account, null);
       const found = await groups.read(source.id);
       if (!found.ok) return found;
       const old = found.value;
-      if (old === null || !isUsable(old, account)) return failure("over", MESSAGES.over);
-      const cleared = await clearStalled(source.id);
-      if (!cleared.ok) return cleared;
-      // A move that a stop interrupted is still to be finished.
-      const remembered = await remember(account, { group: source.id, from: pending !== source.id ? pending : null });
-      return remembered.ok ? success(source.id) : remembered;
+      if (old === null) return waitForWelcome(account, null);
+      if (!old.stalled) {
+        // The entry is not a stalled one: it is over, and a device that was removed cannot tell whose group the gateway holds.
+        if (!isUsable(old, account)) return failure("over", MESSAGES.over);
+        // A commit was applied while the frame was on its way: the old group is the conversation.
+        return intact(account, source.id, pending);
+      }
+      return afterConflict(account, source, old.state?.epoch ?? 0, pending);
     }
     if (type !== "group_created" || textOf(answer.value, "group_id") !== groupId) return unknown(MESSAGES.bad_answer);
     created.add(groupId);
@@ -978,11 +1151,37 @@ export function openConversations(
     return answer.ok ? success(undefined) : answer;
   }
 
+  /** Sets at the gateway the grant that lets an account write to this account. */
+  async function grant(account: string): Promise<Outcome<void>> {
+    const answer = await request("PUT", `/v1/accounts/${encodeURIComponent(me)}/grants/${encodeURIComponent(account)}`);
+    return answer.ok ? success(undefined) : answer;
+  }
+
+  /** Runs an operation on the block of an account after the operations that were started before it on that account. */
+  function onBlockTurn<T>(account: string, operation: () => Promise<Outcome<T>>): Promise<Outcome<T>> {
+    const previous = blockTurns.get(account) ?? Promise.resolve();
+    const result = previous.then(operation).catch(() => unknown(MESSAGES.fault));
+    const tail = result.then(settled, settled);
+    blockTurns.set(account, tail);
+    void tail.then(() => {
+      // A later call has its own entry, which stays until that call is done.
+      if (blockTurns.get(account) === tail) blockTurns.delete(account);
+    });
+    return result;
+  }
+
   /** Removes the grant of each blocked account again. */
   async function revokeBlocked(): Promise<void> {
     const names = await store.list(BLOCK_PREFIX);
     if (!names.ok) return;
-    for (const name of names.value) await revoke(name.slice(BLOCK_PREFIX.length));
+    for (const name of names.value) {
+      const account = name.slice(BLOCK_PREFIX.length);
+      // The block is looked at in the turn of the account: an account that was unblocked after the list keeps its grant.
+      await onBlockTurn(account, async () => {
+        if (!(await blocked(account))) return success(undefined);
+        return revoke(account);
+      });
+    }
   }
 
   /** The pending changes of a group, as far as the device may follow them. */
@@ -1005,12 +1204,21 @@ export function openConversations(
         if (await blocked(addition.account)) continue;
         add.push(addition.account);
       }
-      // A removal names a leaf of the group. This device does not remove itself on the claim of the gateway.
-      const remove = read.removals.filter((leaf) => state.leaves.includes(leaf) && leaf !== identity.deviceId);
-      if (add.length === 0 && remove.length === 0) return;
-      // The outbox takes the key packages, and the group engine checks each leaf with `checkMember`. The commit
-      // waits for its own event: the handler starts it and returns, so that no frame waits behind it.
-      void outbox.commit(read.groupId, add, remove);
+      if (add.length === 0) return;
+      // A removal is followed only as the replacement of a device: the same commit adds a device of the account
+      // of the leaf. A removal alone would let a false claim of the gateway remove a device from the conversation.
+      const replace: Replacement[] = [];
+      for (const leaf of read.removals) {
+        const index = state.leaves.indexOf(leaf);
+        const account = index === -1 ? undefined : state.accounts[index];
+        if (account === undefined || account === me || !add.includes(account)) continue;
+        if (replace.some((item) => item.leaf === leaf)) continue;
+        replace.push({ account, leaf });
+      }
+      // The outbox takes the key packages, and the group engine checks each leaf with `checkMember`. A device
+      // that it refuses leaves its leaf in the group. The commit waits for its own event: the handler starts it
+      // and returns, so that no frame waits behind it.
+      void outbox.commit(read.groupId, add, [], replace);
     } catch {
       // A frame that the device cannot follow changes nothing. The gateway sends the pending changes again.
     }
@@ -1028,6 +1236,11 @@ export function openConversations(
       const accepted = await isAccepted(other);
       return accepted.ok && accepted.value;
     },
+  };
+
+  /** The rule of the messages of the inbox: a blocked account gets no message into this device. */
+  const events: EventRule = {
+    admit: async (sender: string): Promise<boolean> => !(await blocked(sender)),
   };
 
   const conversations: Conversations & Invitations = {
@@ -1049,20 +1262,7 @@ export function openConversations(
 
       const stored = await store.write(`${REDEMPTION_PREFIX}${link.id}`, text);
       if (!stored.ok) return stored;
-      const answer = await request("POST", `/v1/invites/${encodeURIComponent(link.id)}/redemption`, {
-        key: await redemptionKey(link),
-        acceptance: await sealAcceptance(link, identity),
-      });
-      if (answer.ok) return redeemed(link, answer.value);
-      // A link whose key is wrong or whose invite is gone is of no use. An invite that is used may be the
-      // redemption of this account whose answer was lost.
-      if (answer.kind !== "failure") return answer;
-      if (answer.reason === "conflict") return settleUsed(link, answer);
-      if (answer.reason === "refused" || answer.reason === "not_found" || answer.reason === "bad_request") {
-        const removed = await forget(link);
-        return removed.ok ? answer : removed;
-      }
-      return answer;
+      return send(link);
     },
 
     refresh,
@@ -1146,18 +1346,46 @@ export function openConversations(
       return result;
     },
 
-    async block(account: string): Promise<Outcome<void>> {
-      if (account === "" || account === me) return failure("account", MESSAGES.account);
-      const stored = await store.write(`${BLOCK_PREFIX}${account}`, MARK);
-      if (!stored.ok) return stored;
-      // No frame goes to a group: the blocked account gets no sign of the block.
-      return revoke(account);
+    block(account: string): Promise<Outcome<void>> {
+      if (account === "" || account === me) return Promise.resolve(failure("account", MESSAGES.account));
+      return onBlockTurn(account, async () => {
+        const stored = await store.write(`${BLOCK_PREFIX}${account}`, MARK);
+        if (!stored.ok) return stored;
+        // No frame goes to a group: the blocked account gets no sign of the block.
+        return revoke(account);
+      });
+    },
+
+    unblock(account: string): Promise<Outcome<void>> {
+      if (account === "" || account === me) return Promise.resolve(failure("account", MESSAGES.account));
+      return onBlockTurn(account, async () => {
+        const marked = await store.read(`${BLOCK_PREFIX}${account}`);
+        if (!marked.ok) return marked;
+        // An account that is not blocked keeps its grants as they are.
+        if (marked.value === null) return success(undefined);
+        const accepted = await isAccepted(account);
+        if (!accepted.ok) return accepted;
+        // The grant comes first: an accepted contact may write again as soon as the block is gone. A grant that
+        // fails keeps the block, and the next connection removes the grant again.
+        if (accepted.value) {
+          const granted = await grant(account);
+          if (!granted.ok) return granted;
+        }
+        const removed = await store.remove(`${BLOCK_PREFIX}${account}`);
+        return removed.ok ? success(undefined) : removed;
+      });
+    },
+
+    async blocks(): Promise<Outcome<string[]>> {
+      const names = await store.list(BLOCK_PREFIX);
+      return names.ok ? success(names.value.map((name) => name.slice(BLOCK_PREFIX.length))) : names;
     },
 
     blocked,
   };
 
   inbox.onJoin(rule);
+  inbox.onEvent(events);
   connection.onFrame(SYNC_TYPE, sync);
   // A move that a stop interrupted is finished at once: the session may not be open yet, and the outbox sends each
   // text again after the connection.

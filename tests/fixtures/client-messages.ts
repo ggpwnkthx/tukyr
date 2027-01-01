@@ -25,6 +25,14 @@
  * stop of the application between two steps. The session of a client can lose
  * a frame or an answer, hold an answer, change an `event` frame before the
  * inbox gets it and keep an `event` frame from the inbox.
+ *
+ * A session can also act as a gateway that is not honest: `inject` gives a
+ * frame of the gateway to the handler of its type, and `tamperAnswer` changes
+ * the answer of the gateway before the client gets it.
+ *
+ * A test can give a client the stored identity of a second device of a person
+ * with `secondDeviceIdentity`, and it can build parts over a session that is
+ * not open yet with `beforeOpen`.
  */
 
 import { spyOn } from "bun:test";
@@ -109,12 +117,18 @@ export interface FaultConnection extends Connection {
   holdAnswer(type: string, release: Promise<void>): void;
   /** Changes each `event` frame before the inbox gets it. */
   tamperEvent(change: (frame: object) => object): void;
+  /** Changes the answer of the next frame of a type before the client gets it. */
+  tamperAnswer(type: string, change: (answer: object) => object): void;
+  /** Gives a frame of the gateway to the handler that the client registered for its type. */
+  inject(type: string, frame: object): Promise<void>;
   /** Keeps the `event` frames of these numbers from the inbox. */
   keepEvent(...numbers: number[]): void;
   /** Gives the `event` frame of a number to the inbox after `release`. */
   holdEvent(number: number, release: Promise<void>): void;
   /** Every `event` frame that the session received, in the order of the frames. */
   readonly received: Record<string, unknown>[];
+  /** Every frame that the session received from the gateway, in the order of the frames. */
+  readonly incoming: Record<string, unknown>[];
 }
 
 /** One client device of a test. */
@@ -153,6 +167,12 @@ export interface ClientOptions {
   inbox?: boolean;
   /** The numbers of the `event` frames that the run keeps from the inbox. */
   keepEvent?: number[];
+  /** The stored identity of the device, when a test gives one: the text under the name `identity`. */
+  identity?: string;
+  /** Runs after the parts of the run are built and before its session opens, so that a test can register its handlers. */
+  beforeOpen?: (client: Client) => void;
+  /** The application of the run throws for an event for which this gives `true`, as an application that cannot take the event. */
+  failEmit?: (event: ClientEvent) => boolean;
 }
 
 /** The gateway of a test, with what the test needs to talk to it. */
@@ -348,6 +368,9 @@ export function wrapConnection(real: Connection): FaultConnection {
   const kept = new Set<number>();
   const held = new Map<number, Promise<void>>();
   const received: Record<string, unknown>[] = [];
+  const incoming: Record<string, unknown>[] = [];
+  const handlers = new Map<string, (frame: object) => Promise<void>>();
+  const changed = new Map<string, (answer: object) => object>();
   let tamper: ((frame: object) => object) | null = null;
 
   return {
@@ -355,6 +378,7 @@ export function wrapConnection(real: Connection): FaultConnection {
     sent,
     answers,
     received,
+    incoming,
     count: (type: string) => frames.filter((frame) => textOf(frame, "type") === type).length,
     countSent: (type: string) => sent.filter((frame) => textOf(frame, "type") === type).length,
 
@@ -372,6 +396,16 @@ export function wrapConnection(real: Connection): FaultConnection {
 
     tamperEvent(change: (frame: object) => object): void {
       tamper = change;
+    },
+
+    tamperAnswer(type: string, change: (answer: object) => object): void {
+      changed.set(type, change);
+    },
+
+    async inject(type: string, frame: object): Promise<void> {
+      const handler = handlers.get(type);
+      if (handler === undefined) throw new Error(`The client registered no handler of the frames of the type ${type}.`);
+      await handler(frame);
     },
 
     keepEvent(...numbers: number[]): void {
@@ -397,17 +431,27 @@ export function wrapConnection(real: Connection): FaultConnection {
       }
       if (fault?.kind === "hold") await fault.release;
       const settled = await answer;
-      if (settled.ok) answers.push(settled.value);
-      return settled;
+      if (!settled.ok) return settled;
+      const change = type === null ? undefined : changed.get(type);
+      if (change !== undefined && type !== null) changed.delete(type);
+      const value = change === undefined ? settled.value : change(settled.value);
+      answers.push(value);
+      return success(value);
     },
 
     onFrame(type: string, handler: (frame: object) => Promise<void>): void {
       if (type !== "event") {
-        real.onFrame(type, handler);
+        const recorded = async (frame: object): Promise<void> => {
+          incoming.push(frame as Record<string, unknown>);
+          await handler(frame);
+        };
+        handlers.set(type, recorded);
+        real.onFrame(type, recorded);
         return;
       }
-      real.onFrame(type, async (frame: object) => {
+      const wrapped = async (frame: object): Promise<void> => {
         received.push(frame as Record<string, unknown>);
+        incoming.push(frame as Record<string, unknown>);
         const number = numberOf(frame, "number");
         if (number !== null && kept.has(number)) return;
         if (number !== null) {
@@ -418,7 +462,9 @@ export function wrapConnection(real: Connection): FaultConnection {
           }
         }
         await handler(tamper === null ? frame : tamper(frame));
-      });
+      };
+      handlers.set(type, wrapped);
+      real.onFrame(type, wrapped);
     },
 
     onOpen(handler: () => Promise<void>): void {
@@ -524,6 +570,27 @@ export async function localGroup(client: LocalClient, kind: string, accounts: st
   };
   value(await client.groups.update(groupId, () => Promise.resolve(success({ entry, result: undefined }))));
   return groupId;
+}
+
+/**
+ * The stored identity of a second device of the person of `first`: the identity key of `first` and a new signature key.
+ *
+ * A device makes an identity key of its own when its storage holds none, so a test that needs a second device
+ * with the identity key of the first one gives the client this text.
+ */
+export async function secondDeviceIdentity(first: Client): Promise<string> {
+  const stored = value(await first.store.read("identity"));
+  if (stored === null) throw new Error("The first device holds no identity.");
+  const parsed: unknown = JSON.parse(stored);
+  if (typeof parsed !== "object" || parsed === null || !("account" in parsed) || !("identity_key" in parsed)) {
+    throw new Error("The stored identity of the first device is no identity.");
+  }
+  const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+  if (!("privateKey" in pair)) throw new Error("The key of the test is not a key pair.");
+  const exported = await crypto.subtle.exportKey("jwk", pair.privateKey);
+  const { x, d } = exported;
+  if (typeof x !== "string" || typeof d !== "string") throw new Error("The key of the test has no coordinates.");
+  return JSON.stringify({ account: parsed.account, identity_key: parsed.identity_key, signature_key: { x, d } });
 }
 
 /** The name of a key of the storage of a client. */
@@ -656,6 +723,7 @@ export async function startHarness(overrides: Record<string, string | undefined>
     const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
     if ("privateKey" in key) throw new Error("The storage key of the test is not a secret key.");
     const store = openSealedStore(raw, key);
+    if (options.identity !== undefined) value(await store.write("identity", options.identity));
     const identity = value(await loadIdentity(store, account, deviceId));
     const keys = await boundKeys();
     const source: TokenSource = {
@@ -728,6 +796,7 @@ export async function startHarness(overrides: Record<string, string | undefined>
           run.inbox === false
             ? () => undefined
             : (event) => {
+                if (run.failEmit?.(event) === true) throw new Error("The application of the test cannot take the event.");
                 events.push(event);
               },
         );
@@ -754,6 +823,7 @@ export async function startHarness(overrides: Record<string, string | undefined>
         client.hasInbox = run.inbox !== false;
         client.events = events;
         client.accepted = accepted;
+        run.beforeOpen?.(client);
         await within(opened, `the session of ${account}/${deviceId}`);
       },
     };
