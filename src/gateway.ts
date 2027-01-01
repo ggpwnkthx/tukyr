@@ -98,7 +98,9 @@
  *    to the session that sent it, and after a `publish` or a `commit` to the
  *    open sessions of the members for which the frame wrote a pending event.
  * 7. A commit that added or removed a member sends the pending changes of its
- *    group, which name the new member, after its events.
+ *    group, which name the new member, after its events. An accepted
+ *    `chat_leave` frame sends the pending changes of the groups as well: the
+ *    leaves of the account that left are removals of its chat.
  *
  * The frames of one session are handled one after the other, in the order in
  * which they arrived.
@@ -152,6 +154,8 @@ import { createRegistrationChecks } from "./auth/registration.ts";
 import { createRevokedCheck } from "./auth/revoked.ts";
 import { createTokenCheck, type TokenCheck } from "./auth/tokens.ts";
 import { openChatStore, type ChatStore } from "./chats/chats.ts";
+import { chatLeaveHandler, chatRolesHandler } from "./chats/roles.ts";
+import { treeRoutes } from "./chats/tree.ts";
 import { systemClock, type Clock } from "./clock.ts";
 import { httpsOrigin, loadConfig, type Config, type ExchangeIssuer } from "./config.ts";
 import { commitHandler } from "./groups/commits.ts";
@@ -485,7 +489,14 @@ export async function startGateway(
 
   const registry = trackOpenSessions(createSessionRegistry());
   const revocations = guardedRevocations(stores.revocations, registry);
-  const sync = createGroupSync({ groups: stores.groups, records: stores.records, devices: stores.devices, pool: stores.pool, registry });
+  const sync = createGroupSync({
+    groups: stores.groups,
+    records: stores.records,
+    devices: stores.devices,
+    pool: stores.pool,
+    registry,
+    chats: stores.chats,
+  });
 
   const push = createPush(config, env, fetchFn, clock, lookup, stores, sync);
   if (!push.ok) return push;
@@ -550,8 +561,8 @@ export async function startGateway(
   // the modules see with the public origin.
   const routes = createRouter(config.httpBodyLimitBytes);
   const router: Router = {
-    add(method: string, path: string, handler: Handler): void {
-      routes.add(method, path, handler);
+    add(method: string, path: string, handler: Handler, bodyLimitBytes?: number): void {
+      routes.add(method, path, handler, bodyLimitBytes);
     },
     handle(request: Request): Promise<Response> {
       return routes.handle(requestOfPublicOrigin(request, origin));
@@ -917,6 +928,8 @@ function registerRoutes(router: Router, parts: RouteParts): void {
   redemptionRoutes(router, stores.invites, stores.grants, checks.bound, clock);
   topicRoutes(router, stores.topics, checks.bound, checks.operator, config.messageMaxTtlSeconds);
   revocationRoutes(router, revocations, config, clock);
+  // The ratchet trees of the chats are read with a proof of possession, like every request that carries a connection token.
+  treeRoutes(router, stores.chats, stores.groups, stores.records, checks.bound);
   // The alerts of a publish request over HTTP deliver the pending events that it wrote, and then request the push notifications.
   const requestAlerts = async (message: MessageRecord): Promise<void> => {
     await parts.deliverTouched();
@@ -990,6 +1003,8 @@ function createSessionFrames(
     devices: stores.devices,
   }));
   table.set("commit_invalid", commitInvalidHandler(stores.groups));
+  table.set("chat_roles", chatRolesHandler(stores.chats));
+  table.set("chat_leave", chatLeaveHandler(stores.chats, stores.groups, stores.records));
   table.set("publish", publishFrameHandler(publishStores, publisher));
   table.set("receipt", receiptHandler(stores.dropping, stores.confirmations, clock));
   return table;
@@ -1122,6 +1137,8 @@ function createSessionHost(parts: SessionParts): SessionHost {
     // for the group as it was before the commit.
     if (type === "publish" || type === "commit") await deliverTouched();
     if (type === "commit") await sync.afterCommit(frame.value.fields, answer.value);
+    // An account that left a chat is no account of the group of the chat: the members learn of the leaves that they must remove.
+    if (type === "chat_leave" && isChatUpdated(answer.value)) await sync.sendPending();
   }
 
   /** Handles the messages of a session one after the other, in the order in which they arrived. */
@@ -1447,9 +1464,18 @@ async function importDataKey(value: string): Promise<Outcome<CryptoKey>> {
   }
 }
 
+/** Tells whether the answer of a frame is the `chat_updated` frame of a chat whose accounts changed. */
+function isChatUpdated(answer: object): boolean {
+  return isRecord(answer) && answer.type === "chat_updated";
+}
+
 /** The reason of an outcome that is not a success, for a log line. */
 function reasonOf(outcome: Failure | Unknown): string {
   return outcome.kind === "failure" ? outcome.reason : outcome.cause;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** The message of an outcome that is not a success. */

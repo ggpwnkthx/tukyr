@@ -40,7 +40,9 @@
  * taken one account at a time, so a proposal that names its account is
  * checked against the list of that account. A proposal without the key is
  * checked against the list of each account of the group and, for a service
- * group, of its service.
+ * group, of its service. A remove proposal may carry the key `account` as
+ * well, the account of the leaf that it removes; the checks of a chat read
+ * it.
  *
  * ## The welcome of an add proposal
  *
@@ -191,6 +193,13 @@
  * whose account is not an account of the chat, because the device record is
  * gone, is removed by an admin only.
  *
+ * A remove proposal may name the account of its leaf, because the gateway
+ * does not know the owner of a leaf whose device record is gone. The account
+ * of a leaf that has a device record is the account of that record, and a
+ * proposal that names another account gives `forbidden`. An admin that
+ * removes a leaf without a device record removes the account that the
+ * proposal names as well, unless the same commit adds that account.
+ *
  * Every check runs before the first write. The record of the chat is written
  * before the record of the group, in the turn of the group, with the new
  * epoch and its committer in `epochs` if an add proposal carries a welcome. If
@@ -200,11 +209,12 @@
  * committer can send the commit again, and the record of the group is then
  * written with the accounts of the chat.
  *
- * The record of the group of a chat holds the accounts of the chat. The
- * checks of the proposals and the acceptance run on the record that holds the
- * accounts of the chat after the commit, so the checks of the members of the
- * other kinds have no change. An add proposal of a chat names its account
- * when the account is not an account of the chat yet.
+ * The record of the group of a chat holds the accounts of the chat that did
+ * not leave it. The checks of the proposals and the acceptance run on the
+ * record that holds the accounts of the chat that did not leave it after the
+ * commit, so the checks of the members of the other kinds have no change. An
+ * add proposal of a chat names its account when the account is not an account
+ * of the chat yet.
  *
  * A handler without the stores of the chats accepts no commit of a chat.
  */
@@ -253,7 +263,7 @@ interface ReadProposal {
   leaf: string;
   /** The identifier of the key package of an add proposal, and `null` for every other proposal. */
   keyPackage: string | null;
-  /** The account of the key package of an add proposal, when the proposal names it. */
+  /** The account of the key package of an add proposal or of the leaf of a remove proposal, when the proposal names it. */
   account: string | null;
   /** The base64url text of the welcome of an add proposal, and `null` for a proposal without one. */
   welcome: string | null;
@@ -587,13 +597,23 @@ async function checkChat(
   if (owners.value.size !== new Set(leaves).size && !isChatAdmin(chat, session.account)) {
     return failure("forbidden", "Only an admin changes the members of a chat.");
   }
-  const removed = [...new Set(owners.value.values())];
+  // The account of a leaf that has a device record is the account of that record, and a proposal that names another account is refused. The leaf of a proposal without a device record belongs to no account that the gateway knows, so the account that the proposal names leaves the chat with its leaf, unless the same commit adds it.
+  const removed = new Set(owners.value.values());
+  for (const proposal of commit.proposals) {
+    if (proposal.kind !== "remove" || proposal.account === null) continue;
+    const owner = owners.value.get(proposal.leaf);
+    if (owner !== undefined) {
+      if (proposal.account !== owner) return failure("forbidden", "The account of the leaf is not the account of its device.");
+    } else if (!added.includes(proposal.account)) {
+      removed.add(proposal.account);
+    }
+  }
 
-  const next = await checkChatCommit(chat, session.account, added, removed, stores.grants);
+  const next = await checkChatCommit(chat, session.account, added, [...removed], stores.grants);
   if (!next.ok) return next;
 
-  // The record of the group gets the accounts of the chat after the commit.
-  const wanted: GroupRecord = { ...record, accounts: next.value.accounts };
+  // The record of the group gets the accounts of the chat that did not leave it after the commit.
+  const wanted: GroupRecord = { ...record, accounts: next.value.accounts.filter((account) => !next.value.left.includes(account)) };
   const checked = await checkProposals(pool, session, commit, wanted, lists);
   if (!checked.ok) return checked;
 
@@ -601,7 +621,7 @@ async function checkChat(
   const welcomed = checked.value.some((proposal) => proposal.kind === "add" && proposal.welcome !== undefined);
   const stored: ChatRecord = welcomed ? { ...next.value, epochs: [...next.value.epochs, { epoch, committer: session.account }] } : next.value;
 
-  // The pending events of the commit go to the members that the group had before the commit, and the pending event of a welcome to its new member: both are found among the accounts of the chat before and after the commit.
+  // The pending events of the commit go to the members that the group had before the commit, and the pending event of a welcome to its new member: both are found among the accounts of the group before and after the commit.
   const accounts = [...record.accounts, ...added.filter((account) => !record.accounts.includes(account))];
   return success({ chat, next: stored, record: wanted, before: { ...record, accounts }, proposals: checked.value });
 }
@@ -864,6 +884,11 @@ function readCommitFrame(frame: object): Outcome<CommitFrame> {
  * An add proposal may carry the key `welcome`, whose value must be a base64url
  * text that is not empty: a key with any other value makes the proposal not a
  * proposal, and the frame malformed.
+ *
+ * A remove proposal may carry the key `account`, whose value must be a name:
+ * a key with any other value makes the proposal not a proposal, and the frame
+ * malformed. An update proposal carries no account, and its key `account` is
+ * not read.
  */
 function readProposal(value: unknown): ReadProposal | null {
   if (!isRecord(value)) return null;
@@ -888,7 +913,11 @@ function readProposal(value: unknown): ReadProposal | null {
   // other proposal carries a key package, and no other proposal carries a
   // welcome, whose key is not read here.
   if (keyPackage !== null) return null;
-  return { kind, leaf, keyPackage: null, account: null, welcome: null };
+  // The account of the leaf of a remove proposal is optional: a proposal
+  // without it names no account, like an add proposal without an account.
+  if (kind !== "remove" || account === undefined || account === null) return { kind, leaf, keyPackage: null, account: null, welcome: null };
+  if (typeof account !== "string" || !isName(account)) return null;
+  return { kind, leaf, keyPackage: null, account, welcome: null };
 }
 
 /**

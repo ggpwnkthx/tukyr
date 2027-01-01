@@ -93,6 +93,9 @@ const FRAME_TYPES: ReadonlySet<string> = new Set([
   "receipt",
   "group_sync",
   "commit_invalid",
+  "chat_roles",
+  "chat_updated",
+  "chat_leave",
   "error",
 ]);
 

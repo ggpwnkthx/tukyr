@@ -11,6 +11,9 @@
  * 404 for a path that no route has, 405 for a method that the path does not
  * have, and 413 for a body that is larger than its limit (GTW-33, GTW-34,
  * GTW-35). That limit is 128 KiB, or the `bodyLimitBytes` of `createRouter`.
+ * A route that passes a fourth argument to `add` takes that number of bytes
+ * as its own limit of the body, which lets the handler of the route read a
+ * larger body than the router and refuse it with a message of its own.
  * It adds the header `Retry-After` to every answer with status 429 (GTW-36),
  * and the headers of `tokenAnswerHeaders` to every answer to a request that
  * carries an `Authorization` header (GTW-38).
@@ -28,7 +31,11 @@ export type Handler = (request: Request, params: Record<string, string>) => Prom
 
 /** The routes of the gateway. */
 export interface Router {
-  add(method: string, path: string, handler: Handler): void;
+  /**
+   * Adds a route. `bodyLimitBytes` is the largest body that the route accepts;
+   * it is the limit of the router when it is absent.
+   */
+  add(method: string, path: string, handler: Handler, bodyLimitBytes?: number): void;
   handle(request: Request): Promise<Response>;
 }
 
@@ -42,6 +49,8 @@ interface Route {
   /** The segments of the path, with the braces of a parameter. */
   segments: string[];
   handler: Handler;
+  /** The largest body that the route accepts, in bytes. */
+  limit: number;
 }
 
 /**
@@ -54,8 +63,8 @@ export function createRouter(bodyLimitBytes: number = DEFAULT_HTTP_BODY_LIMIT_BY
   const routes: Route[] = [];
 
   const router: Router = {
-    add(method: string, path: string, handler: Handler): void {
-      const route: Route = { method: method.toUpperCase(), segments: parsePath(path), handler };
+    add(method: string, path: string, handler: Handler, routeLimit: number = bodyLimitBytes): void {
+      const route: Route = { method: method.toUpperCase(), segments: parsePath(path), handler, limit: routeLimit };
       const earlier = routes.findIndex(
         (candidate) => candidate.method === route.method && sameSegments(candidate.segments, route.segments),
       );
@@ -73,40 +82,43 @@ export function createRouter(bodyLimitBytes: number = DEFAULT_HTTP_BODY_LIMIT_BY
 
   /** The answer of the routes, before the headers of an answer to a token request. */
   async function answer(request: Request): Promise<Response> {
-  const body = await checkBody(request, bodyLimitBytes);
-  if ("refused" in body) {
-    return body.refused === 413
-      ? problem(413, "Content Too Large", `The body is larger than ${bodyLimitBytes} bytes.`)
-      : problem(400, "Bad Request", "The body of the request cannot be read.");
-  }
-  const accepted = body.accepted;
-
-  const segments = new URL(request.url).pathname.split("/");
-  const method = request.method.toUpperCase();
-  const allowed: string[] = [];
-  let response: Response | undefined;
-
-  for (const route of routes) {
-    const params = match(route.segments, segments);
-    if (params === null) continue;
-    if (route.method === method) {
-      response = await route.handler(accepted, params);
-      break;
+    const segments = new URL(request.url).pathname.split("/");
+    const method = request.method.toUpperCase();
+    const allowed: string[] = [];
+    let matched: Route | undefined;
+    let params: Record<string, string> | null = null;
+    for (const route of routes) {
+      const found = match(route.segments, segments);
+      if (found === null) continue;
+      if (route.method === method) {
+        matched = route;
+        params = found;
+        break;
+      }
+      if (!allowed.includes(route.method)) allowed.push(route.method);
     }
-    if (!allowed.includes(route.method)) allowed.push(route.method);
-  }
 
-  if (response === undefined) {
-    if (allowed.length > 0) {
+    // The route that matches the request takes its own limit of the body, so that a route that reads a larger body than the router reads it with a limit of its own. A request that matches no route takes the limit of the router.
+    const body = await checkBody(request, matched?.limit ?? bodyLimitBytes);
+    if ("refused" in body) {
+      return body.refused === 413
+        ? problem(413, "Content Too Large", `The body is larger than ${matched?.limit ?? bodyLimitBytes} bytes.`)
+        : problem(400, "Bad Request", "The body of the request cannot be read.");
+    }
+
+    let response: Response;
+    if (matched !== undefined && params !== null) {
+      response = await matched.handler(body.accepted, params);
+    } else if (allowed.length > 0) {
       const notAllowed = problem(405, "Method Not Allowed", "The path does not support this method.");
       notAllowed.headers.set("Allow", allowed.join(", "));
       return notAllowed;
+    } else {
+      response = problem(404, "Not Found", "The gateway has no route for this path.");
     }
-    response = problem(404, "Not Found", "The gateway has no route for this path.");
-  }
 
-  if (response.status === 429) return withRetryAfter(response);
-  return response;
+    if (response.status === 429) return withRetryAfter(response);
+    return response;
   }
 
   router.add("GET", "/healthz", async () => healthAnswer(readiness.alive));
