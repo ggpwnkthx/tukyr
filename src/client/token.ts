@@ -35,16 +35,30 @@
  *
  * A request without an answer after 20 seconds is a network fault: every
  * later call shares the exchange that is under way, so a request on a dead
- * network must not hold them up. The runtime measures these seconds.
+ * network must not hold them up. The runtime measures these seconds, for the
+ * answer and for the text of its body.
  *
  * The same results are given for the request that registers the device. An
  * answer that this table does not name is a failure of the reason `invalid`,
  * and a registration whose device identifier belongs to another account is a
  * failure of the reason `conflict`.
  *
- * The module uses only the Web Crypto API and the text codecs of a browser.
- * It writes nothing to a log, and no failure names a token, a proof, a key or
- * a push destination.
+ * ## The end
+ *
+ * `closeConnectionTokens` ends the tokens of a device: the request of the
+ * exchange that is under way is ended at once, the token in memory is
+ * dropped, and each later call of `current` gives
+ * `unknown("The connection tokens are closed.")` without a request. The
+ * client calls it when it is closed, after the parts that ask for a token.
+ *
+ * `ensureDevice` takes a signal that ends its two requests the same way: the
+ * registration of a device that runs in the background passes the signal of
+ * its `stop`. The call of the application that gives the token pair is no
+ * request of this module, and no signal ends it.
+ *
+ * The module uses only the Web Crypto API, the text codecs and the `fetch`
+ * of a browser. It writes nothing to a log, and no failure names a token, a
+ * proof, a key or a push destination.
  */
 
 import type { Clock } from "../clock.ts";
@@ -124,6 +138,7 @@ const MESSAGES = {
   no_pair: "The application gave no token pair.",
   no_proof: "The proofs of the request cannot be signed.",
   bad_answer: "The answer of the token request is not valid.",
+  closed: "The connection tokens are closed.",
   invalid_exchange: "The gateway did not accept the request of the token exchange.",
   invalid_registration: "The gateway did not accept the registration of the device.",
   conflict: "The device identifier belongs to another account.",
@@ -145,6 +160,8 @@ interface TokenState {
   held: Minted | null;
   /** The exchange that is under way, or `null` when none is. */
   exchange: Promise<Outcome<Minted>> | null;
+  /** Ends the request of the exchange that is under way. */
+  ending: AbortController;
 }
 
 /** The parameters of a signature of the Web Crypto API. */
@@ -164,21 +181,24 @@ const encoder = new TextEncoder();
  *
  * The first call of `current` sends the token pair of the source and the two
  * proofs to `POST /v1/token` and keeps the token of the answer in memory.
+ * `closeConnectionTokens` ends the tokens.
  */
 export function openConnectionTokens(source: TokenSource, identity: Identity, clock: Clock): ConnectionTokens {
-  const state: TokenState = { origin: sourceOrigin(source), held: null, exchange: null };
+  const state: TokenState = { origin: sourceOrigin(source), held: null, exchange: null, ending: new AbortController() };
+  const ended = state.ending.signal;
 
   const tokens: ConnectionTokens = {
     current(): Promise<Outcome<Minted>> {
+      if (ended.aborted) return Promise.resolve(unknown(MESSAGES.closed));
       const held = state.held;
       if (held !== null && held.expiresAt - clock.now() > RENEW_SECONDS) {
         return Promise.resolve(success({ token: held.token, expiresAt: held.expiresAt }));
       }
       // The exchange is started once: a second call that arrives while it runs
       // gets the result of the first one.
-      state.exchange ??= exchangeTokens(source, identity, clock, state.origin, false).then((outcome) => {
+      state.exchange ??= exchangeTokens(source, identity, clock, state.origin, false, ended).then((outcome) => {
         state.exchange = null;
-        if (outcome.ok) state.held = outcome.value;
+        if (outcome.ok && !ended.aborted) state.held = outcome.value;
         return outcome;
       });
       return state.exchange;
@@ -203,15 +223,20 @@ export function openConnectionTokens(source: TokenSource, identity: Identity, cl
  *
  * A device that the account holds already keeps its identifier: the gateway
  * replaces its record and answers with status 200.
+ *
+ * `signal` ends the two requests of the registration: an exchange that is
+ * under way and the registration itself each give
+ * `unknown("The gateway did not answer the token request.")` then.
  */
 export async function ensureDevice(
   source: TokenSource,
   identity: Identity,
   push: PushDestination | null,
   clock: Clock,
+  signal?: AbortSignal,
 ): Promise<Outcome<void>> {
   const origin = sourceOrigin(source);
-  const exchanged = await exchangeTokens(source, identity, clock, origin, true);
+  const exchanged = await exchangeTokens(source, identity, clock, origin, true, signal);
   if (!exchanged.ok) return exchanged;
 
   const url = `${origin}${DEVICES_PATH}`;
@@ -230,21 +255,20 @@ export async function ensureDevice(
     key_packages: [`kp-${identity.deviceId}`],
   };
 
-  let response: Response;
-  try {
-    response = await fetch(url, {
+  const answer = await ask(
+    url,
+    {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, dpop: proof, "content-type": "application/json" },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(REQUEST_MILLISECONDS),
-    });
-  } catch {
-    return unknown(MESSAGES.no_answer);
-  }
+    },
+    signal,
+  );
+  if (answer === null) return unknown(MESSAGES.no_answer);
 
-  if (response.status === 200 || response.status === 201) return success(undefined);
-  if (response.status === 409) return failure("conflict", MESSAGES.conflict);
-  if (response.status >= 400 && response.status < 500) return statusFailure(response.status, MESSAGES.invalid_registration);
+  if (answer.status === 200 || answer.status === 201) return success(undefined);
+  if (answer.status === 409) return failure("conflict", MESSAGES.conflict);
+  if (answer.status >= 400 && answer.status < 500) return statusFailure(answer.status, MESSAGES.invalid_registration);
   return unknown(MESSAGES.no_answer);
 }
 
@@ -275,6 +299,24 @@ export function forgetConnectionToken(tokens: ConnectionTokens): void {
   if (state !== undefined) state.held = null;
 }
 
+/**
+ * Ends the connection tokens that `openConnectionTokens` made: the request of
+ * the exchange that is under way is ended at once, the token in memory is
+ * dropped, and each later call of `current` gives
+ * `unknown("The connection tokens are closed.")` without a request. A second
+ * call does nothing. Another implementation of `ConnectionTokens` is left as
+ * it is.
+ *
+ * This function is not in the `Gives` of the card M5-S2-T01. The client calls
+ * it when it is closed, so that no exchange of a token keeps running.
+ */
+export function closeConnectionTokens(tokens: ConnectionTokens): void {
+  const state = states.get(tokens);
+  if (state === undefined) return;
+  state.held = null;
+  state.ending.abort();
+}
+
 /** The origin of the gateway of a source, without a trailing slash. */
 function sourceOrigin(source: TokenSource): string {
   return source.origin.replace(/\/+$/, "");
@@ -282,7 +324,7 @@ function sourceOrigin(source: TokenSource): string {
 
 /**
  * Sends the token pair of the source and the two proofs to the exchange, and
- * gives the token of the answer.
+ * gives the token of the answer. `signal` ends the request of the exchange.
  */
 async function exchangeTokens(
   source: TokenSource,
@@ -290,6 +332,7 @@ async function exchangeTokens(
   clock: Clock,
   origin: string,
   registration: boolean,
+  signal?: AbortSignal,
 ): Promise<Outcome<Minted>> {
   let pair: Awaited<ReturnType<TokenSource["pair"]>>;
   try {
@@ -317,32 +360,54 @@ async function exchangeTokens(
     ...(registration ? { purpose: REGISTRATION_PURPOSE } : {}),
   };
 
-  let response: Response;
-  try {
-    response = await fetch(url, {
+  const answer = await ask(
+    url,
+    {
       method: "POST",
       headers: { authorization: `DPoP ${pair.accessToken}`, dpop: proof, "content-type": "application/json" },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(REQUEST_MILLISECONDS),
-    });
-  } catch {
-    return unknown(MESSAGES.no_answer);
-  }
+    },
+    signal,
+  );
+  if (answer === null) return unknown(MESSAGES.no_answer);
+  if (answer.status !== 200) return statusFailure(answer.status, MESSAGES.invalid_exchange);
 
-  if (response.status !== 200) return statusFailure(response.status, MESSAGES.invalid_exchange);
-
-  let answer: unknown;
+  let parsed: unknown;
   try {
-    answer = await response.json();
+    parsed = JSON.parse(answer.text);
   } catch {
     return unknown(MESSAGES.bad_answer);
   }
-  if (!isRecord(answer)) return unknown(MESSAGES.bad_answer);
-  const { access_token: accessToken, expires_in: expiresIn } = answer;
+  if (!isRecord(parsed)) return unknown(MESSAGES.bad_answer);
+  const { access_token: accessToken, expires_in: expiresIn } = parsed;
   if (typeof accessToken !== "string" || accessToken === "" || !isWholeSeconds(expiresIn) || expiresIn < 1) {
     return unknown(MESSAGES.bad_answer);
   }
   return success({ token: accessToken, expiresAt: clock.now() + expiresIn });
+}
+
+/**
+ * Sends a request and reads the text of its answer, at most 20 seconds.
+ *
+ * `signal` ends the request at once, and a request that `signal` has ended
+ * already is not sent. A request that fails or that is ended gives `null`. No
+ * timer of the runtime runs after the answer.
+ */
+async function ask(url: string, init: RequestInit, signal?: AbortSignal): Promise<{ status: number; text: string } | null> {
+  if (signal?.aborted === true) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_MILLISECONDS);
+  const end = (): void => controller.abort();
+  signal?.addEventListener("abort", end, { once: true });
+  try {
+    const response = await fetch(url, { ...init, signal: controller.signal });
+    return { status: response.status, text: await response.text() };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", end);
+  }
 }
 
 /** The result of an answer of the gateway whose status is not a success. */

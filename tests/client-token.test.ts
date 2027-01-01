@@ -19,6 +19,7 @@ import type { Clock } from "../src/clock.ts";
 import { loadIdentity, type Identity } from "../src/client/identity.ts";
 import { openSealedStore, type ClientStore } from "../src/client/store.ts";
 import {
+  closeConnectionTokens,
   ensureDevice,
   openConnectionTokens,
   type ConnectionTokens,
@@ -26,7 +27,7 @@ import {
   type TokenSource,
 } from "../src/client/token.ts";
 import { startGateway, type GatewayHandle } from "../src/gateway.ts";
-import { failure, success, type Outcome } from "../src/result.ts";
+import { failure, success, unknown, type Outcome } from "../src/result.ts";
 import { openDeviceStore, type DeviceRecord } from "../src/store/devices.ts";
 import { openRecordStore } from "../src/store/records.ts";
 import { createAuthentikIssuer, type AuthentikIssuer, type AuthentikPair } from "./fixtures/authentik.ts";
@@ -138,6 +139,39 @@ function subscription(deviceId: string): string {
     endpoint: `https://push.test/${deviceId}`,
     keys: { p256dh: TEST_VAPID_PUBLIC_KEY, auth: AUTH_SECRET },
   });
+}
+
+/** Waits for a condition of a test, and gives up after the milliseconds that a request may take. */
+async function until(condition: () => boolean, what: string): Promise<void> {
+  const deadline = Date.now() + 5000;
+  while (!condition()) {
+    if (Date.now() >= deadline) throw new Error(`The test waited 5000 ms for ${what}.`);
+    await Bun.sleep(5);
+  }
+}
+
+/**
+ * Replaces `fetch` until the function that is given back is called: a request for `path` is held until its
+ * signal ends it, and `held` tells how many requests for the path were held.
+ */
+function holdRequests(path: string): { held: () => number; restore(): void } {
+  const real = globalThis.fetch;
+  let held = 0;
+  const wrapper = ((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url !== path) return real(input, init);
+    held += 1;
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new Error("The request of the test is ended.")));
+    });
+  }) as typeof fetch;
+  globalThis.fetch = wrapper;
+  return {
+    held: () => held,
+    restore(): void {
+      globalThis.fetch = real;
+    },
+  };
 }
 
 /** Starts a gateway for a test. */
@@ -409,12 +443,20 @@ test("LIB-5: a refused token pair is a failure", async () => {
   const refused = await openConnectionTokens(unpaired, identity, h.clock).current();
   expect(refused).toEqual({ kind: "failure", ok: false, reason: "refused", message: "The gateway refused the token pair." });
 
-  // A closed port gives the kind `unknown`.
-  const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response(null, { status: 204 }) });
-  const port = probe.port;
-  await probe.stop(true);
+  // A connection that is closed at once gives the kind `unknown`. The port stays taken while the listener is
+  // open: a closed port could be taken by another process that starts a server beside this run.
+  const probe = Bun.listen({
+    port: 0,
+    hostname: "127.0.0.1",
+    socket: {
+      data() {},
+      open(socket) {
+        socket.end();
+      },
+    },
+  });
   const closed: TokenSource = {
-    origin: `http://127.0.0.1:${port}`,
+    origin: `http://127.0.0.1:${probe.port}`,
     async pair() {
       const pair = await h.authentik.pair("a1", keys.jwk, "code");
       return { ...pair, boundKeys: keys.keys };
@@ -422,6 +464,7 @@ test("LIB-5: a refused token pair is a failure", async () => {
   };
   const unknown = await openConnectionTokens(closed, identity, h.clock).current();
   expect(unknown).toEqual({ kind: "unknown", ok: false, cause: "The gateway did not answer the token request." });
+  probe.stop(true);
 
   // No message of a failure holds a token of the pair.
   const pair = await h.authentik.pair("a1", keys.jwk, "code");
@@ -463,4 +506,50 @@ test("LIB-5: a refused token pair is a failure", async () => {
   };
   const unavailable = await openConnectionTokens(source, other.identity, unreadable.clock).current();
   expect(unavailable).toEqual({ kind: "unknown", ok: false, cause: "The gateway did not answer the token request." });
+});
+
+test("M5-S2-T09: closed tokens end their exchange, and a signal ends the registration", async () => {
+  const h = await harness();
+  const { identity } = await h.client("a1", "d1");
+  const keys = await boundKeys();
+  const source = h.source("a1", keys.keys);
+  const tokens = openConnectionTokens(source, identity, h.clock);
+
+  // The exchange of the connection token is under way when the tokens are closed.
+  const held = holdRequests(`${ORIGIN}/v1/token`);
+  try {
+    const current = tokens.current();
+    await until(() => held.held() === 1, "the exchange of the connection token");
+    closeConnectionTokens(tokens);
+    expect(await current).toEqual(unknown("The gateway did not answer the token request."));
+
+    // A later call sends no request, and a second close does nothing.
+    closeConnectionTokens(tokens);
+    expect(await tokens.current()).toEqual(unknown("The connection tokens are closed."));
+    expect(held.held()).toBe(1);
+  } finally {
+    held.restore();
+  }
+
+  // The registration of the device is under way when its signal ends it.
+  const registration = holdRequests(`${ORIGIN}/v1/devices`);
+  try {
+    const ending = new AbortController();
+    const registering = ensureDevice(source, identity, null, h.clock, ending.signal);
+    await until(() => registration.held() === 1, "the registration of the device");
+    ending.abort();
+    expect(await registering).toEqual(unknown("The gateway did not answer the token request."));
+
+    // A signal that ended already sends no request.
+    const ended = new AbortController();
+    ended.abort();
+    expect(await ensureDevice(source, identity, null, h.clock, ended.signal)).toEqual(unknown("The gateway did not answer the token request."));
+    expect(registration.held()).toBe(1);
+  } finally {
+    registration.restore();
+  }
+
+  // Tokens of another implementation are left as they are.
+  const other: ConnectionTokens = { current: () => Promise.resolve(success({ token: "t", expiresAt: NOW })), proof: () => Promise.resolve("p") };
+  expect(() => closeConnectionTokens(other)).not.toThrow();
 });

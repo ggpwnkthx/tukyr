@@ -15,6 +15,17 @@
  * account removes the link and gives the failure `link`. The redeemer pins
  * nothing here.
  *
+ * A redemption sets at the gateway the grant that lets the creator of the
+ * invite write to the redeemer. The link of a blocked account is therefore
+ * refused with the failure `blocked` before it is stored, and nothing is
+ * sent. The acceptance is sent in the turn of the block of the account of the
+ * link, and the block is looked at again in that turn, right before the
+ * request leaves: a block that holds the turn first makes the link be
+ * removed without a request, and a block that waits for the turn removes the
+ * grant that the request set. The account of the link is a claim: when the
+ * gateway names another account, the grant that the redemption gave to that
+ * account is removed at once when it is blocked.
+ *
  * `requests` reads the invites of the account, opens the acceptance of each
  * invite in the state `waiting` with the stored link and gives the valid ones
  * to the application. `decide` with `true` pins the identity key of the
@@ -48,7 +59,9 @@
  * refresh: the link is stored, so its acceptance can be sealed again. That
  * is the answer for a read that gives `not_found` while no request for the
  * link is under way. A link that the gateway refuses then is removed, so
- * that no link stays for ever without a redemption.
+ * that no link stays for ever without a redemption. The link of a blocked
+ * account is removed instead of being sent again: its redemption would give
+ * the blocked account a grant at the gateway.
  *
  * ## A conversation
  *
@@ -191,9 +204,11 @@
  *
  * `block` stores the account and removes at the gateway the grant that lets
  * it write to this account. It sends no frame to a group, and nothing tells
- * the blocked account about the block. A removal that gives no success keeps
- * the block and is tried again after the next connection. A redemption of a
- * blocked account is declined and is no message request.
+ * the blocked account about the block. It removes the stored links of the
+ * account as well, so that no refresh sends a redemption of it again. A
+ * removal that gives no success keeps the block and is tried again after the
+ * next connection. A redemption of a blocked account is declined and is no
+ * message request.
  *
  * The block holds in the application as well. The inbox gets an `EventRule`
  * that refuses the sender of a message whose account is blocked: such a
@@ -214,6 +229,22 @@
  * looks at the block of each account in the turn of that account, so that it
  * never removes the grant of an account that was unblocked after the list
  * was read.
+ *
+ * ## The end
+ *
+ * `close` ends the conversations. The wait for a welcome ends at once, and
+ * each call of `open` that is open settles with
+ * `unknown("The conversations are closed.")` at once, whatever it waits for;
+ * a later call of `open` gives that result without a request, a frame or a
+ * commit. The request that is under way is ended, and no request, frame,
+ * commit or `group_sync` work starts after `close`. A later call of `invite`,
+ * `redeem`, `refresh`, `requests`, `decide`, `block` or `unblock` gives
+ * `unknown` as well, and a call that is open ends with its request. `blocks`
+ * and `blocked` read the storage as before. A second `close` does nothing.
+ *
+ * What is stored stays stored as it is: a block mark, a stored link, an
+ * accepted contact and the entry of a conversation that was not sent are
+ * taken up by the next start.
  *
  * ## What is stored
  *
@@ -255,6 +286,8 @@ export interface Conversations {
   blocks(): Promise<Outcome<string[]>>;
   /** Whether an account is blocked. A storage that cannot tell counts as blocked. */
   blocked(account: string): Promise<boolean>;
+  /** Ends the conversations: the wait for a welcome ends, each open call of `open` settles with `unknown`, and no request, frame or commit starts any more. */
+  close(): void;
 }
 
 /** The invitations of one client device. */
@@ -300,6 +333,7 @@ const MESSAGES = {
   rate_limited: "The gateway limits the requests.",
   bad_request: "The gateway did not accept the request.",
   fault: "The conversation could not be opened.",
+  closed: "The conversations are closed.",
 } as const;
 
 /** The prefix of the name under which the encrypted storage holds the link of an invite of this account. */
@@ -445,10 +479,28 @@ export function openConversations(
   const created = new Set<string>();
   /** The conversation that was established last with each account, as far as this module read it. */
   const pointers = new Map<string, Pointer | null>();
+  /** Whether `close` was called. */
+  let closed = false;
+  /** Ends the request that is under way. */
+  const ending = new AbortController();
+  /** Gives the calls of `open` that are open the result that they settle with at `close`. */
+  let settleOpen: (outcome: Unknown) => void = () => undefined;
+  const ended = new Promise<Unknown>((resolve) => {
+    settleOpen = resolve;
+  });
+  /** The waits for a welcome that are open, each with the function that ends it. */
+  const welcomes = new Set<(outcome: Outcome<string>) => void>();
+
+  /** Sends a frame to the gateway. Closed conversations send no frame. */
+  function sendFrame(frame: object): Promise<Outcome<object>> {
+    if (closed) return Promise.resolve(unknown(MESSAGES.closed));
+    return connection.send(frame);
+  }
 
   /** Sends a request to the gateway with the connection token of the device and a proof of possession. */
-  async function request(method: string, path: string, body?: object): Promise<Outcome<Response>> {
+  async function request(method: string, path: string, body?: object): Promise<Outcome<string>> {
     if (origin === null) return failure("origin", MESSAGES.origin);
+    if (closed) return unknown(MESSAGES.closed);
     const current = await tokens.current();
     if (!current.ok) return current;
     const url = `${origin}${path}`;
@@ -459,9 +511,15 @@ export function openConversations(
     } catch {
       return failure("proof", MESSAGES.proof);
     }
-    let response: Response;
+    if (closed) return unknown(MESSAGES.closed);
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), REQUEST_MILLISECONDS);
+    const end = (): void => controller.abort();
+    ending.signal.addEventListener("abort", end, { once: true });
+    let status: number;
+    let text: string;
     try {
-      response = await fetch(url, {
+      const response = await fetch(url, {
         method,
         headers: {
           authorization: `Bearer ${token}`,
@@ -469,13 +527,18 @@ export function openConversations(
           ...(body === undefined ? {} : { "content-type": "application/json" }),
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-        signal: AbortSignal.timeout(REQUEST_MILLISECONDS),
+        signal: controller.signal,
       });
+      status = response.status;
+      text = await response.text();
     } catch {
+      // The request was ended, or it failed: no answer came.
       return unknown(MESSAGES.no_answer);
+    } finally {
+      clearTimeout(deadline);
+      ending.signal.removeEventListener("abort", end);
     }
-    const status = response.status;
-    if (status >= 200 && status < 300) return success(response);
+    if (status >= 200 && status < 300) return success(text);
     if (status === 401 || status === 403) return failure("refused", MESSAGES.refused);
     if (status === 404) return failure("not_found", MESSAGES.not_found);
     if (status === 409) return failure("conflict", MESSAGES.refused);
@@ -484,10 +547,10 @@ export function openConversations(
     return unknown(MESSAGES.no_answer);
   }
 
-  /** The JSON of an answer of the gateway. */
-  async function json(response: Response): Promise<Outcome<unknown>> {
+  /** The JSON of the text of an answer of the gateway. */
+  function json(text: string): Outcome<unknown> {
     try {
-      return success(await response.json());
+      return success(JSON.parse(text));
     } catch {
       return unknown(MESSAGES.bad_answer);
     }
@@ -541,7 +604,7 @@ export function openConversations(
   async function ownInvites(): Promise<Outcome<InviteEntry[]>> {
     const answer = await request("GET", "/v1/invites");
     if (!answer.ok) return answer;
-    const value = await json(answer.value);
+    const value = json(answer.value);
     if (!value.ok) return value;
     if (!Array.isArray(value.value)) return unknown(MESSAGES.bad_answer);
     const entries: InviteEntry[] = [];
@@ -588,14 +651,14 @@ export function openConversations(
       // of that request decides, and the link stays until then.
       const now = posts.get(link.id) ?? { begun: 0, ended: 0 };
       if (before.ended < before.begun || now.begun !== before.begun) return success(undefined);
-      // No request is under way: the acceptance never arrived, and the stored link is sent again.
-      return send(link);
+      // No request is under way: the acceptance never arrived. The stored link is sent again, and the link of a
+      // blocked account is removed in the turn of its block.
+      return send(link, success(undefined));
     }
-    const value = await json(answer.value);
+    const value = json(answer.value);
     if (!value.ok) return value;
     if (!isRecord(value.value) || value.value.id !== link.id || value.value.account !== link.account) {
-      const removed = await forget(link);
-      return removed.ok ? failure("link", MESSAGES.link) : removed;
+      return refuseLink(link, isRecord(value.value) ? text(value.value.account) : null);
     }
     const state = value.value.state;
     if (state === ACCEPTED) {
@@ -614,6 +677,10 @@ export function openConversations(
 
   /** One run of `refresh`: the stored redemptions, then the waiting redemptions of blocked accounts. */
   async function runRefresh(): Promise<Refreshed> {
+    if (closed) {
+      const fault = unknown(MESSAGES.closed);
+      return { first: fault, held: fault };
+    }
     let first: Failure | Unknown | null = null;
     let held: Failure | Unknown | null = null;
     const links = await storedLinks(REDEMPTION_PREFIX);
@@ -653,6 +720,7 @@ export function openConversations(
 
   /** Reads the stored redemptions and gives the first result that is not a success. */
   async function refresh(): Promise<Outcome<void>> {
+    if (closed) return unknown(MESSAGES.closed);
     const found = await readRedemptions();
     return found.first ?? success(undefined);
   }
@@ -664,47 +732,70 @@ export function openConversations(
   }
 
   /** Checks the answer to a redemption: the gateway must name the invite of the link and its creator. */
-  async function redeemed(link: InviteLink, answer: Response): Promise<Outcome<void>> {
-    const value = await json(answer);
+  async function redeemed(link: InviteLink, answer: string): Promise<Outcome<void>> {
+    const value = json(answer);
     if (!value.ok) return value;
     if (!isRecord(value.value) || value.value.id !== link.id || value.value.account !== link.account) {
-      const removed = await forget(link);
-      return removed.ok ? failure("link", MESSAGES.link) : removed;
+      return refuseLink(link, isRecord(value.value) ? text(value.value.account) : null);
     }
     return success(undefined);
   }
 
   /**
-   * Sends the acceptance of a link to the gateway.
+   * Removes the link of a redemption whose answer names another account than the link, and gives the failure `link`.
+   *
+   * The account of a link is a claim: the gateway names the creator of the invite. A blocked creator keeps no
+   * grant that the redemption gave it, whatever the link claimed.
+   */
+  async function refuseLink(link: InviteLink, named: string | null): Promise<Outcome<void>> {
+    const removed = await forget(link);
+    if (!removed.ok) return removed;
+    if (named === null || named === link.account || !(await blocked(named))) return failure("link", MESSAGES.link);
+    const revoked = await revoke(named);
+    return revoked.ok ? failure("link", MESSAGES.link) : revoked;
+  }
+
+  /**
+   * Sends the acceptance of a link to the gateway, in the turn of the block of the account of the link.
+   *
+   * The block of that account is looked at in its turn, right before the request leaves: a block that holds the
+   * turn first makes the link be removed without a request, and a block that waits for the turn removes the
+   * grant that the request set. `refused` is the result for a link that is removed this way.
    *
    * A link that the gateway refuses is removed. A link whose answer is not known stays: a later refresh reads its
    * redemption or sends it again.
    */
-  async function send(link: InviteLink): Promise<Outcome<void>> {
-    const count = posts.get(link.id) ?? { begun: 0, ended: 0 };
-    count.begun += 1;
-    posts.set(link.id, count);
-    let answer: Outcome<Response>;
-    try {
-      answer = await request("POST", `/v1/invites/${encodeURIComponent(link.id)}/redemption`, {
-        key: await redemptionKey(link),
-        acceptance: await sealAcceptance(link, identity),
-      });
-    } catch {
-      return unknown(MESSAGES.fault);
-    } finally {
-      count.ended += 1;
-    }
-    if (answer.ok) return redeemed(link, answer.value);
-    // A link whose key is wrong or whose invite is gone is of no use. An invite that is used may be the
-    // redemption of this account whose answer was lost.
-    if (answer.kind !== "failure") return answer;
-    if (answer.reason === "conflict") return settleUsed(link, answer);
-    if (answer.reason === "refused" || answer.reason === "not_found" || answer.reason === "bad_request") {
-      const removed = await forget(link);
-      return removed.ok ? answer : removed;
-    }
-    return answer;
+  function send(link: InviteLink, refused: Outcome<void>): Promise<Outcome<void>> {
+    return onBlockTurn(link.account, async () => {
+      if (await blocked(link.account)) {
+        const removed = await forget(link);
+        return removed.ok ? refused : removed;
+      }
+      const count = posts.get(link.id) ?? { begun: 0, ended: 0 };
+      count.begun += 1;
+      posts.set(link.id, count);
+      let answer: Outcome<string>;
+      try {
+        answer = await request("POST", `/v1/invites/${encodeURIComponent(link.id)}/redemption`, {
+          key: await redemptionKey(link),
+          acceptance: await sealAcceptance(link, identity),
+        });
+      } catch {
+        return unknown(MESSAGES.fault);
+      } finally {
+        count.ended += 1;
+      }
+      if (answer.ok) return redeemed(link, answer.value);
+      // A link whose key is wrong or whose invite is gone is of no use. An invite that is used may be the
+      // redemption of this account whose answer was lost.
+      if (answer.kind !== "failure") return answer;
+      if (answer.reason === "conflict") return settleUsed(link, answer);
+      if (answer.reason === "refused" || answer.reason === "not_found" || answer.reason === "bad_request") {
+        const removed = await forget(link);
+        return removed.ok ? answer : removed;
+      }
+      return answer;
+    });
   }
 
   /** The answer to a redemption whose invite the gateway holds as used: it is this account's when the gateway gives its redemption. */
@@ -800,6 +891,7 @@ export function openConversations(
     if (!found.ok) return found;
     const entry = found.value;
     if (entry !== null && isUsable(entry, account)) return success(groupId);
+    if (closed) return unknown(MESSAGES.closed);
     const committed = await outbox.commit(groupId, [account], []);
     if (committed.ok) return success(groupId);
     // A commit may give `unknown` although its event arrives later: the members of the entry tell whether it did.
@@ -839,6 +931,7 @@ export function openConversations(
       const record = await store.read(outgoingKey(message.messageId));
       if (!record.ok) return record;
       if (isSentRecord(record.value)) continue;
+      if (closed) return unknown(MESSAGES.closed);
       const sent = await outbox.send(newId, message.content);
       // The outbox stores a message in its group before it sends it: a text that is there is moved, whatever became of its frame.
       const over =
@@ -885,11 +978,13 @@ export function openConversations(
    * the identifier of that group is given.
    */
   function waitForWelcome(account: string, old: { id: string; epoch: number } | null): Promise<Outcome<string>> {
+    if (closed) return Promise.resolve(unknown(MESSAGES.closed));
     return new Promise((resolve) => {
       let finished = false;
       const finish = (outcome: Outcome<string>): void => {
         if (finished) return;
         finished = true;
+        welcomes.delete(finish);
         stop();
         clearTimeout(timer);
         resolve(outcome);
@@ -913,6 +1008,7 @@ export function openConversations(
       const stop = onGroupChange(groups, (groupId: string) => {
         void check(groupId);
       });
+      welcomes.add(finish);
       const timer = setTimeout(() => finish(failure("conflict", MESSAGES.welcome)), WELCOME_SECONDS * 1000);
       void (async () => {
         const ids = await groups.list();
@@ -933,7 +1029,7 @@ export function openConversations(
   async function recover(item: Conversation, account: string, sources: string[]): Promise<Outcome<string> | null> {
     const { id, entry } = item;
     if (entry.pending === null && !created.has(id)) {
-      const answer = await connection.send(createFrame(id, account));
+      const answer = await sendFrame(createFrame(id, account));
       if (!answer.ok) return answer;
       const type = textOf(answer.value, "type");
       if (type === "error") {
@@ -955,6 +1051,7 @@ export function openConversations(
     if (!joined.ok) {
       if (joined.kind === "failure" && joined.reason === NOT_FOUND) {
         // A commit without proposals takes no key package: `not_found` can only be the answer for a group that the gateway does not hold.
+        if (closed) return unknown(MESSAGES.closed);
         const probe = await outbox.commit(id, [], []);
         if (probe.kind === "failure" && probe.reason === NOT_FOUND) {
           const removed = await remove(id);
@@ -986,6 +1083,7 @@ export function openConversations(
    * unbroken. Without either within 30 seconds the failure `conflict` is given.
    */
   async function afterConflict(account: string, source: Conversation, epoch: number, pending: string | null): Promise<Outcome<string>> {
+    if (closed) return unknown(MESSAGES.closed);
     const probed = await outbox.probe(source.id);
     const proof = probed.ok ? success(source.id) : await waitForWelcome(account, { id: source.id, epoch });
     if (!proof.ok) return proof;
@@ -1006,7 +1104,7 @@ export function openConversations(
     // A conversation that is over and whose group this device is still a member of is reported as broken, so that
     // a new group can take its place. A device that was removed cannot report anything.
     if (source !== null && isOver(source.entry, account) && (source.entry.state?.accounts.includes(me) ?? false)) {
-      await connection.send({ type: "commit_invalid", group_id: source.id });
+      await sendFrame({ type: "commit_invalid", group_id: source.id });
     }
 
     const groupId = toBase64Url(crypto.getRandomValues(new Uint8Array(GROUP_ID_BYTES)));
@@ -1029,7 +1127,7 @@ export function openConversations(
     const written = await groups.update(groupId, () => Promise.resolve(success({ entry, result: undefined })));
     if (!written.ok) return written;
 
-    const answer = await connection.send(createFrame(groupId, account));
+    const answer = await sendFrame(createFrame(groupId, account));
     if (!answer.ok) return answer;
     const type = textOf(answer.value, "type");
     if (type === "error") {
@@ -1080,6 +1178,7 @@ export function openConversations(
 
   /** Opens the conversation with an account, after the calls of `open` for that account that started before. */
   async function runOpen(account: string): Promise<Outcome<string>> {
+    if (closed) return unknown(MESSAGES.closed);
     if (await blocked(account)) return failure("blocked", MESSAGES.blocked);
     const held = await pointerOf(account);
     if (!held.ok) return held;
@@ -1135,9 +1234,11 @@ export function openConversations(
 
   /** Finishes each move that a stop interrupted, so that no text waits in the outgoing messages of a group that is over. */
   async function finishMoves(): Promise<void> {
+    if (closed) return;
     const names = await store.list(CONVERSATION_PREFIX);
     if (!names.ok) return;
     for (const name of names.value) {
+      if (closed) return;
       const account = name.slice(CONVERSATION_PREFIX.length);
       const held = await pointerOf(account);
       if (!held.ok || held.value === null || held.value.from === null) continue;
@@ -1172,9 +1273,11 @@ export function openConversations(
 
   /** Removes the grant of each blocked account again. */
   async function revokeBlocked(): Promise<void> {
+    if (closed) return;
     const names = await store.list(BLOCK_PREFIX);
     if (!names.ok) return;
     for (const name of names.value) {
+      if (closed) return;
       const account = name.slice(BLOCK_PREFIX.length);
       // The block is looked at in the turn of the account: an account that was unblocked after the list keeps its grant.
       await onBlockTurn(account, async () => {
@@ -1186,6 +1289,7 @@ export function openConversations(
 
   /** The pending changes of a group, as far as the device may follow them. */
   async function sync(frame: object): Promise<void> {
+    if (closed) return;
     try {
       const read = readSync(frame);
       if (read === null) return;
@@ -1218,6 +1322,7 @@ export function openConversations(
       // The outbox takes the key packages, and the group engine checks each leaf with `checkMember`. A device
       // that it refuses leaves its leaf in the group. The commit waits for its own event: the handler starts it
       // and returns, so that no frame waits behind it.
+      if (closed) return;
       void outbox.commit(read.groupId, add, [], replace);
     } catch {
       // A frame that the device cannot follow changes nothing. The gateway sends the pending changes again.
@@ -1246,6 +1351,7 @@ export function openConversations(
   const conversations: Conversations & Invitations = {
     async invite(): Promise<Outcome<string>> {
       if (origin === null) return failure("origin", MESSAGES.origin);
+      if (closed) return unknown(MESSAGES.closed);
       const created = await createInviteLink(origin, identity);
       const answer = await request("POST", "/v1/invites", { id: created.id, key_hash: created.keyHash });
       if (!answer.ok) return answer;
@@ -1259,15 +1365,20 @@ export function openConversations(
       const link = parsed.value;
       if (origin === null) return failure("origin", MESSAGES.origin);
       if (link.origin !== origin) return failure("link", MESSAGES.link);
+      // A redemption gives the creator of the invite a grant to write to this account: the link of a blocked
+      // account is refused before it is stored, and the block is looked at again in the turn of the request.
+      if (await blocked(link.account)) return failure("blocked", MESSAGES.blocked);
+      if (closed) return unknown(MESSAGES.closed);
 
       const stored = await store.write(`${REDEMPTION_PREFIX}${link.id}`, text);
       if (!stored.ok) return stored;
-      return send(link);
+      return send(link, failure("blocked", MESSAGES.blocked));
     },
 
     refresh,
 
     async requests(): Promise<Outcome<MessageRequest[]>> {
+      if (closed) return unknown(MESSAGES.closed);
       const listed = await ownInvites();
       if (!listed.ok) return listed;
       // A redemption of a blocked account is declined and is no message request. A decline that fails is
@@ -1289,6 +1400,7 @@ export function openConversations(
     },
 
     async decide(inviteId: string, accept: boolean): Promise<Outcome<void>> {
+      if (closed) return unknown(MESSAGES.closed);
       const stored = await storedLink(INVITE_PREFIX, inviteId);
       if (!stored.ok) return stored;
       const link = stored.value;
@@ -1335,8 +1447,11 @@ export function openConversations(
     },
 
     open(account: string): Promise<Outcome<string>> {
+      if (closed) return Promise.resolve(unknown(MESSAGES.closed));
       const previous = opens.get(account) ?? Promise.resolve();
-      const result = previous.then(() => runOpen(account)).catch(() => unknown(MESSAGES.fault));
+      // A call that is open when the conversations are closed settles with `unknown` at once, whatever it waits
+      // for: the call that ran for it ends at its next request, frame or commit.
+      const result = Promise.race([previous.then(() => runOpen(account)).catch(() => unknown(MESSAGES.fault)), ended]);
       const tail = result.then(settled, settled);
       opens.set(account, tail);
       void tail.then(() => {
@@ -1348,9 +1463,19 @@ export function openConversations(
 
     block(account: string): Promise<Outcome<void>> {
       if (account === "" || account === me) return Promise.resolve(failure("account", MESSAGES.account));
+      if (closed) return Promise.resolve(unknown(MESSAGES.closed));
       return onBlockTurn(account, async () => {
         const stored = await store.write(`${BLOCK_PREFIX}${account}`, MARK);
         if (!stored.ok) return stored;
+        // The stored links of the account go: a refresh must not send a redemption again that would give the
+        // blocked account a grant at the gateway.
+        const links = await storedLinks(REDEMPTION_PREFIX);
+        if (!links.ok) return links;
+        for (const link of links.value) {
+          if (link.account !== account) continue;
+          const removed = await forget(link);
+          if (!removed.ok) return removed;
+        }
         // No frame goes to a group: the blocked account gets no sign of the block.
         return revoke(account);
       });
@@ -1358,6 +1483,7 @@ export function openConversations(
 
     unblock(account: string): Promise<Outcome<void>> {
       if (account === "" || account === me) return Promise.resolve(failure("account", MESSAGES.account));
+      if (closed) return Promise.resolve(unknown(MESSAGES.closed));
       return onBlockTurn(account, async () => {
         const marked = await store.read(`${BLOCK_PREFIX}${account}`);
         if (!marked.ok) return marked;
@@ -1382,6 +1508,14 @@ export function openConversations(
     },
 
     blocked,
+
+    close(): void {
+      if (closed) return;
+      closed = true;
+      for (const finish of [...welcomes]) finish(unknown(MESSAGES.closed));
+      ending.abort();
+      settleOpen(unknown(MESSAGES.closed));
+    },
   };
 
   inbox.onJoin(rule);

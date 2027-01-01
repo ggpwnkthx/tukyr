@@ -13,7 +13,7 @@ import { openConversations, type Conversations, type Invitations, type MessageRe
 import type { Contact } from "../src/client/contacts.ts";
 import type { ClientEvent } from "../src/client/inbox.ts";
 import { parseInviteLink, redemptionKey, sealAcceptance, type InviteLink } from "../src/client/invites.ts";
-import { success, type Failure, type Outcome } from "../src/result.ts";
+import { failure, success, unknown, type Failure, type Outcome } from "../src/result.ts";
 import {
   deferred,
   entryOf,
@@ -201,6 +201,32 @@ function eventOf(client: Client, text: string): ClientEvent | undefined {
     const body: unknown = event.content.body;
     return typeof body === "object" && body !== null && "text" in body && body.text === text;
   });
+}
+
+/**
+ * The timeouts that the client library started and did not clear. Only a
+ * timeout whose stack names `src/client` is one of the library.
+ */
+function trackTimeouts(): { live(): number; restore(): void } {
+  const realSet = globalThis.setTimeout;
+  const realClear = globalThis.clearTimeout;
+  const live = new Set<unknown>();
+  globalThis.setTimeout = ((handler: (...args: unknown[]) => void, milliseconds?: number, ...args: unknown[]) => {
+    const timer = realSet(handler, milliseconds, ...args);
+    if (new Error().stack?.includes("src/client") ?? false) live.add(timer);
+    return timer;
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((timer?: unknown): void => {
+    live.delete(timer);
+    realClear(timer as ReturnType<typeof setTimeout>);
+  }) as typeof clearTimeout;
+  return {
+    live: () => live.size,
+    restore(): void {
+      globalThis.setTimeout = realSet;
+      globalThis.clearTimeout = realClear;
+    },
+  };
 }
 
 /** The only identifier of a list of groups. */
@@ -1562,4 +1588,323 @@ test("M5-S2-T07: only a code that the gateway documents is the reason of a failu
   a1.connection.tamperAnswer("publish", () => ({ type: "error", code: "corrupt", status: 500 }));
   expectFailure(await a1.outbox.send(group, h.text("refused")), "refused");
   expect((await entryOf(a1, group))?.outgoing).toEqual([]);
+});
+
+test("M5-S2-T09: close ends the wait for a welcome and settles each open call with unknown", async () => {
+  const h = await startHarness();
+  running.push(h);
+  const a1 = await h.client("a1", "d1");
+  const a2 = await h.client("a2", "d2");
+  let c1 = conversationsOf(a1);
+  const c2 = conversationsOf(a2);
+
+  // The person accepts while the device of a1 has no session: the decision reaches the gateway, and no
+  // conversation is created.
+  const link = value(await c1.invite());
+  value(await c2.redeem(link));
+  const request = only(value(await c1.requests()));
+  a1.stop();
+  expect((await c1.decide(request.inviteId, true)).ok).toBe(false);
+  value(await c2.refresh());
+  await a1.start();
+  c1 = conversationsOf(a1);
+
+  // a1 creates the conversation and adds a2, whose events are held: the gateway holds one unbroken group of
+  // the two accounts.
+  const gate = deferred();
+  a2.connection.holdEvent(1, gate.promise);
+  a2.connection.holdEvent(2, gate.promise);
+  const group = value(await within(c1.open("a2"), "the conversation of a1"));
+  expect(a1.connection.count("commit")).toBe(1);
+
+  // a2 asks for the conversation: the gateway refuses its group, and both calls of `open` wait for the welcome
+  // of the group of a1.
+  const timeouts = trackTimeouts();
+  try {
+    const first = c2.open("a1");
+    const second = c2.open("a1");
+    await waitFor(() => a2.connection.count("create_group") === 1, "the group that a2 asks for");
+    expect(timeouts.live()).toBe(1);
+
+    // The conversations are closed: the wait ends at once, each open call settles with unknown, and the timeout
+    // of the wait is gone.
+    c2.close();
+    const closed = unknown("The conversations are closed.");
+    expect(await within(first, "the first call")).toEqual(closed);
+    expect(await within(second, "the second call")).toEqual(closed);
+    expect(timeouts.live()).toBe(0);
+
+    // A later call gives unknown and starts no request and no frame; a second close does nothing.
+    const frames = a2.connection.frames.length;
+    const invites = h.requests("GET", "/v1/invites") + h.requests("POST", "/v1/invites");
+    c2.close();
+    expect(await c2.open("a1")).toEqual(closed);
+    expect(await c2.invite()).toEqual(closed);
+    expect(await c2.refresh()).toEqual(closed);
+    expect(await c2.requests()).toEqual(closed);
+    expect(await c2.block("a1")).toEqual(closed);
+    expect(await c2.unblock("a1")).toEqual(closed);
+    expect(a2.connection.frames.length).toBe(frames);
+    expect(h.requests("GET", "/v1/invites") + h.requests("POST", "/v1/invites")).toBe(invites);
+
+    // The reads of the storage are left as they are.
+    expect(value(await c2.blocks())).toEqual([]);
+    expect(await c2.blocked("a1")).toBe(false);
+
+    // The events come after the close: the welcome is not opened, and the conversation of a1 is still the one
+    // of a2.
+    gate.resolve();
+    await tick();
+    expect(a2.connection.received.map((frame) => frame.kind)).toEqual(["welcome"]);
+    expect(a2.connection.count("receipt")).toBe(0);
+    expect(await entryOf(a2, group)).toBeNull();
+    expect(h.requests("GET", "/v1/invites") + h.requests("POST", "/v1/invites")).toBe(invites);
+    expect(value(await c1.open("a2"))).toBe(group);
+  } finally {
+    gate.resolve();
+    timeouts.restore();
+  }
+});
+
+test("M5-S2-T09: close ends the request that is under way and starts no request, commit or group_sync work", async () => {
+  const h = await startHarness();
+  running.push(h);
+  const a1 = await h.client("a1", "d1");
+  const a2 = await h.client("a2", "d2");
+  const a3 = await h.client("a3", "d3");
+  const group = await connect(a1, a2);
+  const c1 = conversationsOf(a1);
+  const link = value(await conversationsOf(a3).invite());
+
+  // The removal of the grant of a2 does not answer.
+  const real = globalThis.fetch;
+  const path = `${ORIGIN}/v1/accounts/a1/grants/a2`;
+  let reached = false;
+  let ended = false;
+  let started = 0;
+  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (!url.startsWith(`${ORIGIN}/`)) return real(input, init);
+    started += 1;
+    if (url !== path) return real(input, init);
+    reached = true;
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => {
+        ended = true;
+        reject(new Error("The request of the test is ended."));
+      });
+    });
+  }) as typeof fetch;
+  try {
+    const blocking = c1.block("a2");
+    await waitFor(() => reached, "the removal of the grant of a2");
+
+    // The conversations are closed while the request is under way: the request is ended, and the block ends
+    // with an answer that is not known.
+    c1.close();
+    expect(await within(blocking, "the block")).toEqual(unknown("The gateway did not answer the request."));
+    expect(ended).toBe(true);
+
+    // The mark of the block stays stored: the next connection removes the grant again.
+    expect(await c1.blocked("a2")).toBe(true);
+    expect(value(await c1.blocks())).toEqual(["a2"]);
+
+    // A later call gives unknown and starts no request.
+    const closed = unknown("The conversations are closed.");
+    const requests = started;
+    const frames = a1.connection.frames.length;
+    expect(await c1.open("a2")).toEqual(closed);
+    expect(await c1.invite()).toEqual(closed);
+    expect(await c1.redeem(link)).toEqual(closed);
+    expect(await c1.refresh()).toEqual(closed);
+    expect(await c1.requests()).toEqual(closed);
+    expect(await c1.decide(linkOf(link).id, true)).toEqual(closed);
+    expect(await c1.block("a2")).toEqual(closed);
+    expect(await c1.unblock("a2")).toEqual(closed);
+    expect(started).toBe(requests);
+
+    // A second device of a2 registers: the gateway tells the conversation that it is pending, and a frame of a
+    // gateway that is not honest says the same. No commit and no request starts.
+    const d9 = await h.client("a2", "d9", { identity: await secondDeviceIdentity(a2) });
+    expect(d9.identity.identityKey).toBe(a2.identity.identityKey);
+    const registered = started;
+    await a1.connection.inject("group_sync", {
+      type: "group_sync",
+      group_id: group,
+      epoch: 1,
+      additions: [{ account: "a2", device_id: "d9" }],
+      removals: [],
+    });
+    await waitFor(
+      () => a1.connection.incoming.some((frame) => textOf(frame, "type") === "group_sync" && textOf(frame, "group_id") === group),
+      "the pending changes of the group",
+    );
+    await tick();
+    expect(a1.connection.frames.length).toBe(frames);
+    expect(started).toBe(registered);
+    expect((await entryOf(a1, group))?.state?.leaves).toEqual(["d1", "d2"]);
+  } finally {
+    globalThis.fetch = real;
+  }
+});
+
+test("M5-S2-T09: the link of a blocked account is removed instead of being sent again", async () => {
+  const h = await startHarness();
+  running.push(h);
+  const a1 = await h.client("a1", "d1");
+  const a2 = await h.client("a2", "d2");
+  const c1 = conversationsOf(a1);
+  const c2 = conversationsOf(a2);
+
+  /** The request of the redemption of a link never reaches the gateway: the link stays stored. */
+  async function lostRequest(link: string): Promise<() => void> {
+    const path = `${ORIGIN}/v1/invites/${linkOf(link).id}/redemption`;
+    let lost = true;
+    return withFetch((url, method) => {
+      if (!lost || url !== path || method !== "POST") return null;
+      lost = false;
+      return Promise.reject(new Error("The request of the test is lost."));
+    });
+  }
+
+  // The link of a1 is stored, and a2 blocks a1: the block removes the link, and a refresh sends nothing again.
+  const link = value(await c1.invite());
+  const id = linkOf(link).id;
+  const restore = await lostRequest(link);
+  try {
+    expect((await c2.redeem(link)).ok).toBe(false);
+    expect(a2.raw.keys()).toContain(`redemption/${id}`);
+    expect(await stateOf(h, a1, id)).toBe("open");
+
+    value(await c2.block("a1"));
+    expect(a2.raw.keys()).not.toContain(`redemption/${id}`);
+    expect(await grantsOf(h, a2)).toEqual([]);
+    value(await c2.refresh());
+    expect(await stateOf(h, a1, id)).toBe("open");
+    expect(h.requests("POST", `/v1/invites/${id}/redemption`)).toBe(0);
+    expect(await grantsOf(h, a2)).toEqual([]);
+  } finally {
+    restore();
+  }
+
+  // A block that another device of the person made: the refresh removes the link instead of sending it again.
+  value(await c2.unblock("a1"));
+  const second = value(await c1.invite());
+  const secondId = linkOf(second).id;
+  const restoreAgain = await lostRequest(second);
+  try {
+    expect((await c2.redeem(second)).ok).toBe(false);
+    expect(a2.raw.keys()).toContain(`redemption/${secondId}`);
+    // The mark of the block, as the block of another device of a2 stored it.
+    value(await a2.store.write("block/a1", "1"));
+
+    value(await c2.refresh());
+    expect(a2.raw.keys()).not.toContain(`redemption/${secondId}`);
+    expect(await stateOf(h, a1, secondId)).toBe("open");
+    expect(h.requests("POST", `/v1/invites/${secondId}/redemption`)).toBe(0);
+
+    // The blocked account has no grant at the gateway, and its redemption is no message request.
+    expect(await grantsOf(h, a2)).toEqual([]);
+    expect(value(await c1.requests())).toEqual([]);
+  } finally {
+    restoreAgain();
+  }
+});
+
+test("M5-S2-T09: redeem refuses the link of a blocked account, and a block during a redeem wins", async () => {
+  const h = await startHarness();
+  running.push(h);
+  const a1 = await h.client("a1", "d1");
+  const a2 = await h.client("a2", "d2");
+  const c1 = conversationsOf(a1);
+  const c2 = conversationsOf(a2);
+  const blocked = failure("blocked", "The account is blocked.");
+
+  // A link of a1, and a block of a1: the link is refused before it is stored, and nothing is sent.
+  const link = value(await c1.invite());
+  const id = linkOf(link).id;
+  value(await c2.block("a1"));
+  expect(await c2.redeem(link)).toEqual(blocked);
+  expect(a2.raw.keys()).not.toContain(`redemption/${id}`);
+  expect(h.requests("POST", `/v1/invites/${id}/redemption`)).toBe(0);
+  expect(await stateOf(h, a1, id)).toBe("open");
+  expect(await grantsOf(h, a2)).toEqual([]);
+
+  // The person unblocks the account and redeems the link: then the redemption is a message request.
+  value(await c2.unblock("a1"));
+  value(await c2.redeem(link));
+  expect(await stateOf(h, a1, id)).toBe("waiting");
+  value(await c1.decide(id, false));
+  value(await c2.refresh());
+
+  // The request of a redemption is held before it reaches the gateway, and the block of a1 comes while it
+  // waits: the block removes the grant that the request set, and the link of the account.
+  const second = value(await c1.invite());
+  const secondId = linkOf(second).id;
+  const secondPath = `${ORIGIN}/v1/invites/${secondId}/redemption`;
+  const gate = deferred();
+  let held = false;
+  const restore = withFetch(async (url, method, request) => {
+    if (url !== secondPath || method !== "POST") return null;
+    held = true;
+    await gate.promise;
+    return request();
+  });
+  try {
+    const redeeming = c2.redeem(second);
+    await waitFor(() => held, "the request of the redemption");
+    const blocking = c2.block("a1");
+    gate.resolve();
+    value(await within(redeeming, "the redemption"));
+    value(await within(blocking, "the block"));
+
+    expect(await stateOf(h, a1, secondId)).toBe("waiting");
+    expect(await grantsOf(h, a2)).toEqual([]);
+    expect(a2.raw.keys()).not.toContain(`redemption/${secondId}`);
+    expect(await c2.blocked("a1")).toBe(true);
+  } finally {
+    gate.resolve();
+    restore();
+  }
+
+  // The block holds the turn of a1 when a redeem starts: the link is stored, and then removed without a request.
+  const third = value(await c1.invite());
+  const thirdId = linkOf(third).id;
+  const mark = deferred();
+  let waiting = false;
+  const store = a2.store;
+  const slow = {
+    ...store,
+    async write(key: string, value: string): Promise<Outcome<void>> {
+      if (key === "block/a1") {
+        waiting = true;
+        await mark.promise;
+      }
+      return store.write(key, value);
+    },
+  };
+  const c3 = openConversations(a2.connection, a2.tokens, a2.identity, a2.engine, a2.groups, a2.book, a2.inbox, a2.outbox, slow);
+  value(await c2.unblock("a1"));
+  const blocking = c3.block("a1");
+  await waitFor(() => waiting, "the mark of the block");
+  const redeeming = c3.redeem(third);
+  await waitFor(() => a2.raw.keys().includes(`redemption/${thirdId}`), "the stored link of a1");
+  mark.resolve();
+  expect(await within(redeeming, "the redemption")).toEqual(blocked);
+  value(await within(blocking, "the block"));
+  expect(h.requests("POST", `/v1/invites/${thirdId}/redemption`)).toBe(0);
+  expect(a2.raw.keys()).not.toContain(`redemption/${thirdId}`);
+  expect(await stateOf(h, a1, thirdId)).toBe("open");
+  expect(await grantsOf(h, a2)).toEqual([]);
+
+  // The account of a link is a claim: the link says a9, the gateway names the blocked a1. The link is refused,
+  // and the grant that the redemption gave to a1 is removed.
+  const fourth = value(await c1.invite());
+  const fourthId = linkOf(fourth).id;
+  const foreign = changeLink(fourth, (fragment) => ({ ...fragment, account: "a9" }));
+  expect(linkOf(foreign).account).toBe("a9");
+  expectFailure(await c2.redeem(foreign), "link");
+  expect(a2.raw.keys()).not.toContain(`redemption/${fourthId}`);
+  expect(await stateOf(h, a1, fourthId)).toBe("waiting");
+  expect(await grantsOf(h, a2)).toEqual([]);
 });
