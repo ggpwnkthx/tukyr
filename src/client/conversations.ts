@@ -4,10 +4,9 @@
  *
  * ## An invitation
  *
- * `invite` creates an invite link, stores the link and creates the invite at
- * the gateway. The gateway receives the identifier of the invite and the hash
- * of its redemption key, and neither the invite secret nor the identity key
- * of the link.
+ * `invite` creates an invite at the gateway and stores the link. The gateway
+ * receives the identifier of the invite and the hash of its redemption key,
+ * and neither the invite secret nor the identity key of the link.
  *
  * `redeem` stores the link of another person and sends the acceptance, which
  * is the device certificate of this device sealed with the invite secret. The
@@ -37,15 +36,75 @@
  *
  * `open` gives the identifier of the unbroken conversation with an accepted
  * contact or creates one. An account that is not an accepted contact gives
- * the failure `not_accepted`, and nothing is sent to the gateway. A
- * conversation whose entry is `stalled` is left for a new group. When the
- * gateway answers `create_group` with `conflict`, the other side created the
- * conversation: `open` waits for its welcome, at most 30 seconds. The
- * signature of `openConversations` carries no clock, so these seconds are the
- * seconds of the runtime.
+ * the failure `not_accepted`, and nothing is sent to the gateway. The calls
+ * of `open` for one account run one after the other, so that two calls at one
+ * moment give one conversation.
  *
- * The calls of `open` for one account run one after the other, so that two
- * calls at one moment give one conversation.
+ * A conversation is *usable* while its state holds a leaf of this device and
+ * a leaf of the other account. An entry that is usable and not `stalled` is
+ * the conversation with its account. An entry whose other account has no leaf
+ * any more, or from which this device was removed, is *over*.
+ *
+ * ### The creation of a conversation
+ *
+ * The entry of a new conversation is stored, with the state of
+ * `GroupEngine.create`, before the `create_group` frame leaves. A stop
+ * between the two, or an answer that is not known, leaves an entry that has
+ * the epoch 0, only the own leaf and no proof of its creation. The next
+ * `open` sends `create_group` again with the same identifier:
+ *
+ * - `group_created` proves the creation.
+ * - `conflict` is ambiguous: the gateway holds an unbroken group of these
+ *   accounts, which is this group, whose answer was lost, or another one. The
+ *   commit that adds the other account tells the two apart. The gateway
+ *   answers a `commit` frame for a group that it does not hold with an
+ *   `error` frame of the code `not_found`, and a commit for a group that it
+ *   holds with a `commit_result` frame, whatever its checks say
+ *   (`commitHandler` of `src/groups/commits.ts`). The outbox gives the first
+ *   as the failure `not_found`. The same reason comes from a key package that
+ *   vanished between the directory and the take, so a `not_found` of that
+ *   commit is confirmed by a commit without proposals, which takes no key
+ *   package: `not_found` there means that the gateway does not hold the
+ *   group. The entry lost to the group of the other side: it is removed, and
+ *   `open` takes the old conversation or waits for the welcome of the other
+ *   group.
+ * - Any other refusal removes the entry as well.
+ *
+ * An entry with a pending commit, or one whose creation this module saw, is
+ * not asked again. A commit may give `unknown` although it succeeds later:
+ * the members of the entry are read before a commit is repeated.
+ *
+ * ### A conversation that is stalled or over
+ *
+ * The mark `stalled` is a suspicion: only a `create_group` that succeeds
+ * proves that the old group is broken. `open` stores the entry of a new
+ * group and sends `create_group` for it. When the gateway answers
+ * `conflict` and this device holds a stalled entry of the same accounts, the
+ * old group is intact: the new entry is removed, the mark is taken off the
+ * old entry and its identifier is given at once. When `create_group`
+ * succeeds, the old group was broken: the texts that are still in `outgoing`
+ * of the old group are sent in the new conversation with the same content
+ * id, each one time.
+ *
+ * A conversation that is over is replaced in the same way. The gateway
+ * refuses a second unbroken group of the same accounts, so this device
+ * reports the old group as broken with a `commit_invalid` frame when it is
+ * still a member of it. A device that was removed cannot report anything: a
+ * `conflict` then gives the failure `over`.
+ *
+ * ### The conversation that was established last
+ *
+ * The encrypted storage holds, for each account, the identifier of the
+ * conversation that was established last and the entry whose texts are still
+ * to be moved into it. A move that a stop interrupted is finished when the
+ * conversations open and by the next `open`; a text that is in the new
+ * conversation already is not sent again.
+ *
+ * When the gateway answers `create_group` with `conflict` and this device
+ * holds no stalled or over entry, the other side created the conversation:
+ * `open` waits for its welcome, at most 30 seconds. The signature of
+ * `openConversations` carries no clock, so these seconds are the seconds of
+ * the runtime.
  *
  * ## The pending changes of a group
  *
@@ -60,9 +119,22 @@
  * conversation that are not blocked, and it commits each pending removal that
  * names a leaf of the group other than the leaf of this device.
  *
- * The handler awaits its commit outside of the turn of the group and outside
- * of the turn of the storage, and it uses no chain of the inbox: the event of
- * its own commit reaches the inbox and is processed while the handler waits.
+ * A commit waits for its own event. The handler starts the commit and
+ * returns, outside of the turn of the group and outside of the turn of the
+ * storage: no frame waits behind it.
+ *
+ * ## The rule of a welcome
+ *
+ * `prepare` reads the redemptions. It gives a failure only when the
+ * redemption of an account could not be read for a reason that passes, which
+ * is `unknown` or `rate_limited`: a definite failure about one redemption, a
+ * failed decline or a changed key that waits for the decision of the person
+ * holds no welcome of another contact back. `prepare` runs inside the turn of
+ * the new group and reads no group.
+ *
+ * `admit` accepts the accounts that are exactly the own one and one accepted
+ * contact that is not blocked, each one time. A group whose accounts hold
+ * another leaf is refused with a receipt and no sign for a blocked person.
  *
  * ## A block
  *
@@ -80,6 +152,7 @@
  * | `redemption/<id>` | the link of an invite that this account redeemed |
  * | `accepted/<account>` | `1` for a contact whose invite was accepted |
  * | `block/<account>` | `1` for a blocked account |
+ * | `conversation/<account>` | the conversation that was established last and the entry whose texts are to be moved into it |
  *
  * The module uses only interfaces that a browser and the Bun runtime both
  * have. It writes nothing to a log, and no failure names a token, a key, a
@@ -89,7 +162,7 @@
 import { failure, success, unknown, type Failure, type Outcome, type Unknown } from "../result.ts";
 import type { Connection } from "./connection.ts";
 import type { ContactBook } from "./contacts.ts";
-import { onGroupChange, type GroupBook, type GroupEntry } from "./groups.ts";
+import { messageKey, onGroupChange, outgoingKey, type GroupBook, type GroupEntry } from "./groups.ts";
 import type { Identity } from "./identity.ts";
 import type { Inbox, JoinRule } from "./inbox.ts";
 import { createInviteLink, openAcceptance, parseInviteLink, redemptionKey, sealAcceptance, type InviteLink } from "./invites.ts";
@@ -141,6 +214,7 @@ const MESSAGES = {
   acceptance: "The acceptance does not belong to this invite.",
   decision: "The invite waits for no decision.",
   welcome: "The other side did not add this device to the conversation.",
+  over: "The conversation is over.",
   group: "The gateway refused the conversation.",
   origin: "The origin of the gateway is not known.",
   proof: "The proof of the request cannot be signed.",
@@ -164,6 +238,9 @@ const ACCEPTED_PREFIX = "accepted/";
 
 /** The prefix of the name under which the encrypted storage holds a blocked account. */
 const BLOCK_PREFIX = "block/";
+
+/** The prefix of the name under which the encrypted storage holds the conversation that was established last. */
+const CONVERSATION_PREFIX = "conversation/";
 
 /** The type of the frame that tells the pending changes of a group. */
 const SYNC_TYPE = "group_sync";
@@ -189,6 +266,21 @@ const CHANGED = "changed";
 /** The state of a contact whose key an invite link gave. */
 const INVITED = "invited";
 
+/** The reason of the gateway for a request or a frame that names a thing it does not hold. */
+const NOT_FOUND = "not_found";
+
+/** The reason of the outbox for a message that is in a conversation already. */
+const DUPLICATE = "duplicate";
+
+/** The reason of the outbox for a message that the gateway refused. */
+const REFUSED = "refused";
+
+/** The reason of a request that the gateway limits. */
+const RATE_LIMITED = "rate_limited";
+
+/** The number of times that `open` reads the entries again after it removed an entry that the gateway does not hold. */
+const OPEN_ROUNDS = 4;
+
 /** The number of bytes of the identifier of a group. */
 const GROUP_ID_BYTES = 32;
 
@@ -207,6 +299,26 @@ interface InviteEntry {
   state: string;
   redeemer: string | null;
   acceptance: string | null;
+}
+
+/** An entry of a conversation with an account. */
+interface Conversation {
+  id: string;
+  entry: GroupEntry;
+}
+
+/** The conversation with an account that was established last, and the entry whose texts are still to be moved into it. */
+interface Pointer {
+  group: string;
+  from: string | null;
+}
+
+/** What one run of `refresh` found. */
+interface Refreshed {
+  /** The first result that is not a success. */
+  first: Failure | Unknown | null;
+  /** The first result of a redemption that is not a success for a reason that passes: `unknown` or `rate_limited`. */
+  held: Failure | Unknown | null;
 }
 
 /** The pending changes of a group in a `group_sync` frame. */
@@ -240,8 +352,12 @@ export function openConversations(
   const me = identity.account;
   /** The call of `open` that runs for each account. */
   const opens = new Map<string, Promise<unknown>>();
-  /** The call of `refresh` that runs, after the calls that were started before it. */
+  /** The run of `refresh` that runs, after the runs that were started before it. */
   let refreshing: Promise<unknown> = Promise.resolve();
+  /** The identifiers of the groups whose creation this module saw. */
+  const created = new Set<string>();
+  /** The conversation that was established last with each account, as far as this module read it. */
+  const pointers = new Map<string, Pointer | null>();
 
   /** Sends a request to the gateway with the connection token of the device and a proof of possession. */
   async function request(method: string, path: string, body?: object): Promise<Outcome<Response>> {
@@ -362,12 +478,10 @@ export function openConversations(
     return first ?? success(undefined);
   }
 
-  /** Removes the stored links of the invites that the gateway holds no more. */
-  async function pruneInvites(entries: InviteEntry[]): Promise<Outcome<void>> {
-    const names = await store.list(INVITE_PREFIX);
-    if (!names.ok) return names;
+  /** Removes the stored links of the invites that the gateway holds no more. Only the names that were listed before the answer of the gateway are pruned. */
+  async function pruneInvites(names: string[], entries: InviteEntry[]): Promise<Outcome<void>> {
     const known = new Set(entries.map((entry) => entry.id));
-    for (const name of names.value) {
+    for (const name of names) {
       if (known.has(name.slice(INVITE_PREFIX.length))) continue;
       const removed = await store.remove(name);
       if (!removed.ok) return removed;
@@ -405,28 +519,54 @@ export function openConversations(
   }
 
   /** One run of `refresh`: the stored redemptions, then the waiting redemptions of blocked accounts. */
-  async function runRefresh(): Promise<Outcome<void>> {
-    const links = await storedLinks(REDEMPTION_PREFIX);
-    if (!links.ok) return links;
+  async function runRefresh(): Promise<Refreshed> {
     let first: Failure | Unknown | null = null;
-    for (const link of links.value) {
-      const outcome = await refreshOne(link);
-      if (!outcome.ok) first ??= outcome;
+    let held: Failure | Unknown | null = null;
+    const links = await storedLinks(REDEMPTION_PREFIX);
+    if (!links.ok) {
+      first = links;
+      if (passes(links)) held = links;
+    } else {
+      for (const link of links.value) {
+        const outcome = await refreshOne(link);
+        if (outcome.ok) continue;
+        first ??= outcome;
+        if (passes(outcome)) held ??= outcome;
+      }
     }
+
+    // The names are listed before the gateway answers: a link that `invite` stores while the answer is on its way is not pruned.
+    const names = await store.list(INVITE_PREFIX);
+    if (!names.ok) return { first: first ?? names, held };
     const listed = await ownInvites();
-    if (!listed.ok) return first ?? listed;
+    if (!listed.ok) return { first: first ?? listed, held };
     const declined = await declineBlocked(listed.value);
     if (!declined.ok) first ??= declined;
-    const pruned = await pruneInvites(listed.value);
+    const pruned = await pruneInvites(names.value, listed.value);
     if (!pruned.ok) first ??= pruned;
-    return first ?? success(undefined);
+    return { first, held };
   }
 
   /** Reads the stored redemptions, one run after the other. */
-  function refresh(): Promise<Outcome<void>> {
-    const result = refreshing.then(runRefresh).catch(() => unknown(MESSAGES.fault));
-    refreshing = result.then(settled, settled);
-    return result;
+  function readRedemptions(): Promise<Refreshed> {
+    const run = refreshing.then(runRefresh).catch((): Refreshed => {
+      const fault = unknown(MESSAGES.fault);
+      return { first: fault, held: fault };
+    });
+    refreshing = run.then(settled, settled);
+    return run;
+  }
+
+  /** Reads the stored redemptions and gives the first result that is not a success. */
+  async function refresh(): Promise<Outcome<void>> {
+    const found = await readRedemptions();
+    return found.first ?? success(undefined);
+  }
+
+  /** Reads the stored redemptions before a welcome and gives a failure only when a redemption could not be read for a reason that passes. */
+  async function prepare(): Promise<Outcome<void>> {
+    const found = await readRedemptions();
+    return found.held ?? success(undefined);
   }
 
   /** Checks the answer to a redemption: the gateway must name the invite of the link and its creator. */
@@ -456,27 +596,151 @@ export function openConversations(
     return entry.kind === CONVERSATION && sameAccounts(entry.accounts, me, account);
   }
 
-  /** The identifier of the unbroken conversation with an account, or `null` when the device holds none. */
-  async function findConversation(account: string): Promise<Outcome<string | null>> {
+  /** Whether the state of an entry holds a leaf of this device and a leaf of an account. */
+  function isUsable(entry: GroupEntry, account: string): boolean {
+    const names = entry.state?.accounts ?? [];
+    return names.includes(me) && names.includes(account);
+  }
+
+  /** Whether an entry is a conversation that was stored and whose creation is not proven: the epoch 0 and only the own leaf. */
+  function isUnfinished(entry: GroupEntry): boolean {
+    const state = entry.state;
+    return state !== null && !entry.stalled && state.epoch === 0 && state.accounts.length === 1 && state.accounts[0] === me;
+  }
+
+  /** Whether a conversation is over: the other account has no leaf any more, or this device was removed. */
+  function isOver(entry: GroupEntry, account: string): boolean {
+    return !isUsable(entry, account) && !isUnfinished(entry);
+  }
+
+  /** The entries of the conversations with an account that hold a state. */
+  async function entriesOf(account: string): Promise<Outcome<Conversation[]>> {
     const ids = await groups.list();
     if (!ids.ok) return ids;
+    const found: Conversation[] = [];
     for (const id of ids.value) {
-      const found = await groups.read(id);
-      if (!found.ok) return found;
-      const entry = found.value;
-      if (entry !== null && entry.state !== null && !entry.stalled && isConversation(entry, account)) return success(id);
+      const read = await groups.read(id);
+      if (!read.ok) return read;
+      const entry = read.value;
+      if (entry !== null && entry.state !== null && isConversation(entry, account)) found.push({ id, entry });
     }
-    return success(null);
+    return success(found);
+  }
+
+  /** The conversation with an account that was established last, or `null`. */
+  async function pointerOf(account: string): Promise<Outcome<Pointer | null>> {
+    const known = pointers.get(account);
+    if (known !== undefined) return success(known);
+    const stored = await store.read(`${CONVERSATION_PREFIX}${account}`);
+    if (!stored.ok) return stored;
+    const pointer = parsePointer(stored.value);
+    pointers.set(account, pointer);
+    return success(pointer);
+  }
+
+  /** Records the conversation with an account that is established from now on. */
+  async function remember(account: string, pointer: Pointer): Promise<Outcome<void>> {
+    const known = pointers.get(account);
+    if (known !== undefined && known !== null && known.group === pointer.group && known.from === pointer.from) {
+      return success(undefined);
+    }
+    const written = await store.write(`${CONVERSATION_PREFIX}${account}`, JSON.stringify(pointer));
+    if (!written.ok) return written;
+    pointers.set(account, pointer);
+    return success(undefined);
+  }
+
+  /** Removes the entry of a group. */
+  function remove(groupId: string): Promise<Outcome<void>> {
+    return groups.update(groupId, () => Promise.resolve(success({ entry: null, result: undefined })));
+  }
+
+  /** Takes the mark `stalled` off an entry. */
+  function clearStalled(groupId: string): Promise<Outcome<void>> {
+    return groups.update(groupId, (entry) =>
+      Promise.resolve(success({ entry: entry === null || !entry.stalled ? entry : { ...entry, stalled: false }, result: undefined })),
+    );
+  }
+
+  /** The `create_group` frame of the conversation of this account with an account. */
+  function createFrame(groupId: string, account: string): object {
+    return { type: "create_group", kind: CONVERSATION, accounts: [me, account], service: null, group_id: groupId };
   }
 
   /** Adds an account to a conversation whose entry holds no leaf of it. */
   async function join(groupId: string, account: string): Promise<Outcome<string>> {
     const found = await groups.read(groupId);
     if (!found.ok) return found;
-    const state = found.value?.state ?? null;
-    if (state !== null && state.accounts.includes(account)) return success(groupId);
+    const entry = found.value;
+    if (entry !== null && isUsable(entry, account)) return success(groupId);
     const committed = await outbox.commit(groupId, [account], []);
-    return committed.ok ? success(groupId) : committed;
+    if (committed.ok) return success(groupId);
+    // A commit may give `unknown` although its event arrives later: the members of the entry tell whether it did.
+    const again = await groups.read(groupId);
+    if (again.ok && again.value !== null && isUsable(again.value, account)) return success(groupId);
+    return committed;
+  }
+
+  /** Whether a text is in a conversation: in its outgoing messages, or stored as a message that the inbox took over. */
+  async function isIn(groupId: string, contentId: string): Promise<boolean> {
+    const messageId = `${groupId}/${me}/${contentId}`;
+    const found = await groups.read(groupId);
+    if (found.ok && found.value !== null && found.value.outgoing.some((item) => item.messageId === messageId)) return true;
+    const stored = await store.read(messageKey(messageId));
+    return stored.ok && stored.value !== null;
+  }
+
+  /**
+   * Moves the texts that are still in `outgoing` of an old conversation into a new one.
+   *
+   * Each text is sent in the new conversation with the same content id, so its identifier there is the new group, the
+   * sender and that content id. The outbox refuses a text that is in the new conversation already, so a move that
+   * is repeated sends nothing twice. A text that is in the new conversation, or that the gateway refused, leaves
+   * the old group with its record; a text that is in neither stays for the next move.
+   */
+  async function moveTexts(sourceId: string, newId: string): Promise<Outcome<void>> {
+    const found = await groups.read(sourceId);
+    if (!found.ok) return found;
+    const entry = found.value;
+    if (entry === null) return success(undefined);
+    let first: Failure | Unknown | null = null;
+    for (const message of [...entry.outgoing]) {
+      const sent = await outbox.send(newId, message.content);
+      // The outbox stores a message in its group before it sends it: a text that is there is moved, whatever became of its frame.
+      const over =
+        sent.ok ||
+        (sent.kind === "failure" && (sent.reason === DUPLICATE || sent.reason === REFUSED)) ||
+        (await isIn(newId, message.content.id));
+      if (!over) {
+        first ??= sent;
+        continue;
+      }
+      const removed = await store.remove(outgoingKey(message.messageId));
+      if (!removed.ok) return removed;
+      const cleared = await groups.update(sourceId, (current) =>
+        Promise.resolve(
+          success({
+            entry: current === null ? null : { ...current, outgoing: current.outgoing.filter((item) => item.messageId !== message.messageId) },
+            result: undefined,
+          }),
+        ),
+      );
+      if (!cleared.ok) return cleared;
+    }
+    return first ?? success(undefined);
+  }
+
+  /** Makes a conversation the one with an account: the texts of the conversations that it replaces are moved into it. */
+  async function settle(account: string, sources: string[], target: string): Promise<Outcome<void>> {
+    for (const source of sources) {
+      if (source === target) continue;
+      // The entry is recorded before its texts move, so that a stop in the middle is finished when the conversations open and by the next `open`.
+      const marked = await remember(account, { group: target, from: source });
+      if (!marked.ok) return marked;
+      const moved = await moveTexts(source, target);
+      if (!moved.ok) return moved;
+    }
+    return remember(account, { group: target, from: null });
   }
 
   /** Waits for the welcome of a conversation that the other side created, at most 30 seconds of the runtime. */
@@ -495,7 +759,9 @@ export function openConversations(
           const found = await groups.read(groupId);
           if (!found.ok || found.value === null) return;
           const entry = found.value;
-          if (entry.state !== null && !entry.stalled && isConversation(entry, account)) finish(success(groupId));
+          if (entry.state === null || entry.stalled || !isConversation(entry, account) || !isUsable(entry, account)) return;
+          const remembered = await remember(account, { group: groupId, from: null });
+          finish(remembered.ok ? success(groupId) : remembered);
         } catch {
           // A check that fails waits for the next change of a group.
         }
@@ -515,26 +781,63 @@ export function openConversations(
     });
   }
 
-  /** Creates the conversation with an account and adds the account to it. */
-  async function create(account: string): Promise<Outcome<string>> {
-    const groupId = toBase64Url(crypto.getRandomValues(new Uint8Array(GROUP_ID_BYTES)));
-    const answer = await connection.send({
-      type: "create_group",
-      kind: CONVERSATION,
-      accounts: [me, account],
-      service: null,
-      group_id: groupId,
-    });
-    if (!answer.ok) return answer;
-    const type = textOf(answer.value, "type");
-    if (type === "error") {
-      const code = textOf(answer.value, "code");
-      // The other side created the conversation at the same moment: its welcome names the group.
-      if (code === "conflict") return waitForWelcome(account);
-      return failure(code ?? "refused", MESSAGES.group);
+  /**
+   * Takes up the creation of a conversation whose entry has no proof of its creation.
+   *
+   * `null` means that the gateway does not hold the group: the entry was removed, and `open` reads the entries again.
+   */
+  async function recover(item: Conversation, account: string, sources: string[]): Promise<Outcome<string> | null> {
+    const { id, entry } = item;
+    if (entry.pending === null && !created.has(id)) {
+      const answer = await connection.send(createFrame(id, account));
+      if (!answer.ok) return answer;
+      const type = textOf(answer.value, "type");
+      if (type === "error") {
+        const code = textOf(answer.value, "code");
+        if (code !== "conflict") {
+          const removed = await remove(id);
+          return removed.ok ? failure(code ?? "refused", MESSAGES.group) : removed;
+        }
+        // The gateway holds an unbroken group of these accounts: this one, whose answer was lost, or another one.
+        // The commit of `join` tells the two apart.
+      } else if (type === "group_created" && textOf(answer.value, "group_id") === id) {
+        created.add(id);
+      } else {
+        return unknown(MESSAGES.bad_answer);
+      }
     }
-    if (type !== "group_created" || textOf(answer.value, "group_id") !== groupId) return unknown(MESSAGES.bad_answer);
 
+    const joined = await join(id, account);
+    if (!joined.ok) {
+      if (joined.kind === "failure" && joined.reason === NOT_FOUND) {
+        // A commit without proposals takes no key package: `not_found` can only be the answer for a group that the gateway does not hold.
+        const probe = await outbox.commit(id, [], []);
+        if (probe.kind === "failure" && probe.reason === NOT_FOUND) {
+          const removed = await remove(id);
+          return removed.ok ? null : removed;
+        }
+      }
+      return joined;
+    }
+    created.add(id);
+    const settled = await settle(account, sources, id);
+    return settled.ok ? success(id) : settled;
+  }
+
+  /** Creates the conversation with an account and adds the account to it. */
+  async function start(account: string, source: Conversation | null, pending: string | null): Promise<Outcome<string>> {
+    const contact = await book.read(account);
+    if (!contact.ok) return contact;
+    if (contact.value === null) return failure("not_accepted", MESSAGES.not_accepted);
+    if (contact.value.state === CHANGED) return failure(CHANGED_KEY, MESSAGES.changed_key);
+
+    // A conversation that is over and whose group this device is still a member of is reported as broken, so that
+    // a new group can take its place. A device that was removed cannot report anything.
+    if (source !== null && isOver(source.entry, account) && (source.entry.state?.accounts.includes(me) ?? false)) {
+      await connection.send({ type: "commit_invalid", group_id: source.id });
+    }
+
+    const groupId = toBase64Url(crypto.getRandomValues(new Uint8Array(GROUP_ID_BYTES)));
     const state = await engine.create(groupId);
     if (!state.ok) return state;
     const entry: GroupEntry = {
@@ -549,24 +852,47 @@ export function openConversations(
       timer: null,
       stalled: false,
     };
+    // The entry is stored before the frame leaves: a stop between the two, or an answer that is not known, leaves
+    // an entry that the next `open` takes up.
     const written = await groups.update(groupId, () => Promise.resolve(success({ entry, result: undefined })));
     if (!written.ok) return written;
-    // The commit waits for its event outside of the turn of the group.
-    const committed = await outbox.commit(groupId, [account], []);
-    return committed.ok ? success(groupId) : committed;
+
+    const answer = await connection.send(createFrame(groupId, account));
+    if (!answer.ok) return answer;
+    const type = textOf(answer.value, "type");
+    if (type === "error") {
+      const code = textOf(answer.value, "code");
+      // The identifier is new and the gateway refused it: the entry is removed.
+      const removed = await remove(groupId);
+      if (!removed.ok) return removed;
+      if (code !== "conflict") return failure(code ?? "refused", MESSAGES.group);
+      if (source === null) return waitForWelcome(account);
+      // The old group is intact.
+      const found = await groups.read(source.id);
+      if (!found.ok) return found;
+      const old = found.value;
+      if (old === null || !isUsable(old, account)) return failure("over", MESSAGES.over);
+      const cleared = await clearStalled(source.id);
+      if (!cleared.ok) return cleared;
+      // A move that a stop interrupted is still to be finished.
+      const remembered = await remember(account, { group: source.id, from: pending !== source.id ? pending : null });
+      return remembered.ok ? success(source.id) : remembered;
+    }
+    if (type !== "group_created" || textOf(answer.value, "group_id") !== groupId) return unknown(MESSAGES.bad_answer);
+    created.add(groupId);
+
+    const joined = await join(groupId, account);
+    if (!joined.ok) return joined;
+    const sources = [...new Set([source?.id, pending].filter((id): id is string => id !== null && id !== undefined))];
+    const settled = await settle(account, sources, groupId);
+    return settled.ok ? success(groupId) : settled;
   }
 
-  /** Opens the conversation with an account, after the calls of `open` for that account that started before. */
-  async function runOpen(account: string): Promise<Outcome<string>> {
-    if (await blocked(account)) return failure("blocked", MESSAGES.blocked);
-    const found = await findConversation(account);
-    if (!found.ok) return found;
-    if (found.value !== null) return join(found.value, account);
-
+  /** Whether an account is an accepted contact whose key is the pinned key. The creator may have accepted the redemption since the last connection. */
+  async function acceptedContact(account: string): Promise<Outcome<void>> {
     let accepted = await isAccepted(account);
     if (!accepted.ok) return accepted;
     if (!accepted.value) {
-      // The creator may have accepted the redemption since the last connection.
       const refreshed = await refresh();
       if (!refreshed.ok && !isChangedKey(refreshed)) return refreshed;
       accepted = await isAccepted(account);
@@ -576,8 +902,74 @@ export function openConversations(
     const contact = await book.read(account);
     if (!contact.ok) return contact;
     if (contact.value === null) return failure("not_accepted", MESSAGES.not_accepted);
-    if (contact.value.state === CHANGED) return failure(CHANGED_KEY, MESSAGES.changed_key);
-    return create(account);
+    return contact.value.state === CHANGED ? failure(CHANGED_KEY, MESSAGES.changed_key) : success(undefined);
+  }
+
+  /** Opens the conversation with an account, after the calls of `open` for that account that started before. */
+  async function runOpen(account: string): Promise<Outcome<string>> {
+    if (await blocked(account)) return failure("blocked", MESSAGES.blocked);
+    const held = await pointerOf(account);
+    if (!held.ok) return held;
+    const pointer = held.value;
+
+    // The conversation that was established last.
+    if (pointer !== null) {
+      const found = await groups.read(pointer.group);
+      if (!found.ok) return found;
+      const entry = found.value;
+      if (entry !== null && entry.state !== null && !entry.stalled && isConversation(entry, account) && isUsable(entry, account)) {
+        if (pointer.from === null) return success(pointer.group);
+        const settled = await settle(account, [pointer.from], pointer.group);
+        return settled.ok ? success(pointer.group) : settled;
+      }
+    }
+
+    const listed = await entriesOf(account);
+    if (!listed.ok) return listed;
+    let entries = listed.value;
+    for (let round = 0; round < OPEN_ROUNDS; round += 1) {
+      // The conversations that this one replaces: their texts move into it, and so do the texts of a move that a stop interrupted.
+      const sources = (target: string): string[] => [
+        ...new Set([...entries.filter((item) => item.id !== target && (item.entry.stalled || isOver(item.entry, account))).map((item) => item.id), pointer?.from]),
+      ].filter((id): id is string => typeof id === "string" && id !== target);
+
+      const usable = entries.find((item) => !item.entry.stalled && isUsable(item.entry, account));
+      if (usable !== undefined) {
+        // A conversation that this device joined by a welcome, or that an earlier run established.
+        const settled = await settle(account, sources(usable.id), usable.id);
+        return settled.ok ? success(usable.id) : settled;
+      }
+
+      const unfinished = entries.find((item) => isUnfinished(item.entry));
+      if (unfinished === undefined) break;
+      const recovered = await recover(unfinished, account, sources(unfinished.id));
+      if (recovered !== null) return recovered;
+      const again = await entriesOf(account);
+      if (!again.ok) return again;
+      entries = again.value;
+    }
+
+    // No usable conversation and no entry whose creation is to be taken up: a stalled or over entry is replaced, or a conversation is created.
+    const replaceable = entries.filter((item) => item.entry.stalled || isOver(item.entry, account));
+    const current = pointer === null ? undefined : entries.find((item) => item.id === pointer.group);
+    const source = current !== undefined && (current.entry.stalled || isOver(current.entry, account)) ? current : replaceable[0] ?? null;
+    if (source === null) {
+      const accepted = await acceptedContact(account);
+      if (!accepted.ok) return accepted;
+    }
+    return start(account, source, pointer?.from ?? null);
+  }
+
+  /** Finishes each move that a stop interrupted, so that no text waits in the outgoing messages of a group that is over. */
+  async function finishMoves(): Promise<void> {
+    const names = await store.list(CONVERSATION_PREFIX);
+    if (!names.ok) return;
+    for (const name of names.value) {
+      const account = name.slice(CONVERSATION_PREFIX.length);
+      const held = await pointerOf(account);
+      if (!held.ok || held.value === null || held.value.from === null) continue;
+      await settle(account, [held.value.from], held.value.group);
+    }
   }
 
   /** Removes at the gateway the grant that lets an account write to this account. */
@@ -616,25 +1008,22 @@ export function openConversations(
       // A removal names a leaf of the group. This device does not remove itself on the claim of the gateway.
       const remove = read.removals.filter((leaf) => state.leaves.includes(leaf) && leaf !== identity.deviceId);
       if (add.length === 0 && remove.length === 0) return;
-      // The outbox takes the key packages, and the group engine checks each leaf with `checkMember`. The
-      // commit waits for its event outside of the turn of the group, so the handler holds no frame back.
-      await outbox.commit(read.groupId, add, remove);
+      // The outbox takes the key packages, and the group engine checks each leaf with `checkMember`. The commit
+      // waits for its own event: the handler starts it and returns, so that no frame waits behind it.
+      void outbox.commit(read.groupId, add, remove);
     } catch {
       // A frame that the device cannot follow changes nothing. The gateway sends the pending changes again.
     }
   }
 
   const rule: JoinRule = {
-    async prepare(): Promise<Outcome<void>> {
-      const refreshed = await refresh();
-      // A changed key that waits for the decision of the person is no reason to hold a welcome back.
-      return refreshed.ok || isChangedKey(refreshed) ? success(undefined) : refreshed;
-    },
+    prepare,
 
     async admit(accounts: string[]): Promise<boolean> {
-      const others = [...new Set(accounts)].filter((account) => account !== me);
+      // The accounts are exactly the own one and one other account, each one time.
+      const others = accounts.filter((account) => account !== me);
       const other = others[0];
-      if (!accounts.includes(me) || others.length !== 1 || other === undefined) return false;
+      if (accounts.length !== 2 || others.length !== 1 || other === undefined) return false;
       if (await blocked(other)) return false;
       const accepted = await isAccepted(other);
       return accepted.ok && accepted.value;
@@ -770,13 +1159,20 @@ export function openConversations(
 
   inbox.onJoin(rule);
   connection.onFrame(SYNC_TYPE, sync);
-  connection.onOpen(async () => {
-    try {
-      await refresh();
-      await revokeBlocked();
-    } catch {
-      // The next connection reads the redemptions and removes the grants again.
-    }
+  // A move that a stop interrupted is finished at once: the session may not be open yet, and the outbox sends each
+  // text again after the connection.
+  void finishMoves().catch(() => undefined);
+  // The handlers of an open session run one after the other: this one starts its requests and returns, so that it holds up no other handler.
+  connection.onOpen(() => {
+    void (async () => {
+      try {
+        await refresh();
+        await revokeBlocked();
+      } catch {
+        // The next connection reads the redemptions and removes the grants again.
+      }
+    })();
+    return Promise.resolve();
   });
   return conversations;
 }
@@ -828,6 +1224,25 @@ function textOf(frame: object, name: string): string | null {
 /** A value that is a text, or `null`. */
 function text(value: unknown): string | null {
   return typeof value === "string" ? value : null;
+}
+
+/** The conversation that a stored text holds for an account, or `null` if the text is no such value. */
+function parsePointer(text: string | null): Pointer | null {
+  if (text === null) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!isRecord(value) || typeof value.group !== "string" || value.group === "") return null;
+  if (value.from !== null && typeof value.from !== "string") return null;
+  return { group: value.group, from: value.from };
+}
+
+/** Whether a result that is not a success is one that passes: the reason may be gone when the request is repeated. */
+function passes(outcome: Failure | Unknown): boolean {
+  return outcome.kind === "unknown" || outcome.reason === RATE_LIMITED;
 }
 
 /** Whether a result that is not a success is the refusal of a changed key. */

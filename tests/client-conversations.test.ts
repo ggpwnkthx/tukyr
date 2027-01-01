@@ -11,25 +11,55 @@
 import { afterEach, expect, test } from "bun:test";
 import { openConversations, type Conversations, type Invitations, type MessageRequest } from "../src/client/conversations.ts";
 import type { Contact } from "../src/client/contacts.ts";
+import type { ClientEvent } from "../src/client/inbox.ts";
 import { parseInviteLink, redemptionKey, sealAcceptance, type InviteLink } from "../src/client/invites.ts";
-import type { Failure, Outcome } from "../src/result.ts";
+import { success, type Failure, type Outcome } from "../src/result.ts";
 import {
+  deferred,
   entryOf,
+  isGroupKey,
+  ORIGIN,
   otherIdentityKey,
   startHarness,
   textsOf,
   textOf,
   value,
   waitFor,
+  within,
   type Client,
   type Harness,
 } from "./fixtures/client-messages.ts";
 
 const running: Harness[] = [];
 
+/** The replacements of `fetch` that the tests installed. */
+const wrappers: (() => void)[] = [];
+
 afterEach(async () => {
+  for (const restore of wrappers.splice(0)) restore();
   for (const harness of running.splice(0)) await harness.stop();
 });
+
+/**
+ * Replaces `fetch` until the function that is given back is called: `change` sees the URL and the method of
+ * each request and may answer it itself, or let the request go to the gateway and change nothing.
+ */
+function withFetch(change: (url: string, method: string, request: () => Promise<Response>) => Promise<Response | null> | null): () => void {
+  const real = globalThis.fetch;
+  const wrapped = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = input instanceof Request ? input.url : String(input);
+    const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+    const own = change(url, method, () => real(input, init));
+    const answer = own instanceof Promise ? await own : own;
+    return answer ?? real(input, init);
+  }) as typeof fetch;
+  globalThis.fetch = wrapped;
+  const restore = (): void => {
+    globalThis.fetch = real;
+  };
+  wrappers.push(restore);
+  return restore;
+}
 
 /** The conversations and the invitations of a client over the parts of its run. */
 function conversationsOf(client: Client): Conversations & Invitations {
@@ -121,6 +151,43 @@ function framesTo(client: Client, groupId: string): number {
 }
 
 /**
+ * Waits until a client holds the state of a group and has sent the receipt of
+ * the event that gave it: the receipt leaves after the application got the
+ * event.
+ */
+async function joined(client: Client, group: string, receipts = 1): Promise<void> {
+  await waitFor(async () => {
+    const entry = await entryOf(client, group);
+    return entry !== null && entry.state !== null && client.connection.count("receipt") >= receipts;
+  }, `the state of the group of ${client.account} and its receipt`);
+}
+
+/** Marks the entry of a group of a client as stalled. */
+async function markStalled(client: Client, group: string): Promise<void> {
+  value(
+    await client.groups.update(group, (entry) =>
+      Promise.resolve(success({ entry: entry === null ? null : { ...entry, stalled: true }, result: undefined })),
+    ),
+  );
+}
+
+/** The event of a text that the application of a client received. */
+function eventOf(client: Client, text: string): ClientEvent | undefined {
+  return client.events.find((event) => {
+    if (event.kind !== "text" || event.content === null) return false;
+    const body: unknown = event.content.body;
+    return typeof body === "object" && body !== null && "text" in body && body.text === text;
+  });
+}
+
+/** The only identifier of a list of groups. */
+function onlyGroup(ids: string[]): string {
+  const id = ids[0];
+  if (ids.length !== 1 || id === undefined) throw new Error("The client holds no single group.");
+  return id;
+}
+
+/**
  * The conversation of two clients through the library: the first client
  * invites, the second client redeems, the first client accepts, and the
  * second client joins the group of the welcome.
@@ -134,10 +201,8 @@ async function connect(first: Client, second: Client): Promise<string> {
   expect(request.account).toBe(second.account);
   value(await c1.decide(request.inviteId, true));
   const group = value(await c1.open(second.account));
-  await waitFor(async () => {
-    const entry = await entryOf(second, group);
-    return entry !== null && entry.state !== null;
-  }, "the welcome of the second client");
+  await joined(first, group);
+  await joined(second, group);
   return group;
 }
 
@@ -378,7 +443,8 @@ test("LIB-19: both sides open at one moment", async () => {
   a1.stop();
   const decided = await c1.decide(request.inviteId, true);
   expect(decided.ok).toBe(false);
-  expect(value(await a1.groups.list())).toEqual([]);
+  // The entry of the conversation is stored, and its frame could not be sent.
+  expect(value(await a1.groups.list())).toHaveLength(1);
   expect(value(await a2.groups.list())).toEqual([]);
   value(await c2.refresh());
   expect((await contactOf(a2, "a1")).identityKey).toBe(a1.identity.identityKey);
@@ -389,8 +455,9 @@ test("LIB-19: both sides open at one moment", async () => {
   const [first, second] = await Promise.all([c1.open("a2"), c2.open("a1")]);
   const group = value(first);
   expect(value(second)).toBe(group);
-  expect(a1.connection.count("create_group")).toBe(1);
-  expect(a2.connection.count("create_group")).toBe(1);
+  // The entry whose creation lost to the group of the other side is removed.
+  expect(value(await a1.groups.list())).toEqual([group]);
+  expect(value(await a2.groups.list())).toEqual([group]);
   // The leaves are in the order of the creator of the group and of the member that it added.
   expect([...(await entryOf(a1, group))?.state?.accounts ?? []].sort()).toEqual(["a1", "a2"]);
   expect([...(await entryOf(a2, group))?.state?.accounts ?? []].sort()).toEqual(["a1", "a2"]);
@@ -400,7 +467,11 @@ test("LIB-19: both sides open at one moment", async () => {
   await waitFor(() => textsOf(a2.events).includes("from a1"), "the text of a1");
   value(await a2.outbox.send(group, h.text("from a2")));
   await waitFor(() => textsOf(a1.events).includes("from a2"), "the text of a2");
-  // The gateway delivers a message to its sender as well.
+  // The gateway delivers a message to its sender as well, in the order of the events of the group.
+  await waitFor(
+    () => textsOf(a1.events).includes("from a1") && textsOf(a2.events).includes("from a2"),
+    "the texts of the senders",
+  );
   expect(textsOf(a1.events)).toEqual(["from a1", "from a2"]);
   expect(textsOf(a2.events)).toEqual(["from a1", "from a2"]);
 });
@@ -432,4 +503,267 @@ test("LIB-26: a blocked account cannot redeem", async () => {
   value(await c2.refresh());
   expect(a2.raw.keys().filter((key) => key.startsWith("redemption/"))).toEqual([]);
   expect(await a2.book.read("a1")).toEqual({ kind: "success", ok: true, value: null });
+});
+
+test("M5-S2-T07: a conversation is found again after a lost answer or a stop", async () => {
+  const h = await startHarness();
+  running.push(h);
+  const a1 = await h.client("a1", "d1");
+  const a2 = await h.client("a2", "d2");
+  const a3 = await h.client("a3", "d3");
+  const a4 = await h.client("a4", "d4");
+  const a5 = await h.client("a5", "d5");
+  const a6 = await h.client("a6", "d6");
+  const a7 = await h.client("a7", "d7");
+  const a8 = await h.client("a8", "d8");
+
+  /** Two clients of the test, with their conversations and a way to let the first accept a redemption of the second. */
+  async function pair(first: Client, second: Client) {
+    let c1 = conversationsOf(first);
+    const c2 = conversationsOf(second);
+    const decide = async (arm: () => void): Promise<Outcome<void>> => {
+      const link = value(await c1.invite());
+      value(await c2.redeem(link));
+      const request = only(value(await c1.requests()));
+      arm();
+      return c1.decide(request.inviteId, true);
+    };
+    const restart = async (): Promise<void> => {
+      first.stop();
+      first.raw.heal();
+      await first.start();
+      c1 = conversationsOf(first);
+    };
+    return {
+      decide,
+      restart,
+      open: (): Promise<Outcome<string>> => c1.open(second.account),
+      other: (): Promise<Outcome<string>> => c2.open(first.account),
+    };
+  }
+
+  // The answer of create_group is lost: the gateway holds the group, and the entry of a1 has no proof of its creation.
+  const first = await pair(a1, a2);
+  const lost = await first.decide(() => a1.connection.loseAnswer("create_group", true));
+  expect(lost.ok).toBe(false);
+  expect(a1.connection.countSent("create_group")).toBe(1);
+  const group = onlyGroup(value(await a1.groups.list()));
+  await first.restart();
+  // The next open sends create_group again with the same identifier, and the commit proves that the gateway holds it.
+  expect(value(await within(first.open(), "the conversation after the lost answer"))).toBe(group);
+  await joined(a1, group);
+  await joined(a2, group);
+  expect(value(await first.other())).toBe(group);
+  value(await a1.outbox.send(group, h.text("after the lost answer")));
+  await waitFor(() => textsOf(a2.events).includes("after the lost answer"), "the text after the lost answer");
+
+  // A stop between the entry and the frame: the entry is stored, the frame never left, and the next open creates the group of the entry.
+  const second = await pair(a3, a4);
+  const stopped = await second.decide(() => a3.raw.failWrite(isGroupKey, "before"));
+  expect(stopped.ok).toBe(false);
+  expect(a3.connection.count("create_group")).toBe(0);
+  expect(value(await a3.groups.list())).toEqual([]);
+  await second.restart();
+  const created = value(await within(second.open(), "the conversation after the stop"));
+  await joined(a3, created);
+  await joined(a4, created);
+  value(await a3.outbox.send(created, h.text("after the stop")));
+  await waitFor(() => textsOf(a4.events).includes("after the stop"), "the text after the stop");
+
+  // A stop between the creation and the first commit: the next open sends the pending commit again.
+  const third = await pair(a5, a6);
+  const dropped = await third.decide(() => a5.connection.dropNext("commit"));
+  expect(dropped.ok).toBe(false);
+  const pending = onlyGroup(value(await a5.groups.list()));
+  await third.restart();
+  expect(value(await within(third.open(), "the conversation after the lost commit"))).toBe(pending);
+  await joined(a5, pending);
+  await joined(a6, pending);
+  value(await a5.outbox.send(pending, h.text("after the lost commit")));
+  await waitFor(() => textsOf(a6.events).includes("after the lost commit"), "the text after the lost commit");
+
+  // The frame of a7 is lost, and a8 creates the conversation and adds a7, whose welcome is held back. The creation
+  // of a7 lost to the group of a8: its entry is removed, and open waits for the welcome of that group.
+  const fourth = await pair(a7, a8);
+  const unknown = await fourth.decide(() => a7.connection.dropNext("create_group"));
+  expect(unknown.ok).toBe(false);
+  const beaten = onlyGroup(value(await a7.groups.list()));
+  const gate = deferred();
+  a7.connection.holdEvent(1, gate.promise);
+  a7.connection.holdEvent(2, gate.promise);
+  const other = value(await fourth.other());
+  await waitFor(
+    () => a7.connection.received.some((frame) => textOf(frame, "group_id") === other && textOf(frame, "kind") === "welcome"),
+    "the welcome of a7",
+  );
+  const opening = fourth.open();
+  await waitFor(async () => !value(await a7.groups.list()).includes(beaten), "the removal of the entry that lost");
+  gate.resolve();
+  expect(value(await within(opening, "the conversation of the other side"))).toBe(other);
+  await joined(a7, other);
+  expect(value(await a7.groups.list())).toEqual([other]);
+  value(await a7.outbox.send(other, h.text("after the lost creation")));
+  await waitFor(() => textsOf(a8.events).includes("after the lost creation"), "the text after the lost creation");
+});
+
+test("M5-S2-T07: a stalled conversation opens again and its texts move", async () => {
+  const h = await startHarness();
+  running.push(h);
+  const a1 = await h.client("a1", "d1");
+  const a2 = await h.client("a2", "d2");
+  const group = await connect(a1, a2);
+  let c1 = conversationsOf(a1);
+
+  // The mark is a suspicion: the group is intact, and open gives its identifier at once.
+  await markStalled(a1, group);
+  expect(value(await within(c1.open("a2"), "the intact conversation"))).toBe(group);
+  expect((await entryOf(a1, group))?.stalled).toBe(false);
+  expect(value(await a1.groups.list())).toEqual([group]);
+
+  // The group is broken, and two texts of a1 are still in its outgoing messages.
+  const one = h.text("kept one");
+  const two = h.text("kept two");
+  a1.connection.dropNext("publish");
+  expect((await a1.outbox.send(group, one)).ok).toBe(false);
+  a1.connection.dropNext("publish");
+  expect((await a1.outbox.send(group, two)).ok).toBe(false);
+  expect((await entryOf(a1, group))?.outgoing.map((item) => item.messageId)).toEqual([
+    `${group}/a1/${one.id}`,
+    `${group}/a1/${two.id}`,
+  ]);
+  const reported = await a1.connection.send({ type: "commit_invalid", group_id: group });
+  expect(reported.ok).toBe(true);
+  await markStalled(a1, group);
+
+  // The move of the texts is interrupted after its first text: the write that takes it out of the old group fails.
+  a1.raw.failWrite((key) => key === `group/${group}`, "before");
+  const moved = await c1.open("a2");
+  expect(moved.ok).toBe(false);
+  expect((await entryOf(a1, group))?.outgoing.map((item) => item.messageId)).toEqual([
+    `${group}/a1/${one.id}`,
+    `${group}/a1/${two.id}`,
+  ]);
+  a1.stop();
+  a1.raw.heal();
+  // The conversations open before the session, as the client library opens its parts, and finish the move.
+  const starting = a1.start();
+  c1 = conversationsOf(a1);
+  await within(starting, "the session of a1");
+
+  // Each text arrives one time, with the content id that it had.
+  const next = value(await c1.open("a2"));
+  expect(next).not.toBe(group);
+  await joined(a1, next);
+  await waitFor(
+    () => ["kept one", "kept two"].every((text) => textsOf(a2.events).includes(text)),
+    "the texts of the old conversation",
+  );
+  expect(textsOf(a2.events).filter((text) => text === "kept one")).toHaveLength(1);
+  expect(textsOf(a2.events).filter((text) => text === "kept two")).toHaveLength(1);
+  expect(eventOf(a2, "kept one")?.messageId).toBe(`${next}/a1/${one.id}`);
+  expect(eventOf(a2, "kept two")?.messageId).toBe(`${next}/a1/${two.id}`);
+  expect((await entryOf(a1, group))?.outgoing).toEqual([]);
+  expect(a1.raw.keys().filter((key) => key.startsWith(`outgoing/${group}/`))).toEqual([]);
+  expect(value(await c1.open("a2"))).toBe(next);
+
+  // A second group that breaks starts a third conversation.
+  await markStalled(a1, next);
+  const reportedAgain = await a1.connection.send({ type: "commit_invalid", group_id: next });
+  expect(reportedAgain.ok).toBe(true);
+  const third = value(await c1.open("a2"));
+  expect(third).not.toBe(next);
+  await joined(a1, third);
+  await joined(a2, third);
+  value(await a1.outbox.send(third, h.text("in the third conversation")));
+  await waitFor(() => textsOf(a2.events).includes("in the third conversation"), "the text of the third conversation");
+});
+
+test("M5-S2-T07: a new invite link survives a refresh", async () => {
+  const h = await startHarness();
+  running.push(h);
+  const a1 = await h.client("a1", "d1");
+  const a2 = await h.client("a2", "d2");
+  const c1 = conversationsOf(a1);
+  const c2 = conversationsOf(a2);
+
+  // The answer of the list of the invites of a refresh is held back.
+  const gate = deferred();
+  let reached = false;
+  const restore = withFetch(async (url, method, request) => {
+    if (method !== "GET" || url !== `${ORIGIN}/v1/invites`) return null;
+    reached = true;
+    const answer = await request();
+    await gate.promise;
+    return answer;
+  });
+  try {
+    const refreshing = c1.refresh();
+    await waitFor(() => reached, "the list of the invites of the refresh");
+    const link = value(await c1.invite());
+    gate.resolve();
+    value(await refreshing);
+
+    // The link that the person just got is stored, and its redemption is a message request.
+    expect(a1.raw.keys()).toContain(`invite/${linkOf(link).id}`);
+    value(await c2.redeem(link));
+    expect(only(value(await c1.requests())).account).toBe("a2");
+  } finally {
+    gate.resolve();
+    restore();
+  }
+});
+
+test("M5-S2-T07: a definite failure of a refresh does not hold a welcome back", async () => {
+  const h = await startHarness();
+  running.push(h);
+  const a1 = await h.client("a1", "d1");
+  const a2 = await h.client("a2", "d2");
+  const a3 = await h.client("a3", "d3");
+  const c1 = conversationsOf(a1);
+  let c2 = conversationsOf(a2);
+
+  // a2 redeemed an invite of a3, which waits for the decision of a3.
+  const foreign = value(await conversationsOf(a3).invite());
+  value(await c2.redeem(foreign));
+  const path = `${ORIGIN}/v1/invites/${linkOf(foreign).id}/redemption`;
+  let fault: "refused" | "unknown" | null = "refused";
+  let attempts = 0;
+  const restore = withFetch((url, method) => {
+    if (fault === null || method !== "GET" || url !== path) return null;
+    attempts += 1;
+    if (fault === "refused") return Promise.resolve(new Response(null, { status: 403 }));
+    return Promise.reject(new Error("The request of the test fails."));
+  });
+  try {
+    // a1 invites a2 and accepts: the welcome of a2 is not held back by the definite failure about the redemption of a3.
+    const link = value(await c1.invite());
+    value(await c2.redeem(link));
+    value(await c1.decide(only(value(await c1.requests())).inviteId, true));
+    const group = value(await c1.open("a2"));
+    await joined(a2, group);
+    expect(expectFailure(await c2.refresh(), "refused").message).toBe("The gateway refused the request.");
+    expect((await contactOf(a2, "a1")).identityKey).toBe(a1.identity.identityKey);
+
+    // A reason that passes holds the welcome of another conversation back until the redemption can be read.
+    const a4 = await h.client("a4", "d4");
+    const c4 = conversationsOf(a4);
+    const second = value(await c4.invite());
+    value(await c2.redeem(second));
+    const receipts = a2.connection.count("receipt");
+    fault = "unknown";
+    attempts = 0;
+    value(await c4.decide(only(value(await c4.requests())).inviteId, true));
+    const again = value(await c4.open("a2"));
+    await waitFor(() => attempts > 0, "the request of the welcome for the redemption of a3");
+    expect(await entryOf(a2, again)).toEqual(null);
+    expect(a2.connection.count("receipt")).toBe(receipts);
+    fault = null;
+    a2.stop();
+    await a2.start();
+    c2 = conversationsOf(a2);
+    await joined(a2, again);
+    expect((await c2.refresh()).ok).toBe(true);
+  } finally {
+    restore();
+  }
 });
