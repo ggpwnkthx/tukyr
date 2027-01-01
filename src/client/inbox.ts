@@ -78,6 +78,23 @@
  * to tell a commit that was applied already, and the sender of a message
  * comes from the group engine.
  *
+ * ## The timer of a conversation
+ *
+ * A message whose content is of the kind `timer` sets the timer of the entry
+ * in the same change as the number of the event, for a message of another
+ * member and for an own message. Each timer takes effect once, in the order of
+ * the events, and both members end with the value of the last event. The body
+ * of the content names the timer; a body that names none that is valid changes
+ * nothing.
+ *
+ * ## A message that the timers deleted
+ *
+ * The timers delete the text of an own message whose event is still to come,
+ * and they leave a mark under `goneKey` of the message. The inbox finds the
+ * message in `outgoing` without its text, takes the event for a message that
+ * it knows, and removes the mark in the same change: it stores nothing and
+ * gives nothing to the application.
+ *
  * ## A commit
  *
  * `process` gets a rule that accepts only leaves of the accounts of the
@@ -123,6 +140,7 @@ import { messageKey, type GroupBook, type GroupEntry } from "./groups.ts";
 import type { Identity } from "./identity.ts";
 import type { CommitRule, GroupCrypto, GroupEngine, GroupState } from "./mls.ts";
 import type { SealedStore } from "./store.ts";
+import { goneKey, readTimerBody } from "./timers.ts";
 
 /** The rule that decides whether the device joins a group. */
 export interface JoinRule {
@@ -172,6 +190,9 @@ const INVALID_CONTENT = "invalid_content";
 
 /** The kind of an event whose message does not decrypt. */
 const UNDECRYPTABLE = "undecryptable";
+
+/** The kind of the content that changes the timer of a conversation. */
+const TIMER = "timer";
 
 const MESSAGES = {
   event: "The event frame is not valid.",
@@ -433,12 +454,26 @@ export function openInbox(
     if (messageId !== null) {
       const stored = await store.read(messageKey(messageId));
       if (!stored.ok) return stored;
-      if (stored.value !== null || entry.undelivered.some((item) => item.messageId === messageId)) client = null;
+      if (stored.value !== null || entry.undelivered.some((item) => item.messageId === messageId)) {
+        client = null;
+      } else {
+        const gone = await store.read(goneKey(messageId));
+        if (!gone.ok) return gone;
+        if (gone.value !== null) {
+          // The timers deleted the message before this event came: it is no message any more, and its mark goes with the event.
+          const cleared = await store.remove(goneKey(messageId));
+          if (!cleared.ok) return cleared;
+          client = null;
+        }
+      }
     }
     const undelivered = client === null ? entry.undelivered : [...entry.undelivered, client];
 
     const result: Action = client === null ? { kind: "receipt" } : { kind: "message", event: client };
-    return changed({ ...entry, state: next, number: event.number, sequence: event.sequence ?? entry.sequence, outgoing, undelivered }, result);
+    // The timer of the conversation changes with the event that says so, in the same write as the number of the event.
+    const timer = client?.content?.kind === TIMER ? readTimerBody(client.content.body) : undefined;
+    const timed = timer === undefined ? {} : { timer };
+    return changed({ ...entry, state: next, number: event.number, sequence: event.sequence ?? entry.sequence, outgoing, undelivered, ...timed }, result);
   }
 
   /** Processes a commit event in the turn of the group. */
