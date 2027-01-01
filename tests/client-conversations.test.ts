@@ -174,6 +174,126 @@ async function connect(first: Client, second: Client): Promise<string> {
   return group;
 }
 
+/** Waits for one more receipt of a client than the number of its receipts at the call. */
+function receiptAfter(client: Client): () => Promise<void> {
+  const count = client.connection.count("receipt");
+  return () => waitFor(() => client.connection.count("receipt") > count, `the receipt ${count + 1} of ${client.account}`);
+}
+
+/** The types of the frames that a client gave to its session, in the order of the calls. */
+function typesOf(client: Client): (string | null)[] {
+  return client.connection.frames.map((frame) => textOf(frame, "type"));
+}
+
+/**
+ * The exchange of two clients that a block must not change: a message and a
+ * commit of the second client, a commit that neither client can process, a
+ * conversation that the second client starts again, a pending device of the
+ * second client, and a last message. With `withBlock` the first client blocks
+ * the second one after the gateway accepted the first message and before the
+ * first client gets it, and it unblocks the second one before the last
+ * message.
+ *
+ * The function gives the types of the frames that the first client sent and
+ * the texts that its application received, each in the order of the calls.
+ * Each step waits for the state that its frames leave.
+ */
+async function exchange(h: Harness, first: Client, second: Client, withBlock: boolean): Promise<{ types: (string | null)[]; texts: string[] }> {
+  let c1 = conversationsOf(first);
+  const c2 = conversationsOf(second);
+  const group = await connect(first, second);
+
+  // A message that the gateway accepts before the block and that the first client gets after it.
+  let receipt = receiptAfter(first);
+  const number = nextNumber(first, second);
+  const gate = deferred();
+  first.connection.holdEvent(number, gate.promise);
+  value(await second.outbox.send(group, h.text("one")));
+  await waitFor(() => second.accepted.length === 1, "the acceptance of the first message");
+  await waitFor(() => first.connection.received.some((frame) => numberOf(frame, "number") === number), "the first message at the first client");
+  if (withBlock) {
+    const frames = first.connection.frames.length;
+    value(await c1.block(second.account));
+    // The block sends no frame: the blocked account gets no notice of it.
+    expect(first.connection.frames.length).toBe(frames);
+  }
+  gate.resolve();
+  await receipt();
+
+  // A commit of the second client.
+  receipt = receiptAfter(first);
+  value(await second.outbox.commit(group, [], []));
+  await receipt();
+
+  // A commit of the second client that neither client can process: each one reports the commit, and each entry is
+  // stalled. The call of the outbox of the second client waits for an event that its own inbox refused, and it
+  // ends when that outbox closes below.
+  const refuseCommit = (frame: object): object => (textOf(frame, "kind") === "commit" ? { ...frame, payload: "AAAA" } : frame);
+  first.connection.tamperEvent(refuseCommit);
+  second.connection.tamperEvent(refuseCommit);
+  const committed = second.outbox.commit(group, [], []);
+  await waitFor(async () => {
+    const entryOfFirst = await entryOf(first, group);
+    const entryOfSecond = await entryOf(second, group);
+    return entryOfFirst?.stalled === true && entryOfSecond?.stalled === true;
+  }, "the stalled entries of both clients");
+  expect(first.connection.count("commit_invalid")).toBe(1);
+  first.connection.tamperEvent((frame) => frame);
+  second.connection.tamperEvent((frame) => frame);
+
+  // The second client starts the conversation again: the first client joins it by the welcome, and it gets a message of it.
+  receipt = receiptAfter(first);
+  const again = value(await c2.open(first.account));
+  expect(again).not.toBe(group);
+  await waitFor(async () => hasState(first, again), "the welcome of the new conversation");
+  await receipt();
+  receipt = receiptAfter(first);
+  value(await second.outbox.send(again, h.text("two")));
+  await receipt();
+  if (withBlock) {
+    // The application got nothing of the blocked account, and no message of it is stored.
+    expect(first.events).toEqual([]);
+    expect(first.raw.keys().filter(isMessageKey)).toEqual([]);
+  }
+
+  // A second device of the second client, with the identity key of its account, takes the place of its first
+  // device. No session of a member is open while the devices change, so that the first client gets one frame
+  // of the pending changes when its session opens again. The new device knows the identity key of the first
+  // client, as a device of the person of the second client knows the keys of its contacts.
+  const types = typesOf(first);
+  const seen = textsOf(first.events);
+  const identity = await secondDeviceIdentity(second);
+  first.stop();
+  second.stop();
+  second.outbox.close();
+  await committed;
+  const other = await h.client(second.account, `${second.deviceId}b`, { identity });
+  value(await other.book.pin(first.account, first.identity.identityKey, "invited"));
+  await waitFor(async () => {
+    const available = await h.available(other, second.account);
+    return available.filter((item) => item.device_id === other.deviceId).length === 5;
+  }, "the key packages of the second device");
+  const removed = await h.call(second, "DELETE", `/v1/devices/${second.deviceId}`);
+  expect(removed.status).toBe(200);
+  await first.start({
+    beforeOpen: (client) => {
+      c1 = conversationsOf(client);
+    },
+  });
+  await waitFor(async () => {
+    const entry = await entryOf(first, again);
+    return entry?.state?.leaves.includes(other.deviceId) === true && (await hasState(other, again));
+  }, "the commit that adds the second device");
+
+  // The unblock, and a last message of the new device in the conversation that the second client started
+  // during the block.
+  value(await c1.unblock(second.account));
+  value(await other.outbox.send(again, h.text("three")));
+  await waitFor(() => textsOf(first.events).includes("three"), "the text after the unblock");
+  expect(value(await c1.open(second.account))).toBe(again);
+  return { types: [...types, ...typesOf(first)], texts: [...seen, ...textsOf(first.events)] };
+}
+
 test("LIB-19 LIB-21: nothing goes out before the decision", async () => {
   const h = await startHarness();
   running.push(h);
@@ -265,38 +385,72 @@ test("LIB-23: a broken conversation starts again", async () => {
   await waitFor(() => textsOf(a1.events).includes("again"), "the text of the new conversation");
 });
 
-test("LIB-24 LIB-27: a block removes the grant without a notice", async () => {
+test("LIB-24 LIB-36: a block is at the gateway until the unblock", async () => {
   const h = await startHarness();
   running.push(h);
   const a1 = await h.client("a1", "d1");
   const a2 = await h.client("a2", "d2");
+  const a3 = await h.client("a3", "d3");
   const group = await connect(a1, a2);
   const c1 = conversationsOf(a1);
+  const path = "/v1/accounts/a1/blocks/a2";
   expect(await grantsOf(h, a1)).toEqual(["a2"]);
-  const before = framesTo(a1, group);
-  expect(before).toBe(2);
+  expect(value(await c1.blocks())).toEqual([]);
 
+  // The block is at the gateway, and it changes no grant.
   value(await c1.block("a2"));
+  expect(h.requests("PUT", path)).toBe(1);
+  expect(h.requests("DELETE", path)).toBe(0);
   expect(await c1.blocked("a2")).toBe(true);
   expect(await c1.blocked("a1")).toBe(false);
   expect(await conversationsOf(a2).blocked("a2")).toBe(false);
-  expect(await grantsOf(h, a1)).toEqual([]);
+  expect(value(await c1.blocks())).toEqual(["a2"]);
+  expect(await grantsOf(h, a1)).toEqual(["a2"]);
 
-  // The first client sends nothing to the group, and the second client is told nothing.
+  // A message of the blocked account gets the answer of a message without a block. The first client sends
+  // nothing to the group and tells the second client nothing.
+  const before = framesTo(a1, group);
+  expect(before).toBe(2);
+  const receipt = receiptAfter(a1);
+  value(await a2.outbox.send(group, h.text("while blocked")));
+  expect(a2.connection.answers.filter((answer) => textOf(answer, "type") === "published")).toHaveLength(1);
+  expect(a2.connection.answers.some((answer) => textOf(answer, "type") === "error")).toBe(false);
+  await receipt();
   expect(framesTo(a1, group)).toBe(before);
-  expect(textsOf(a2.events)).toEqual([]);
+  // The second client is told nothing: its application gets its own message and no notice of the block.
+  expect(textsOf(a2.events)).toEqual(["while blocked"]);
   expectFailure(await c1.open("a2"), "blocked");
   expect(framesTo(a1, group)).toBe(before);
 
-  // A message of the blocked account is refused by the gateway.
-  const sent = await a2.outbox.send(group, h.text("after the block"));
-  expect(sent.ok).toBe(false);
-  const answer = a2.connection.answers[a2.connection.answers.length - 1];
-  if (answer === undefined) throw new Error("The gateway gave no answer to the message of a2.");
-  expect(textOf(answer, "type")).toBe("error");
-  expect(textOf(answer, "code")).toBe("forbidden");
-  expect(textsOf(a1.events)).toEqual([]);
-  expect(framesTo(a1, group)).toBe(before);
+  // The unblock removes the block at the gateway, and a new message of the second client arrives in the same
+  // conversation.
+  value(await c1.unblock("a2"));
+  expect(h.requests("DELETE", path)).toBe(1);
+  expect(await c1.blocked("a2")).toBe(false);
+  expect(value(await c1.blocks())).toEqual([]);
+  expect(await grantsOf(h, a1)).toEqual(["a2"]);
+  expect(value(await c1.open("a2"))).toBe(group);
+  value(await a2.outbox.send(group, h.text("after the unblock")));
+  await waitFor(() => textsOf(a1.events).includes("after the unblock"), "the text after the unblock");
+  expect(textsOf(a1.events)).toEqual(["after the unblock"]);
+
+  // An account that is no accepted contact gets no grant, an account that is not blocked is left as it is,
+  // and neither the own account nor no account can be blocked.
+  value(await c1.block("a3"));
+  expect(h.requests("PUT", "/v1/accounts/a1/blocks/a3")).toBe(1);
+  expect(await grantsOf(h, a1)).toEqual(["a2"]);
+  value(await c1.unblock("a3"));
+  value(await c1.unblock("a2"));
+  value(await c1.unblock("a3"));
+  expect(h.requests("DELETE", path)).toBe(1);
+  expect(h.requests("DELETE", "/v1/accounts/a1/blocks/a3")).toBe(1);
+  expect(await grantsOf(h, a1)).toEqual(["a2"]);
+  expect(value(await c1.blocks())).toEqual([]);
+  expectFailure(await c1.block(""), "account");
+  expectFailure(await c1.block("a1"), "account");
+  expectFailure(await c1.unblock(""), "account");
+  expectFailure(await c1.unblock("a1"), "account");
+  expect(await grantsOf(h, a1)).toEqual(["a2"]);
 });
 
 test("IDN-40: a changed link pins nothing", async () => {
@@ -367,7 +521,7 @@ test("IDN-40: a changed link pins nothing", async () => {
   expect(a2.raw.keys()).toContain(`redemption/${changedLink.id}`);
 });
 
-test("LIB-26: a blocked account cannot redeem", async () => {
+test("LIB-26: the redemption of a blocked account stays open", async () => {
   const h = await startHarness();
   running.push(h);
   const a1 = await h.client("a1", "d1");
@@ -375,68 +529,75 @@ test("LIB-26: a blocked account cannot redeem", async () => {
   const c1 = conversationsOf(a1);
   const c2 = conversationsOf(a2);
 
+  // The blocked account redeems a new invite: the redemption waits at the gateway, and it is no message request.
   value(await c1.block("a2"));
   const link = value(await c1.invite());
+  const inviteId = linkOf(link).id;
   value(await c2.redeem(link));
-  expect(await stateOf(h, a1, linkOf(link).id)).toBe("waiting");
-
-  // The redemption of the blocked account is declined, and it is no message request.
+  expect(await stateOf(h, a1, inviteId)).toBe("waiting");
   expect(value(await c1.requests())).toEqual([]);
-  expect(await stateOf(h, a1, linkOf(link).id)).toBe("declined");
   value(await c1.refresh());
-  expect(await stateOf(h, a1, linkOf(link).id)).toBe("declined");
+  expect(await stateOf(h, a1, inviteId)).toBe("waiting");
+  expect(value(await c1.requests())).toEqual([]);
   expect(await a1.book.read("a2")).toEqual({ kind: "success", ok: true, value: null });
+
+  // An account that was no accepted contact gets no right: no grant, no conversation, no decision of the
+  // library, and the first client redeems no link of it. The redeemer is told nothing.
   expect(await grantsOf(h, a1)).toEqual([]);
   expectFailure(await c1.open("a2"), "blocked");
+  expectFailure(await c1.decide(inviteId, true), "blocked");
+  expect(await stateOf(h, a1, inviteId)).toBe("waiting");
   expect(a1.connection.count("create_group")).toBe(0);
+  const other = value(await c2.invite());
+  const otherId = linkOf(other).id;
+  expectFailure(await c1.redeem(other), "blocked");
+  expect(h.requests("POST", `/v1/invites/${otherId}/redemption`)).toBe(0);
+  expect(a1.raw.keys().filter((key) => key.startsWith("redemption/"))).toEqual([]);
+  expect(await grantsOf(h, a1)).toEqual([]);
+  value(await c2.refresh());
+  expect(a2.raw.keys().filter((key) => key.startsWith("redemption/"))).toEqual([`redemption/${inviteId}`]);
+  expect(await a2.book.read("a1")).toEqual({ kind: "success", ok: true, value: null });
 
-  // The redeemer reads the decision, and its link leaves the storage.
+  // The person unblocks the account: the redemption is a message request, and it can be decided.
+  value(await c1.unblock("a2"));
+  const request = only(value(await c1.requests()));
+  expect(request.inviteId).toBe(inviteId);
+  expect(request.account).toBe("a2");
+  value(await c1.decide(inviteId, false));
+  expect(await stateOf(h, a1, inviteId)).toBe("declined");
   value(await c2.refresh());
   expect(a2.raw.keys().filter((key) => key.startsWith("redemption/"))).toEqual([]);
-  expect(await a2.book.read("a1")).toEqual({ kind: "success", ok: true, value: null });
 });
 
-test("LIB-37: a message that the gateway accepted before the block is not given to the application", async () => {
+test("LIB-27 LIB-37 LIB-42: a blocked account sees no difference", async () => {
   const h = await startHarness();
   running.push(h);
+  const b1 = await h.client("b1", "e1");
+  const b2 = await h.client("b2", "e2");
   const a1 = await h.client("a1", "d1");
   const a2 = await h.client("a2", "d2");
-  const group = await connect(a1, a2);
-  const c1 = conversationsOf(a1);
 
-  // A text and a change of the timer of a2 are accepted by the gateway before the block, and the first of their
-  // events is kept at a1 until the block is stored: the second waits behind it.
-  const first = nextNumber(a1, a2);
-  const gate = deferred();
-  a1.connection.holdEvent(first, gate.promise);
-  const text = h.text("before the block");
-  const timer = { version: 1, kind: "timer", id: "timer-of-a2", timer: 60, sentAt: h.clock.now(), body: { seconds: 60 } } as const;
-  value(await a2.outbox.send(group, text));
-  value(await a2.outbox.send(group, timer));
-  await waitFor(() => a2.accepted.length === 2, "the two acceptances of a2");
-  await waitFor(() => a1.connection.received.some((frame) => numberOf(frame, "number") === first), "the first event at a1");
-  const receipts = a1.connection.count("receipt");
-  const before = await entryOf(a1, group);
-
-  value(await c1.block("a2"));
-  gate.resolve();
-  await waitFor(() => a1.connection.count("receipt") >= receipts + 2, "the receipts of the two events");
-
-  // Both events advanced the state of the group, and neither is stored, given to the application or changes a timer.
-  const entry = await entryOf(a1, group);
-  expect(entry?.number).toBe(first + 1);
-  expect(entry?.sequence).toBe(2);
-  expect(entry?.state?.epoch).toBe(before?.state?.epoch);
-  expect(entry?.timer).toBe(null);
-  expect(entry?.undelivered).toEqual([]);
-  expect(a1.events).toEqual([]);
-  expect(a1.raw.keys().filter(isMessageKey)).toEqual([]);
-
-  // After the unblock a message of a2 arrives again in the same conversation.
-  value(await c1.unblock("a2"));
-  value(await a2.outbox.send(group, h.text("after the unblock")));
-  await waitFor(() => textsOf(a1.events).includes("after the unblock"), "the text after the unblock");
-  expect(textsOf(a1.events)).toEqual(["after the unblock"]);
+  // The same exchange without and with a block: the first client sends the same frames, and only its
+  // application gets nothing of the second client until the unblock.
+  const without = await exchange(h, b1, b2, false);
+  const blocked = await exchange(h, a1, a2, true);
+  expect(without.types).toEqual([
+    "create_group",
+    "commit",
+    "receipt",
+    "receipt",
+    "receipt",
+    "commit_invalid",
+    "receipt",
+    "receipt",
+    "receipt",
+    "commit",
+    "receipt",
+    "receipt",
+  ]);
+  expect(blocked.types).toEqual(without.types);
+  expect(without.texts).toEqual(["one", "two", "three"]);
+  expect(blocked.texts).toEqual(["three"]);
 });
 
 test("LIB-40: a device is removed only in a commit that adds its replacement", async () => {
@@ -508,51 +669,3 @@ test("LIB-40: a device is removed only in a commit that adds its replacement", a
   expect(value(await c2.open("b2"))).toBe(second);
 });
 
-test("LIB-36: unblock gives an accepted contact its grant again", async () => {
-  const h = await startHarness();
-  running.push(h);
-  const a1 = await h.client("a1", "d1");
-  const a2 = await h.client("a2", "d2");
-  const a3 = await h.client("a3", "d3");
-  const group = await connect(a1, a2);
-  const c1 = conversationsOf(a1);
-  expect(await grantsOf(h, a1)).toEqual(["a2"]);
-  expect(value(await c1.blocks())).toEqual([]);
-
-  value(await c1.block("a2"));
-  expect(await c1.blocked("a2")).toBe(true);
-  expect(value(await c1.blocks())).toEqual(["a2"]);
-  expect(await grantsOf(h, a1)).toEqual([]);
-  expectFailure(await c1.open("a2"), "blocked");
-  expect((await a2.outbox.send(group, h.text("while blocked"))).ok).toBe(false);
-
-  // The grant is set again, and only then the block is removed.
-  value(await c1.unblock("a2"));
-  expect(await c1.blocked("a2")).toBe(false);
-  expect(value(await c1.blocks())).toEqual([]);
-  expect(await grantsOf(h, a1)).toEqual(["a2"]);
-
-  // Both write again in the same conversation.
-  expect(value(await c1.open("a2"))).toBe(group);
-  value(await a2.outbox.send(group, h.text("from a2 again")));
-  value(await a1.outbox.send(group, h.text("from a1 again")));
-  await waitFor(
-    () => textsOf(a1.events).includes("from a2 again") && textsOf(a2.events).includes("from a1 again"),
-    "the texts after the unblock",
-  );
-
-  // An account that is no accepted contact gets no grant, and an account that is not blocked is left as it is.
-  value(await c1.block("a3"));
-  expect(await grantsOf(h, a1)).toEqual(["a2"]);
-  value(await c1.unblock("a3"));
-  expect(await c1.blocked("a3")).toBe(false);
-  value(await c1.unblock("a2"));
-  value(await c1.unblock("a3"));
-  expect(await grantsOf(h, a1)).toEqual(["a2"]);
-  expect(value(await c1.blocks())).toEqual([]);
-  expectFailure(await c1.block(""), "account");
-  expectFailure(await c1.block("a1"), "account");
-  expectFailure(await c1.unblock(""), "account");
-  expectFailure(await c1.unblock("a1"), "account");
-  expect(await grantsOf(h, a1)).toEqual(["a2"]);
-});
