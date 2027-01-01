@@ -318,6 +318,35 @@ function manualClock(): ManualClock {
   };
 }
 
+/** A promise whose value a test gives it. */
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve: () => void = () => undefined;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+/** The `fetch` of a network that is off: every request is refused. */
+function offlineFetch(): typeof fetch {
+  return ((_input: string | URL | Request, _init?: RequestInit): Promise<Response> =>
+    Promise.reject(new Error("The network is off."))) as typeof fetch;
+}
+
+/** The options of `createClient` for a person. */
+function optionsOf(person: Person): Parameters<typeof createClient>[0] {
+  return {
+    source: person.source,
+    store: person.store,
+    storageKey: person.key,
+    account: person.account,
+    deviceId: person.deviceId,
+    push: null,
+    clock: person.clock,
+    emit: person.emit,
+  };
+}
+
 /** The value of a result that succeeded. */
 function value<T>(outcome: Outcome<T>): T {
   if (!outcome.ok) throw new Error(`The outcome is not a success: ${outcome.kind === "failure" ? outcome.reason : "unknown"}.`);
@@ -1143,4 +1172,223 @@ test("M5-S2-T09: a failure of the client names no text of a message", async () =
   expect(await first.send("a2", secret)).toEqual(unknown("The session is not open."));
   expect(await first.timers.set(group, 60)).toEqual(failure("closed", "The timers are closed."));
   expect(await first.timers.sweep()).toEqual(success([]));
+}, TEST_MS);
+
+test("M5-S2-T09: a device that was registered before starts without a network", async () => {
+  const run = await startRun();
+  const a1 = await person(run, "a1", "d1");
+  const a2 = await person(run, "a2", "d2");
+  const { a1: first, a2: second, group } = await connect(a1, a2);
+  first.close();
+  second.close();
+
+  // Every request is refused by the network.
+  const online = globalThis.fetch;
+  let registrations = 0;
+  const counting = ((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = input instanceof Request ? input.url : String(input);
+    // The registration of the device of the first person.
+    if (url === `${ORIGIN}/v1/devices` && typeof init?.body === "string" && init.body.includes('"device_id":"d1"')) registrations += 1;
+    return online(input, init);
+  }) as typeof fetch;
+  globalThis.fetch = offlineFetch();
+  run.sockets.refuse();
+  try {
+    // The first start of a device needs the network, and gives its result as before.
+    const stranger = await person(run, "a3", "d3");
+    expect(await createClient(optionsOf(stranger))).toEqual(unknown("The gateway did not answer the token request."));
+
+    // The start of the first person gives the client at once, and its session is tried in the background.
+    const offline = await open(a1);
+    expect(run.sockets.refused()).toBeGreaterThan(0);
+    expect(run.sockets.open("d1")).toBe(0);
+
+    // The text is stored, and it meets no session.
+    expect(await offline.send("a2", "offline text")).toEqual(unknown("The session is not open."));
+    const entry = await entryOf(a1, group);
+    const message = entry?.outgoing[0];
+    if (message === undefined) throw new Error("The text of the first person is not in the outgoing messages of the conversation.");
+    expect(entry?.outgoing).toHaveLength(1);
+    expect(textOfBody(JSON.stringify(message.content.body), "text")).toBe("offline text");
+
+    // The network is back, and the second person starts again. One second of the clock later the registration and the session of the first person are tried again: the text goes out with the first session, and it arrives one time.
+    globalThis.fetch = counting;
+    run.sockets.reset();
+    await open(a2);
+    run.clock.advance(1);
+    await a2.received("offline text");
+    await a1.sent("offline text");
+    expect(textsOf(a2)).toEqual(["offline text"]);
+    expect(run.sockets.count("d1", "publish")).toBe(1);
+    expect(registrations).toBe(1);
+    expect(await outgoingOf(a1, group, message.messageId)).toEqual(null);
+  } finally {
+    globalThis.fetch = online;
+    run.sockets.reset();
+  }
+}, TEST_MS);
+
+test("M5-S2-T09: a refusal of the registration in the background reaches the application", async () => {
+  const run = await startRun();
+  const a1 = await person(run, "a1", "d1");
+  const first = await open(a1);
+  first.close();
+
+  // The gateway limits the first exchange of the registration, and then answers.
+  const online = globalThis.fetch;
+  let limited = true;
+  let exchanges = 0;
+  let registrations = 0;
+  const watching = ((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = input instanceof Request ? input.url : String(input);
+    const body = typeof init?.body === "string" ? init.body : "";
+    if (url === `${ORIGIN}/v1/token` && body.includes('"purpose":"device_registration"')) {
+      exchanges += 1;
+      if (limited) {
+        limited = false;
+        return Promise.resolve(new Response(null, { status: 429 }));
+      }
+    }
+    if (url === `${ORIGIN}/v1/devices`) registrations += 1;
+    return online(input, init);
+  }) as typeof fetch;
+  globalThis.fetch = watching;
+  try {
+    // A limit passes: nothing is told to the application, and the registration is tried again after 1 second of the clock.
+    const client = await open(a1);
+    await waitFor(() => run.sockets.open("d1") === 1, "the session of the first person");
+    expect(a1.events).toEqual([]);
+    run.clock.advance(1);
+    await waitFor(() => registrations === 1, "the registration after the limit");
+    expect(exchanges).toBe(2);
+    expect(a1.events).toEqual([]);
+    client.close();
+
+    // The gateway refuses the token pair of the device at the next start.
+    const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
+    if (!("privateKey" in keys)) throw new Error("The key of the token pair is not a key pair.");
+    const exported = await crypto.subtle.exportKey("jwk", keys.publicKey);
+    const { x, y } = exported;
+    if (typeof x !== "string" || typeof y !== "string") throw new Error("The key of the token pair has no coordinates.");
+    const refused: TokenSource = {
+      origin: ORIGIN,
+      async pair(): Promise<{ accessToken: string; idToken: string; boundKeys: CryptoKeyPair }> {
+        const pair = await run.authentik.pair("a1", { crv: "P-256", kty: "EC", x, y }, "code", { access: { claims: { iss: "https://other.test/" } } });
+        return { ...pair, boundKeys: keys };
+      },
+    };
+    const before = exchanges;
+    const again = value(await createClient({ ...optionsOf(a1), source: refused }));
+    await waitFor(() => a1.events.some((event) => event.kind === "registration_refused"), "the event of the refused registration");
+    expect(a1.events).toEqual([{ kind: "registration_refused", groupId: "", messageId: null, sender: null, content: null, missing: 0 }]);
+
+    // The registration is not tried again, whatever the clock says.
+    run.clock.advance(120);
+    await Bun.sleep(300);
+    expect(exchanges).toBe(before + 1);
+    again.close();
+  } finally {
+    globalThis.fetch = online;
+  }
+}, TEST_MS);
+
+// The outbox and the conversations have no close of their own: the interval of a message that the gateway limited or that waits for a newer commit, and the 30 seconds of the runtime that `open` waits for a welcome, stay after `close` of the client.
+test.todo("M5-S2-T09: a closed client leaves no interval of the outbox and no timeout of the conversations");
+
+test("M5-S2-T09: nothing reaches the application after close", async () => {
+  const run = await startRun();
+  const a1 = await person(run, "a1", "d1");
+  const a2 = await person(run, "a2", "d2");
+  const { a1: first, a2: second } = await connect(a1, a2);
+  second.close();
+
+  // The storage of the second person waits at every read of a message while the gate is closed.
+  const store = a2.store;
+  let gate: Promise<void> | null = null;
+  let reached = false;
+  a2.store = {
+    ...store,
+    async read(key: string): Promise<Uint8Array | null> {
+      if (gate !== null && key.startsWith("message/")) {
+        reached = true;
+        await gate;
+      }
+      return store.read(key);
+    },
+  };
+  const again = await open(a2);
+  const waiting = deferred();
+  gate = waiting.promise;
+
+  // The first person writes, and the inbox of the second person reads the message of the event.
+  value(await first.send("a2", "after the close"));
+  await waitFor(() => reached, "the read of the message of the event");
+
+  // The application closes its client while the event is being processed.
+  again.close();
+  waiting.resolve();
+  gate = null;
+  await Bun.sleep(300);
+  expect(a2.events).toEqual([]);
+}, TEST_MS);
+
+test("M5-S2-T09: a closed client leaves no interval, whatever it was doing", async () => {
+  const run = await startRun();
+  const a1 = await person(run, "a1", "d1");
+  const a2 = await person(run, "a2", "d2");
+  const { a1: first, a2: second } = await connect(a1, a2);
+  first.close();
+  second.close();
+  const intervals = trackIntervals();
+  const online = globalThis.fetch;
+  try {
+    // The first person starts while every request is refused by the network: the registration and the session are tried in the background.
+    globalThis.fetch = offlineFetch();
+    run.sockets.refuse();
+    const offline = await open(a1);
+    expect(intervals.live()).toBeGreaterThan(0);
+    offline.close();
+    expect(intervals.live()).toBe(0);
+
+    // The network is back and the clock moves: nothing is tried any more.
+    globalThis.fetch = online;
+    run.sockets.reset();
+    run.clock.advance(120);
+    await Bun.sleep(300);
+    expect(run.sockets.refused()).toBe(0);
+    expect(run.sockets.open("d1")).toBe(0);
+
+    // The second person starts, and the storage refuses the write of the entry of the next event: the inbox keeps the event and tries it again.
+    const store = a2.store;
+    let failing = true;
+    a2.store = {
+      ...store,
+      write(key: string, bytes: Uint8Array): Promise<void> {
+        if (failing && key.startsWith("group/")) return Promise.reject(new Error("The storage stopped."));
+        return store.write(key, bytes);
+      },
+    };
+    const again = await open(a2);
+    const sender = await open(a1);
+    await waitFor(() => run.sockets.open("d1") === 1 && run.sockets.open("d2") === 1, "the sessions of the two persons");
+    value(await sender.send("a2", "held text"));
+    await waitFor(() => intervals.live() >= 3, "the timer of the inbox");
+    const before = intervals.live();
+    again.close();
+    // The session and the timer of the inbox of the second person are gone.
+    expect(intervals.live()).toBe(before - 2);
+
+    // The storage works again and the clock moves: the event is not processed any more, and it gets no receipt.
+    failing = false;
+    run.clock.advance(10);
+    await Bun.sleep(300);
+    expect(a2.events).toEqual([]);
+    const receipts = run.sockets.frames.filter((item) => item.device === "d2" && item.type === "receipt");
+    expect(receipts.filter((item) => item.frame.number === 3)).toEqual([]);
+    sender.close();
+    expect(intervals.live()).toBe(0);
+  } finally {
+    globalThis.fetch = online;
+    intervals.restore();
+  }
 }, TEST_MS);

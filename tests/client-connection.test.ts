@@ -20,10 +20,10 @@
  * time of every connection, every frame that the library sends and every
  * frame that it receives.
  *
- * The two tests of a session that dies without a close event use a socket
- * that reaches no gateway: the tokens are still the tokens of the real
- * gateway, and the socket gives no frame and no close event unless the test
- * makes it.
+ * The tests of a session that dies without a close event, of a frame that
+ * gets no answer and of a device that is being registered use a socket that
+ * reaches no gateway: the tokens are still the tokens of the real gateway,
+ * and the socket gives no frame and no close event unless the test makes it.
  */
 
 import { afterEach, expect, spyOn, test } from "bun:test";
@@ -162,6 +162,8 @@ interface FakeSocket {
   deliver(frame: object): void;
   /** Gives the close event of the socket to the library. */
   end(code: number): void;
+  /** The socket answers no further `authenticate` frame. */
+  mute(): void;
 }
 
 /**
@@ -175,6 +177,7 @@ interface FakeSocket {
 function fakeSocket(answers: boolean): FakeSocket {
   const sent: Record<string, unknown>[] = [];
   let closed = false;
+  let answering = answers;
   const socket: SocketLike = {
     onopen: null,
     onmessage: null,
@@ -186,7 +189,7 @@ function fakeSocket(answers: boolean): FakeSocket {
       if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return;
       const frame = parsed as Record<string, unknown>;
       sent.push(frame);
-      if (answers && frame.type === "authenticate") {
+      if (answering && frame.type === "authenticate") {
         setTimeout(() => deliver({ type: "authenticated", account: "a1", device_id: "d1" }), 0);
       }
     },
@@ -207,6 +210,9 @@ function fakeSocket(answers: boolean): FakeSocket {
     open: () => socket.onopen?.(new Event("open")),
     deliver,
     end: (code: number) => socket.onclose?.({ code }),
+    mute: () => {
+      answering = false;
+    },
   };
 }
 
@@ -658,10 +664,12 @@ test("LIB-8: a silent session ends", async () => {
     opened += 1;
   });
 
-  // The first session opens, and a request of it waits for its answer. Then the socket is silent.
+  // The first session opens. 61 seconds later a request of it waits for its answer, and then the socket is
+  // silent: the request has 30 seconds of its own, which end after the 90 seconds of the silent session.
   const first = at(sockets, 0);
   first.open();
   await waitFor(() => opened === 1, "the first session");
+  h.clock.advance(61);
   const pending = connection.send({ type: "create_group", kind: "device", accounts: ["a1"], service: null, group_id: groupId() });
   let settled = false;
   void pending.then(() => {
@@ -669,7 +677,7 @@ test("LIB-8: a silent session ends", async () => {
   });
 
   // 89 seconds without a frame of the gateway: the session stays open.
-  h.clock.advance(89);
+  h.clock.advance(28);
   await pause();
   expect(settled).toBe(false);
   expect(first.closed()).toBe(false);
@@ -784,4 +792,196 @@ test("LIB-8: a late close changes nothing", async () => {
   await waitFor(() => connects.length === 3, "the third session");
   expect(connects).toEqual([NOW, NOW + 91, NOW + 182]);
   expect(opened).toBe(2);
+});
+
+test("LIB-7: a frame without an answer ends the session", async () => {
+  const h = await harness();
+  const { identity, tokens } = await h.device("a1", "d1");
+  const sockets: FakeSocket[] = [];
+  const connects: number[] = [];
+  const connection = openConnection(tokens, identity, h.clock, () => {
+    const socket = fakeSocket(true);
+    sockets.push(socket);
+    connects.push(h.clock.now());
+    return socket.socket;
+  });
+  connections.push(connection);
+  let opened = 0;
+  connection.onOpen(async () => {
+    opened += 1;
+  });
+  const create = (group: string): Promise<Outcome<object>> =>
+    connection.send({ type: "create_group", kind: "device", accounts: ["a1"], service: null, group_id: group });
+  const closed: Outcome<object> = { kind: "unknown", ok: false, cause: "The session closed before the answer." };
+
+  // The first session opens, and two requests of it wait for their answers.
+  const first = at(sockets, 0);
+  first.open();
+  await waitFor(() => opened === 1, "the first session");
+  const group = groupId();
+  const other = groupId();
+  const pending = create(group);
+  const second = create(other);
+  let settled = 0;
+  void pending.then(() => {
+    settled += 1;
+  });
+  void second.then(() => {
+    settled += 1;
+  });
+
+  // The gateway sends a heartbeat every 10 seconds, which the library answers: a heartbeat does not extend the 30 seconds of a request.
+  for (const step of [10, 10, 9]) {
+    first.deliver({ type: "heartbeat" });
+    h.clock.advance(step);
+    await pause();
+    expect(settled).toBe(0);
+    expect(first.closed()).toBe(false);
+  }
+  expect(first.sent.filter((frame) => frame.type === "heartbeat_ack")).toHaveLength(3);
+
+  // 30 seconds after the requests, one second after a heartbeat: the session ends at once. Every open request is not known, and the library closed the socket without waiting for a close event.
+  h.clock.advance(1);
+  expect(await pending).toEqual(closed);
+  expect(await second).toEqual(closed);
+  expect(first.closed()).toBe(true);
+  expect(connects).toEqual([NOW]);
+
+  // The library connects again after 1 second, and the second session opens.
+  h.clock.advance(1);
+  await waitFor(() => connects.length === 2, "the second session");
+  const next = at(sockets, 1);
+  next.open();
+  await waitFor(() => opened === 2, "the open second session");
+  expect(connects).toEqual([NOW, NOW + 31]);
+
+  // A request of the second session waits for its answer, and the first socket gives the late answer of the first request: it is no answer to the request of the second session.
+  const third = groupId();
+  const nextPending = create(third);
+  let nextSettled = false;
+  void nextPending.then(() => {
+    nextSettled = true;
+  });
+  first.deliver({ type: "group_created", group_id: group, epoch: 0 });
+  first.deliver({ type: "group_created", group_id: other, epoch: 0 });
+  await pause();
+  expect(nextSettled).toBe(false);
+  expect(first.sent.filter((frame) => frame.type === "heartbeat_ack")).toHaveLength(3);
+  expect(connects).toEqual([NOW, NOW + 31]);
+
+  // The second session answers its request.
+  next.deliver({ type: "group_created", group_id: third, epoch: 0 });
+  expect(await nextPending).toEqual({ kind: "success", ok: true, value: { type: "group_created", group_id: third, epoch: 0 } });
+});
+
+test("LIB-7: a renewal without an answer ends the session", async () => {
+  const h = await harness();
+  const { identity, tokens } = await h.device("a1", "d1");
+  const sockets: FakeSocket[] = [];
+  const connects: number[] = [];
+  const connection = openConnection(tokens, identity, h.clock, () => {
+    const socket = fakeSocket(true);
+    sockets.push(socket);
+    connects.push(h.clock.now());
+    return socket.socket;
+  });
+  connections.push(connection);
+  let opened = 0;
+  connection.onOpen(async () => {
+    opened += 1;
+  });
+  const authenticate = (socket: FakeSocket): Record<string, unknown>[] => socket.sent.filter((frame) => frame.type === "authenticate");
+
+  // The first session opens, and the socket answers no further `authenticate` frame.
+  const first = at(sockets, 0);
+  first.open();
+  await waitFor(() => opened === 1, "the first session");
+  first.mute();
+
+  // The token is valid for 300 seconds: 240 seconds later the library renews it, and the gateway answers nothing.
+  for (let step = 0; step < 8; step += 1) {
+    h.clock.advance(30);
+    first.deliver({ type: "heartbeat" });
+  }
+  await waitFor(() => authenticate(first).length === 2, "the renewal of the token");
+  expect(opened).toBe(1);
+
+  // 29 seconds without an `authenticated` frame, one second after a heartbeat: the session stays open.
+  h.clock.advance(29);
+  first.deliver({ type: "heartbeat" });
+  await pause();
+  expect(first.closed()).toBe(false);
+  expect(connects).toEqual([NOW]);
+
+  // 30 seconds after the renewal: the session ends at once, and the library closed the socket.
+  h.clock.advance(1);
+  await waitFor(() => first.closed(), "the end of the session");
+  expect(connects).toEqual([NOW]);
+
+  // The library connects again after 1 second, and the second session opens.
+  h.clock.advance(1);
+  await waitFor(() => connects.length === 2, "the second session");
+  const second = at(sockets, 1);
+  second.open();
+  await waitFor(() => opened === 2, "the open second session");
+  expect(connects).toEqual([NOW, NOW + 271]);
+});
+
+test("LIB-8: a device that is being registered is not refused for good", async () => {
+  const h = await harness();
+  const { identity, tokens } = await h.device("a1", "d1");
+  const sockets: FakeSocket[] = [];
+  const connects: number[] = [];
+  let registered = false;
+  const connection = openConnection(
+    tokens,
+    identity,
+    h.clock,
+    () => {
+      const socket = fakeSocket(true);
+      sockets.push(socket);
+      connects.push(h.clock.now());
+      return socket.socket;
+    },
+    () => registered,
+  );
+  connections.push(connection);
+  const create = (): Promise<Outcome<object>> =>
+    connection.send({ type: "create_group", kind: "device", accounts: ["a1"], service: null, group_id: groupId() });
+  const refused: Outcome<object> = {
+    kind: "failure",
+    ok: false,
+    reason: "forbidden",
+    message: "The gateway refused the device or the account.",
+  };
+
+  /** Opens the socket of the next session, which the gateway closes with code 4403 as soon as it is authenticated. */
+  async function refusedSession(index: number): Promise<void> {
+    const socket = at(sockets, index);
+    socket.open();
+    await waitFor(() => socket.sent.some((frame) => frame.type === "authenticate"), `the authenticate frame of the session ${index}`);
+    socket.end(4403);
+  }
+
+  // The gateway holds no device yet: it closes the session with code 4403. The registration is not over, so the library connects again after 1 second, and after 2 seconds.
+  await refusedSession(0);
+  h.clock.advance(1);
+  await waitFor(() => connects.length === 2, "the second session");
+  await refusedSession(1);
+  h.clock.advance(1);
+  await pause();
+  expect(connects).toEqual([NOW, NOW + 1]);
+  h.clock.advance(1);
+  await waitFor(() => connects.length === 3, "the third session");
+  expect(connects).toEqual([NOW, NOW + 1, NOW + 3]);
+  expect(await create()).toEqual({ kind: "unknown", ok: false, cause: "The session is not open." });
+
+  // The registration is over, and the gateway still refuses the device: the connection ends for good.
+  registered = true;
+  await refusedSession(2);
+  expect(await create()).toEqual(refused);
+  h.clock.advance(120);
+  await pause();
+  expect(connects).toEqual([NOW, NOW + 1, NOW + 3]);
+  expect(await create()).toEqual(refused);
 });
