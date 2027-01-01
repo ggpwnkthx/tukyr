@@ -16,11 +16,6 @@
  * A member of a test is an account with one registered device, which
  * published one key package. A commit that adds a member carries the key
  * package that the committer took and a welcome message.
- *
- * The `publish` frame of a chat is the card M6-S1-T04, which this branch does
- * not hold. The test of CHT-8 queues its message with `addPendingEvent`, the
- * step that a message of a group takes to reach the members of the group, and
- * reads the queue of the members.
  */
 
 import { afterEach, expect, test } from "bun:test";
@@ -28,7 +23,7 @@ import { openChatStore, type ChatRecord } from "../src/chats/chats.ts";
 import type { Clock } from "../src/clock.ts";
 import { startGateway, type GatewayHandle } from "../src/gateway.ts";
 import { openGroupStore } from "../src/groups/groups.ts";
-import { addPendingEvent, pendingEventsOf } from "../src/messaging/queue.ts";
+import { pendingEventsOf } from "../src/messaging/queue.ts";
 import { failure, success, type Failure, type Outcome, type Unknown } from "../src/result.ts";
 import { openRecordStore, type RecordStore } from "../src/store/records.ts";
 import { createTestEnv, TEST_DATA_KEY, TEST_VAPID_PUBLIC_KEY, type TestEnv } from "./fixtures/env.ts";
@@ -360,20 +355,10 @@ test("CHT-8: an account that left gets no event", async () => {
   expect(await pendingOf(h, "a3", chat)).toEqual([]);
 
   // A message of `a1` in the chat reaches `a2` and not `a3`: the record of the group holds the accounts that did not leave.
-  const records = await h.records();
-  const group = value(await openGroupStore(records).read(chat));
-  expect(group.accounts).toEqual(["a1", "a2"]);
-  const queued = await addPendingEvent(records, group, {
-    account: "a1",
-    deviceId: "d-a1",
-    groupId: chat,
-    number: 5,
-    messageId: "message-of-the-test",
-    topic: "chat",
-    sequence: 1,
-    expiresAt: h.clock.now() + 60,
-  });
-  expect(queued).toEqual(success(2));
+  expect(value(await openGroupStore(await h.records()).read(chat)).accounts).toEqual(["a1", "a2"]);
+  const message = Buffer.from("message-of-the-test").toString("base64url");
+  admin.send({ type: "publish", request_id: "r1", epoch: 2, group_id: chat, channel: "chat", topic: "chat", message });
+  expect(await admin.next("published")).toMatchObject({ type: "published", request_id: "r1" });
   expect(await pendingOf(h, "a2", chat)).toContain(5);
   expect(await pendingOf(h, "a3", chat)).toEqual([]);
 });

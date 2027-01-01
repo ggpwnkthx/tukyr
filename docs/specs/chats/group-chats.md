@@ -138,7 +138,7 @@ The welcome message carries the hash of the tree, thus the gateway cannot replac
 - **CHT-24** The client library must report a chat to which another account adds the person as a message request.
 - **CHT-25** If the person declines the message request of a chat, the client library must send a `chat_leave` frame.
 - **CHT-26** The client library must pin an unknown member as `introduced` only if a pinned admin added that member.
-- **CHT-27** Before the client library sends a message, it must commit each pending removal of the chat.
+- **CHT-27** Before the client library sends a message, it must commit each pending removal that its role permits.
 
 ## 6. Verification
 

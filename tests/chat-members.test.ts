@@ -435,15 +435,17 @@ test("CHT-10: a member removes the leaf of an account that left", async () => {
   expect(await commit(admin, a1, chat, 0, [add(a2)])).toEqual({ type: "commit_result", group_id: chat, epoch: 1 });
   expect(await commit(admin, a1, chat, 1, [add(a3)])).toEqual({ type: "commit_result", group_id: chat, epoch: 2 });
 
-  // `a3` left the chat: its account is in `left`. The frame `chat_leave` is not a part of this card, so the test writes the record.
-  const records = await h.records();
-  const left = await openChatStore(records).read(chat);
-  if (!left.ok) throw new Error("The chat of the test cannot be read.");
-  const written = await records.write("chat", chat, JSON.stringify({ ...left.value, left: ["a3"] }));
-  expect(written.ok).toBe(true);
+  // `a3` leaves the chat and removes its device, so the gateway does not know the account of the leaf any more.
+  const leaver = await h.session(a3);
+  leaver.send({ type: "chat_leave", group_id: chat });
+  await leaver.next("chat_updated");
+  expect((await h.call("DELETE", `/v1/devices/${a3.deviceId}`, a3)).status).toBe(200);
 
-  // The member `a2` removes the leaf of `a3`.
-  expect(await commit(member, a2, chat, 2, [remove(a3)])).toEqual({ type: "commit_result", group_id: chat, epoch: 3 });
+  // The member `a2` removes the leaf only if its proposal names the account that left.
+  const forbidden = { type: "commit_result", group_id: chat, epoch: 2, code: "forbidden" };
+  expect(await commit(member, a2, chat, 2, [remove(a3)])).toEqual(forbidden);
+  expect(await commit(member, a2, chat, 2, [{ ...remove(a3), account: "a1" }])).toEqual(forbidden);
+  expect(await commit(member, a2, chat, 2, [{ ...remove(a3), account: "a3" }])).toEqual({ type: "commit_result", group_id: chat, epoch: 3 });
   const record = await chatRecord(h, chat);
   expect(record.left).toEqual([]);
   expect(record.accounts).toEqual(["a1", "a2"]);

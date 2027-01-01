@@ -593,8 +593,13 @@ async function checkChat(
 
   const owners = await leafAccounts(stores.devices, chat.accounts, leaves);
   if (!owners.ok) return owners;
-  // A leaf whose account is not an account of the chat is no leaf of an account that left.
-  if (owners.value.size !== new Set(leaves).size && !isChatAdmin(chat, session.account)) {
+  // A leaf without a device record has no account that the gateway knows. A member removes it only for an account that left: its
+  // proposal names that account, and each client checks the account of the leaf in the ratchet tree.
+  const unknownLeaf = commit.proposals.some(
+    (proposal) =>
+      proposal.kind === "remove" && !owners.value.has(proposal.leaf) && (proposal.account === null || !chat.left.includes(proposal.account)),
+  );
+  if (unknownLeaf && !isChatAdmin(chat, session.account)) {
     return failure("forbidden", "Only an admin changes the members of a chat.");
   }
   // The account of a leaf that has a device record is the account of that record, and a proposal that names another account is refused. The leaf of a proposal without a device record belongs to no account that the gateway knows, so the account that the proposal names leaves the chat with its leaf, unless the same commit adds it.

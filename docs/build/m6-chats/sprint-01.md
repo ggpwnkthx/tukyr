@@ -328,7 +328,7 @@ Expected: `2 pass`, `0 fail`; exit code 0.
 3. Give `chatCommitRule` to each `process` of a chat. For a refused commit send a `commit_invalid` frame and report the chat as broken.
 4. Before the check of a new member, pin its identity key as `introduced` if the committer is a contact that is not `changed`. Refuse the commit of an unknown committer.
 5. Report a new chat as a message request, and show its messages after the decision. A declined request sends `chat_leave` and deletes the chat from the storage.
-6. `send` commits each pending removal before the message, and sends nothing if that commit gives no success.
+6. `send` commits each pending removal that `chatCommitRule` permits before the message, and sends nothing if that commit gives no success. A member leaves the leaf of a replaced device to an admin and sends the message.
 7. Drop each message of a blocked account after its receipt.
 8. In `src/client/outbox.ts`, name the account of each removed leaf of a chat in its remove proposal. Read the account from the group state, because the gateway does not know the owner of a replaced device.
 
