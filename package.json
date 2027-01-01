@@ -16,6 +16,7 @@
     "typescript": "^5.9.3"
   },
   "dependencies": {
+    "@noble/hashes": "2.4.0",
     "ts-mls": "2.0.0"
   }
 }

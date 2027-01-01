@@ -5,7 +5,9 @@
  * of it: the key packages, the groups, the commits and the application
  * messages of the Messaging Layer Security protocol (RFC 9420) with the
  * cipher suite 1, which is the suite of the gateway. Another package can
- * replace `ts-mls` without a change of another file.
+ * replace `ts-mls` without a change of another file. The entry file of
+ * `ts-mls` imports the package `@noble/hashes`, which is why the library
+ * depends on it; the cipher suite of the library does not use it.
  *
  * ## The credential of a leaf
  *
