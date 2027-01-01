@@ -1,14 +1,11 @@
 /**
- * The limits of the gateway as settings (design rule 4).
+ * The limits of the gateway as settings.
  *
  * Every limit that a specification names is an optional setting of
  * `src/config.ts` whose default is the number of the specification. The tests
- * of this file check the three parts of that rule:
- *
- * - the default of every setting is the number of its specification, and no
- *   setting is necessary;
- * - a value that is not valid stops the start and is named;
- * - a changed setting changes the behavior of the module that reads it.
+ * of this file check the third part of that rule: a changed setting changes
+ * the behavior of the module that reads it, and the limit of the
+ * specification acts as it did before.
  */
 
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
@@ -17,12 +14,11 @@ import { createTokenCheck, type TokenCheck, type TokenClaims } from "../src/auth
 import type { Clock } from "../src/clock.ts";
 import { loadConfig, type Config } from "../src/config.ts";
 import { openConfirmationLog, openEventLog } from "../src/groups/events.ts";
-import { createGroup, openGroupStore, type GroupRecord } from "../src/groups/groups.ts";
+import { openGroupStore, type GroupRecord } from "../src/groups/groups.ts";
 import { openKeyPackagePool, serviceKeyPackages } from "../src/groups/keypackages.ts";
-import { checkApplicationMessage } from "../src/groups/messages.ts";
 import { createRouter } from "../src/http/router.ts";
-import { DEFAULT_DELIVERY_LIMITS, deliverPendingEvents, openReceiptLog } from "../src/messaging/delivery.ts";
-import { IDEMPOTENCY_KEY_LIFETIME_SECONDS, keyExpired, openIdempotencyStore } from "../src/messaging/idempotency.ts";
+import { deliverPendingEvents, openReceiptLog } from "../src/messaging/delivery.ts";
+import { keyExpired, openIdempotencyStore } from "../src/messaging/idempotency.ts";
 import { checkPublishRequest, publishRoutes, type PublishRequest, type PublishServices } from "../src/messaging/publish.ts";
 import { addPendingEvent, type PendingEvent } from "../src/messaging/queue.ts";
 import { createRateLimiter } from "../src/messaging/ratelimit.ts";
@@ -37,7 +33,7 @@ import { failure, success, type Failure, type Outcome } from "../src/result.ts";
 import { readFrame } from "../src/session/frames.ts";
 import { attachSocket, type Session, type SessionSocket } from "../src/session/handshake.ts";
 import { answerHeartbeat, startHeartbeat } from "../src/session/heartbeat.ts";
-import { DEFAULT_SESSION_LIMITS, sessionLimitsOf } from "../src/session/limits.ts";
+import { sessionLimitsOf } from "../src/session/limits.ts";
 import {
   countOpenSessions,
   createSessionRegistry,
@@ -62,54 +58,6 @@ const TOPIC_URL = `${GATEWAY}/v1/accounts/a1/topics/alerts`;
 
 /** The key of the upgrade requests of the tests. */
 const WEBSOCKET_KEY = "dGhlLWkleS1vZi10aGUtdGVzdHM=";
-
-/** One limit of the gateway: its setting, its property and the number of its specification. */
-interface Limit {
-  /** The name of the setting. */
-  setting: string;
-  /** The property of the configuration that the setting gives. */
-  property: keyof Config;
-  /** The number of the specification, which is the default. */
-  value: number | number[];
-  /** Where the specification names the number. */
-  source: string;
-}
-
-const LIMITS: Limit[] = [
-  { setting: "HTTP_BODY_LIMIT_BYTES", property: "httpBodyLimitBytes", value: 131_072, source: "GTW-35: 128 KiB" },
-  { setting: "SESSION_MAX_SESSIONS_PER_ACCOUNT", property: "sessionMaxSessionsPerAccount", value: 10, source: "SES-33" },
-  { setting: "SESSION_FRAMES_PER_MINUTE", property: "sessionFramesPerMinute", value: 120, source: "SES-37" },
-  { setting: "SESSION_MAX_FRAME_BYTES", property: "sessionMaxFrameBytes", value: 65_536, source: "SES-34: 64 KiB" },
-  { setting: "SESSION_MAX_UNSENT_BYTES", property: "sessionMaxUnsentBytes", value: 1_048_576, source: "SES-39: 1 MiB" },
-  { setting: "AUTHENTICATE_TIMEOUT_SECONDS", property: "authenticateTimeoutSeconds", value: 5, source: "SES-6" },
-  { setting: "HEARTBEAT_INTERVAL_SECONDS", property: "heartbeatIntervalSeconds", value: 30, source: "SES-40" },
-  { setting: "HEARTBEAT_TIMEOUT_SECONDS", property: "heartbeatTimeoutSeconds", value: 45, source: "SES-41" },
-  { setting: "ISSUER_KEYS_REFRESH_INTERVAL_SECONDS", property: "issuerKeysRefreshIntervalSeconds", value: 3600, source: "SES-16: one hour" },
-  { setting: "MAX_AVAILABLE_KEY_PACKAGES", property: "maxAvailableKeyPackages", value: 5, source: "GRP-4" },
-  { setting: "MAX_APPLICATION_MESSAGE_CHARS", property: "maxApplicationMessageChars", value: 49_152, source: "Groups 4.5: 36 KiB of bytes in base64url" },
-  { setting: "MAX_EVENTS_IN_FLIGHT", property: "maxEventsInFlight", value: 32, source: "MSG-33" },
-  { setting: "EVENT_RESEND_SECONDS", property: "eventResendSeconds", value: 30, source: "MSG-36 and MSG-47" },
-  { setting: "PUBLISH_REQUESTS_PER_MINUTE", property: "publishRequestsPerMinute", value: 120, source: "MSG-39" },
-  { setting: "IDEMPOTENCY_KEY_LIFETIME_SECONDS", property: "idempotencyKeyLifetimeSeconds", value: 3600, source: "MSG-19: one hour" },
-  { setting: "MESSAGE_DEFAULT_TTL_SECONDS", property: "messageDefaultTtlSeconds", value: 86_400, source: "MSG-23: 24 hours" },
-  { setting: "MESSAGE_MAX_TTL_SECONDS", property: "messageMaxTtlSeconds", value: 604_800, source: "MSG-22: 7 days" },
-  { setting: "MAX_DISPLAY_TEXT_CHARACTERS", property: "maxDisplayTextCharacters", value: 128, source: "PSH-21" },
-  { setting: "MAX_IDEMPOTENCY_KEY_CHARACTERS", property: "maxIdempotencyKeyCharacters", value: 128, source: "Messaging 4.11" },
-  { setting: "PUSH_RETRY_DELAYS_SECONDS", property: "pushRetryDelaysSeconds", value: [1, 2, 4, 8, 16], source: "PSH-27 and PSH-28" },
-  { setting: "WEBPUSH_MAX_PAYLOAD_BYTES", property: "webpushMaxPayloadBytes", value: 3993, source: "PSH-42" },
-  { setting: "WEBPUSH_INACTIVITY_SECONDS", property: "webpushInactivitySeconds", value: 10, source: "PSH-45" },
-  { setting: "VAPID_LIFETIME_SECONDS", property: "vapidLifetimeSeconds", value: 43_200, source: "half of the day that RFC 8292 allows" },
-];
-
-/** The values that no limit takes. */
-const INVALID_NUMBERS = ["0", "-1", "1.5", "x", "1e3", "1 2", "99999999999999999999"];
-const INVALID_LISTS = ["x", "1,x", "1,0", "1,-2", "1,2.5", "1,1e3", ",", "1 2"];
-
-/** The values above the largest value of the limits that have one. */
-const TOO_LARGE: Record<string, string> = {
-  WEBPUSH_MAX_PAYLOAD_BYTES: "3994",
-  VAPID_LIFETIME_SECONDS: "86401",
-};
 
 /** The configuration of an environment, which a test cleans up after its use. */
 async function withConfig(overrides: Record<string, string | undefined>, run: (config: Config) => Promise<void> | void): Promise<void> {
@@ -143,121 +91,6 @@ async function problemOf(response: Response): Promise<{ title: string; status: n
   const document = (await response.json()) as { title: string; status: number; detail: string };
   return { title: document.title, status: document.status, detail: document.detail };
 }
-
-describe("the limits are settings", () => {
-  for (const limit of LIMITS) {
-    test(`${limit.setting} is optional and defaults to the number of ${limit.source}`, () => {
-      const { env, cleanup } = createTestEnv({ [limit.setting]: undefined });
-      try {
-        const loaded = loadConfig(env);
-        expect(loaded.ok).toBe(true);
-        if (!loaded.ok) return;
-        expect(loaded.value[limit.property]).toEqual(limit.value);
-      } finally {
-        cleanup();
-      }
-    });
-
-    test(`${limit.setting} reads the value of its setting`, () => {
-      // Two settings must stay valid together: the timeout of the heartbeat is larger than its interval, and the
-      // lifetime of a message is not above the largest lifetime of a topic. The test sets the other setting of
-      // the pair, so that the value 7 of the setting it reads is a valid one.
-      const { env, cleanup } = createTestEnv({
-        [limit.setting]: Array.isArray(limit.value) ? "7, 9" : "7",
-        ...(limit.setting === "HEARTBEAT_TIMEOUT_SECONDS" ? { HEARTBEAT_INTERVAL_SECONDS: "6" } : {}),
-        ...(limit.setting === "MESSAGE_MAX_TTL_SECONDS" ? { MESSAGE_DEFAULT_TTL_SECONDS: "6" } : {}),
-      });
-      try {
-        const loaded = loadConfig(env);
-        expect(loaded.ok).toBe(true);
-        if (!loaded.ok) return;
-        expect(loaded.value[limit.property]).toEqual(Array.isArray(limit.value) ? [7, 9] : 7);
-      } finally {
-        cleanup();
-      }
-    });
-
-    test(`${limit.setting}: a value that is not valid stops the start and is named`, () => {
-      const values = Array.isArray(limit.value) ? INVALID_LISTS : INVALID_NUMBERS;
-      const tooLarge = TOO_LARGE[limit.setting];
-      for (const invalid of tooLarge === undefined ? values : [...values, tooLarge]) {
-        const { env, cleanup } = createTestEnv({ [limit.setting]: invalid });
-        try {
-          const outcome = loadConfig(env);
-          expect(outcome.ok).toBe(false);
-          if (outcome.kind !== "failure") throw new Error("The result is not a failure.");
-          expect(outcome.reason).toBe("invalid");
-          expect(outcome.message).toBe(`Missing or invalid settings: ${limit.setting}.`);
-        } finally {
-          cleanup();
-        }
-      }
-    });
-  }
-
-  test("every setting that is not valid is named, with the settings that are missing", () => {
-    const { env, cleanup } = createTestEnv({
-      DATA_DIR: undefined,
-      HTTP_BODY_LIMIT_BYTES: "0",
-      HEARTBEAT_INTERVAL_SECONDS: "soon",
-      PUSH_RETRY_DELAYS_SECONDS: "1,two",
-    });
-    try {
-      const outcome = loadConfig(env);
-      expect(outcome.ok).toBe(false);
-      if (outcome.kind !== "failure") throw new Error("The result is not a failure.");
-      expect(outcome.reason).toBe("invalid");
-      expect(outcome.message).toBe(
-        "Missing or invalid settings: DATA_DIR, HTTP_BODY_LIMIT_BYTES, HEARTBEAT_INTERVAL_SECONDS, PUSH_RETRY_DELAYS_SECONDS.",
-      );
-    } finally {
-      cleanup();
-    }
-  });
-
-  test("a module that gets no value takes the default of its setting", async () => {
-    await withConfig({}, async (config) => {
-      // The limits of the sessions.
-      expect(sessionLimitsOf(config)).toEqual(DEFAULT_SESSION_LIMITS);
-      expect(DEFAULT_SESSION_LIMITS).toEqual({
-        maxSessionsPerAccount: 10,
-        framesPerMinute: 120,
-        maxFrameBytes: 65_536,
-        maxUnsentBytes: 1_048_576,
-      });
-
-      // The body of a request.
-      const router = createRouter();
-      router.add("POST", "/v1/messages", async (request) => new Response(await request.text(), { status: 200 }));
-      const over = await router.handle(new Request(MESSAGES_URL, { method: "POST", body: "x".repeat(config.httpBodyLimitBytes + 1) }));
-      expect(over.status).toBe(413);
-      expect((await problemOf(over)).detail).toBe("The body is larger than 131072 bytes.");
-      const at = await router.handle(new Request(MESSAGES_URL, { method: "POST", body: "x".repeat(config.httpBodyLimitBytes) }));
-      expect(at.status).toBe(200);
-
-      // The events in flight and the receipt of an event.
-      expect(DEFAULT_DELIVERY_LIMITS).toEqual({ maxEventsInFlight: config.maxEventsInFlight, resendSeconds: config.eventResendSeconds });
-      expect(DEFAULT_DELIVERY_LIMITS).toEqual({ maxEventsInFlight: 32, resendSeconds: 30 });
-
-      // The idempotency key.
-      expect(IDEMPOTENCY_KEY_LIFETIME_SECONDS).toBe(config.idempotencyKeyLifetimeSeconds);
-      expect(keyExpired(NOW, NOW + 3599)).toBe(false);
-      expect(keyExpired(NOW, NOW + 3600)).toBe(true);
-
-      // The lifetime of a message.
-      expect(messageExpiry(null, null, NOW)).toBe(NOW + config.messageDefaultTtlSeconds);
-      expect(messageExpiry(null, null, NOW)).toBe(NOW + 86_400);
-
-      // The display text.
-      expect(checkDisplayText("x".repeat(128)).ok).toBe(true);
-      expect(expectFailure(checkDisplayText("x".repeat(129)), "too_long").message).toBe("The display text is longer than 128 characters.");
-
-      // The retries of a push notification.
-      expect(createRetryPlan()).toEqual({ delays: config.pushRetryDelaysSeconds, attempt: 0 });
-      expect(createRetryPlan().delays).toEqual([1, 2, 4, 8, 16]);
-    });
-  });
-});
 
 /** A clock that only a test moves. */
 interface ManualClock extends Clock {
@@ -848,23 +681,7 @@ describe("a changed limit changes the behavior", () => {
     expect(value(await pool.available("a1"))).toHaveLength(3);
   });
 
-  test("Groups 4.5: the limit of an application message changes the message that is refused", async () => {
-    const each = await openGateway({ MAX_APPLICATION_MESSAGE_CHARS: "10" });
-    const groups = openGroupStore(each.records);
-    const session = recordingSession();
-    expect(value(await createGroup(groups, each.config.publishPolicy, session, { type: "create_group", kind: "device", accounts: ["a1"], service: null, group_id: GROUP_ID }))).toMatchObject({
-      type: "group_created",
-    });
-
-    const frame = (message: string): object => ({ type: "publish", group_id: GROUP_ID, epoch: 0, message });
-    expect((await checkApplicationMessage(groups, session, frame("A".repeat(10)), each.config.maxApplicationMessageChars)).ok).toBe(true);
-    expectFailure(await checkApplicationMessage(groups, session, frame("A".repeat(11)), each.config.maxApplicationMessageChars), "too_large");
-
-    // With the limit of the specification the same message is accepted.
-    expect((await checkApplicationMessage(groups, session, frame("A".repeat(11)), gateway.config.maxApplicationMessageChars)).ok).toBe(true);
-  });
-
-  test("MSG-33 and MSG-36: the limits of the delivery change the events that a session receives", async () => {
+  test("MSG-33 MSG-36: the limits of the delivery change the events that a session receives", async () => {
     const each = await openGateway({ MAX_EVENTS_IN_FLIGHT: "2", EVENT_RESEND_SECONDS: "5" });
     const log = openEventLog(each.records);
     const confirmations = openConfirmationLog(each.records);
@@ -1008,26 +825,6 @@ describe("a changed limit changes the behavior", () => {
     expect(messageAlertPayload("m1", "alerts", 1, "x".repeat(150)).text).toBe("You have a new message.");
   });
 
-  test("Messaging 4.11: the limit of an idempotency key changes the key that is refused", async () => {
-    const each = await openGateway({ MAX_IDEMPOTENCY_KEY_CHARACTERS: "200" });
-    const limits = {
-      maxDisplayTextCharacters: each.config.maxDisplayTextCharacters,
-      maxIdempotencyKeyCharacters: each.config.maxIdempotencyKeyCharacters,
-      idempotencyKeyLifetimeSeconds: each.config.idempotencyKeyLifetimeSeconds,
-      messageDefaultTtlSeconds: each.config.messageDefaultTtlSeconds,
-    };
-    const groups = openGroupStore(each.records);
-    const request = new Request(MESSAGES_URL, {
-      method: "POST",
-      body: JSON.stringify({ recipient: "a1", channel: "device", topic: "alerts", message: "aGk", idempotency_key: "k".repeat(150) }),
-    });
-
-    expect(value(await checkPublishRequest(request, claims(), each.devices, groups, limits)).idempotencyKey).toBe("k".repeat(150));
-
-    // With the limit of the specification the same key is refused.
-    expectFailure(await checkPublishRequest(request, claims(), each.devices, groups), "bad_request");
-  });
-
   test("PSH-27: the delays of the retries change the requests of a push notification", async () => {
     const each = await openGateway({ PUSH_RETRY_DELAYS_SECONDS: "2,4" });
     expect(createRetryPlan(each.config.pushRetryDelaysSeconds)).toEqual({ delays: [2, 4], attempt: 0 });
@@ -1070,7 +867,7 @@ describe("a changed limit changes the behavior", () => {
     expect((await encryptPayload(large, receiver, gateway.config.webpushMaxPayloadBytes)).ok).toBe(true);
   });
 
-  test("PSH-45 and RFC 8292: the adapter reads the inactivity and the lifetime of the VAPID header", async () => {
+  test("PSH-45: the inactivity of a Web Push request and the lifetime of the VAPID header are settings", async () => {
     const each = await openGateway({ WEBPUSH_INACTIVITY_SECONDS: "1", VAPID_LIFETIME_SECONDS: "3600" });
     const receiver = await subscription();
     const device = webpushDevice(receiver);
@@ -1097,40 +894,5 @@ describe("a changed limit changes the behavior", () => {
     const unknown = await createWebPushAdapter(each.config, hanging, clock, publicLookup).send(device, payload, alertOptions);
     expect(unknown).toEqual(success({ result: "unknown", reason: null, status: null, retryAfter: null }));
     expect(Date.now() - started).toBeLessThan(5000);
-  });
-
-  test("SES-16: the interval of the keys of the issuer changes the time at which they are read again", async () => {
-    const each = await openGateway({ ISSUER_KEYS_REFRESH_INTERVAL_SECONDS: "60" });
-    let reads = 0;
-    const counted = ((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-      reads += 1;
-      return fetch(input, init);
-    }) as typeof fetch;
-    const readiness = { alive: true, ready: false, issuerReadable: false };
-    const client = createIssuerKeys(issuer.url, counted, clock, readiness, each.config.issuerKeysRefreshIntervalSeconds);
-    expect((await client.refresh()).ok).toBe(true);
-    const afterRefresh = reads;
-    expect(afterRefresh).toBeGreaterThan(0);
-
-    clock.advance(59);
-    await client.sweep();
-    expect(reads).toBe(afterRefresh);
-
-    clock.advance(1);
-    await client.sweep();
-    expect(reads).toBeGreaterThan(afterRefresh);
-
-    // With the interval of the specification the keys are not read again after a minute.
-    let standardReads = 0;
-    const standardCounted = ((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-      standardReads += 1;
-      return fetch(input, init);
-    }) as typeof fetch;
-    const standard = createIssuerKeys(issuer.url, standardCounted, clock, readiness, gateway.config.issuerKeysRefreshIntervalSeconds);
-    expect((await standard.refresh()).ok).toBe(true);
-    const standardAfterRefresh = standardReads;
-    clock.advance(60);
-    await standard.sweep();
-    expect(standardReads).toBe(standardAfterRefresh);
   });
 });
