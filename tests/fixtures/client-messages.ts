@@ -101,6 +101,8 @@ export interface FaultConnection extends Connection {
   readonly sent: object[];
   /** Every answer that the session gave to a frame of the client, in the order of the answers. */
   readonly answers: object[];
+  /** The number of frames that the session sent and that have no answer yet. */
+  unanswered(): number;
   /** The number of frames of a type that the client gave to `send`. */
   count(type: string): number;
   /** The number of frames of a type that reached the session. */
@@ -364,6 +366,7 @@ export function wrapConnection(real: Connection): FaultConnection {
   const frames: object[] = [];
   const sent: object[] = [];
   const answers: object[] = [];
+  let unanswered = 0;
   const faults = new Map<string, { kind: "drop" | "lose" | "hold"; release: Promise<void>; after: boolean }>();
   const kept = new Set<number>();
   const held = new Map<number, Promise<void>>();
@@ -377,6 +380,7 @@ export function wrapConnection(real: Connection): FaultConnection {
     frames,
     sent,
     answers,
+    unanswered: () => unanswered,
     received,
     incoming,
     count: (type: string) => frames.filter((frame) => textOf(frame, "type") === type).length,
@@ -423,7 +427,10 @@ export function wrapConnection(real: Connection): FaultConnection {
       if (fault !== undefined && type !== null) faults.delete(type);
       if (fault?.kind === "drop") return unknown("The frame is lost.");
       sent.push(frame);
-      const answer = real.send(frame);
+      unanswered += 1;
+      const answer = real.send(frame).finally(() => {
+        unanswered -= 1;
+      });
       if (fault?.kind === "lose") {
         if (fault.after) await answer;
         else void answer;

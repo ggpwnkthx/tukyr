@@ -81,6 +81,7 @@ A chat to which another account adds the person is a message request too.
 The person accepts or declines a message request.
 A block is invisible to the blocked account.
 The messages of a blocked account reach the device, and the library discards them there.
+Only a new timer of a blocked account takes effect, because the next messages would otherwise show the block.
 
 ### 4.5 Disappearing messages
 

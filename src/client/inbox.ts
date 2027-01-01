@@ -40,9 +40,10 @@
  *
  * A message whose sender the rule refuses is processed like every other
  * message: its state and its number advance and it gets its receipt. It is
- * not decoded, it is not stored under `message/<messageId>`, it is not put
- * into `undelivered`, it is not given to the application and it changes no
- * timer, whatever its kind. The rule is asked again before the message is
+ * not stored under `message/<messageId>`, it is not put into `undelivered`
+ * and it is not given to the application, whatever its kind. Only a timer
+ * that it sets takes effect, because the next messages of this account would
+ * otherwise show the other members that the sender is refused. The rule is asked again before the message is
  * stored and given to the application, and before each event of
  * `undelivered` leaves it: a rule that refuses the sender by then, because
  * the application blocked the account in the meantime, takes the event out
@@ -592,6 +593,8 @@ export function openInbox(
     let next = state;
     let outgoing = entry.outgoing;
     let client: ClientEvent | null = null;
+    // The timer that a message of a refused sender sets.
+    let silent: number | null | undefined;
 
     if (own !== undefined) {
       // A message of this device: the outbox encrypted it and stored its content.
@@ -607,9 +610,12 @@ export function openInbox(
       } else {
         next = processed.value.state;
         const sender = processed.value.sender;
-        // A message whose sender the rule refuses advances the state and gets its receipt, and nothing else: it is not even decoded.
-        if (await admits(sender)) {
-          const decoded = processed.value.content === null ? null : decodeContent(processed.value.content);
+        const decoded = processed.value.content === null ? null : decodeContent(processed.value.content);
+        // A message whose sender the rule refuses advances the state and gets its receipt, and the application gets nothing. Its
+        // timer takes effect: the messages of this person would otherwise show the other members that the sender is refused.
+        if (!(await admits(sender))) {
+          if (decoded !== null && decoded.ok && decoded.value.kind === TIMER) silent = readTimerBody(decoded.value.body);
+        } else {
           if (decoded !== null && decoded.ok) {
             const content = decoded.value;
             client = {
@@ -648,7 +654,7 @@ export function openInbox(
 
     const result: Action = client === null ? { kind: "receipt" } : { kind: "message", event: client };
     // The timer of the conversation changes with the event that says so, in the same write as the number of the event.
-    const timer = client?.content?.kind === TIMER ? readTimerBody(client.content.body) : undefined;
+    const timer = client?.content?.kind === TIMER ? readTimerBody(client.content.body) : silent;
     const timed = timer === undefined ? {} : { timer };
     return changed({ ...entry, state: next, number: event.number, sequence: event.sequence ?? entry.sequence, outgoing, undelivered, ...timed }, result);
   }

@@ -219,6 +219,15 @@ function timedText(h: Harness, text: string, timer: number | null): Content {
   return { ...h.text(text), timer };
 }
 
+/**
+ * Moves the clock after each frame of the clients has its answer: a session
+ * whose frame waits for 30 seconds of the clock is closed.
+ */
+async function advance(h: Harness, seconds: number, ...clients: Client[]): Promise<void> {
+  await waitFor(() => clients.every((client) => client.connection.unanswered() === 0), "the answers of the sent frames");
+  h.clock.advance(seconds);
+}
+
 test("LIB-30: the timer of the sender starts at the acceptance", async () => {
   const h = await startHarness();
   running.push(h);
@@ -233,12 +242,12 @@ test("LIB-30: the timer of the sender starts at the acceptance", async () => {
   expect((await a1.outbox.send(group, first)).ok).toBe(true);
   await waitFor(() => a1.connection.count("receipt") === 2, "the receipt of the own event of the first message");
 
-  h.clock.advance(59);
+  await advance(h, 59, a1, a2);
   expect(await a1.timers.sweep()).toEqual(success([]));
   expect(await copiesOf(a1, "first secret")).toEqual([`message/${firstId}`]);
   expect(a1.deleted).toEqual([]);
 
-  h.clock.advance(1);
+  await advance(h, 1, a1, a2);
   expect(await a1.timers.sweep()).toEqual(success([firstId]));
   expect(await copiesOf(a1, "first secret")).toEqual([]);
   expect(a1.raw.keys()).not.toContain(`timer/${firstId}`);
@@ -312,7 +321,7 @@ test("LIB-31: the timer of a receiver starts when the message is shown", async (
   await waitFor(() => textsOf(a2.events).length === 1 && a2.connection.count("receipt") === 2, "the message of the second client");
 
   // The application of the second client does not show the message yet: 120 seconds later it is still there.
-  h.clock.advance(120);
+  await advance(h, 120, a1, a2);
   expect(await a2.timers.sweep()).toEqual(success([]));
   expect(await copiesOf(a2, "shown")).toEqual([`message/${messageId}`]);
   expect(a2.deleted).toEqual([]);
@@ -327,13 +336,13 @@ test("LIB-31: the timer of a receiver starts when the message is shown", async (
 
   // The application shows the message: it is gone 60 seconds later.
   expect(await a2.timers.started(messageId, 60)).toEqual(success(undefined));
-  h.clock.advance(59);
+  await advance(h, 59, a1, a2);
   expect(await a2.timers.sweep()).toEqual(success([]));
   expect(await copiesOf(a2, "shown")).toEqual([`message/${messageId}`]);
 
   // A second call changes nothing.
   expect(await a2.timers.started(messageId, 600)).toEqual(success(undefined));
-  h.clock.advance(1);
+  await advance(h, 1, a1, a2);
   expect(await a2.timers.sweep()).toEqual(success([messageId]));
   expect(await copiesOf(a2, "shown")).toEqual([]);
   expect(a2.raw.keys()).not.toContain(`timer/${messageId}`);
@@ -429,7 +438,7 @@ test("LIB-34: a deletion is reported one time", async () => {
   const firstId = `${group}/a1/${first.id}`;
   expect((await a1.outbox.send(group, first)).ok).toBe(true);
   await waitFor(() => a1.connection.count("receipt") === 2, "the receipt of the own event of the first message");
-  h.clock.advance(60);
+  await advance(h, 60, a1, a2);
   expect(await a1.timers.sweep()).toEqual(success([firstId]));
   expect(await a1.timers.sweep()).toEqual(success([]));
   expect(a1.deleted).toEqual([firstId]);
@@ -451,7 +460,7 @@ test("LIB-34: a deletion is reported one time", async () => {
 
   // The storage stops right after the stored message is removed, before the entry is written.
   a1.stopAt((key) => key === messageKey(secondId), "after");
-  h.clock.advance(60);
+  await advance(h, 60, a1, a2);
   expect(await a1.timers.sweep()).toEqual({
     kind: "unknown",
     ok: false,
