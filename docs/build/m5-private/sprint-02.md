@@ -143,6 +143,7 @@ Expected: `5 pass`, `0 fail`; exit code 0.
   - `Processed` in `src/client/mls.ts`: `interface Processed { state: GroupState; content: string | null; sender: string }`
   - `GroupEngine` in `src/client/mls.ts`: `interface GroupEngine { keyPackage(): Promise<Outcome<object>>; create(groupId: string): Promise<Outcome<GroupState>>; change(state: GroupState, add: string[], remove: string[], treeInWelcome: boolean): Promise<Outcome<{ state: GroupState; commit: string; welcome: string | null; tree: string }>> }`
   - `GroupCrypto` in `src/client/mls.ts`: `interface GroupCrypto { join(welcome: string, tree: string | null): Promise<Outcome<GroupState>>; encrypt(state: GroupState, content: string): Promise<Outcome<{ state: GroupState; message: string }>>; process(state: GroupState, payload: string, rule: CommitRule): Promise<Outcome<Processed>> }`
+  - `joined` in `src/client/mls.ts`: `joined(welcome: string): Promise<Outcome<void>>`
   - `openGroupEngine` in `src/client/mls.ts`: `openGroupEngine(identity: Identity, book: ContactBook, store: SealedStore): GroupEngine & GroupCrypto`
 - Uses:
   - `Identity` in `src/client/identity.ts`: `interface Identity { account: string; deviceId: string; identityKey: string; signatureKeys: CryptoKeyPair; certificate: string; sign(bytes: Uint8Array): Promise<string> }` (M5-S1-T03)
@@ -161,7 +162,7 @@ Expected: `5 pass`, `0 fail`; exit code 0.
 5. `process` calls `CommitRule` before it applies a commit. For `false` give `failure("commit_refused", "The commit breaks a rule of the group.")`. `sender` is the account of the checked certificate of the leaf that signed the message. It never comes from the gateway.
 6. For a payload that does not decrypt give `failure("decrypt", "The message does not decrypt.")`. For a key package without `mls` give `failure("key_package", "The key package has no protocol part.")`.
 7. Overwrite each used key that the package reports, and keep only the newest state of a group. Keep no key of an earlier epoch.
-8. Store the private part of a key package before `keyPackage` gives its public part. Remove the private part after the join.
+8. Store the private part of a key package before `keyPackage` gives its public part. The member `joined` of `GroupCrypto` removes the private part after the caller stored the group.
 
 **Tests**
 
@@ -250,6 +251,7 @@ Expected: `4 pass`, `0 fail`; exit code 0.
   - `Inbox` in `src/client/inbox.ts`: `interface Inbox { handle(frame: object): Promise<Outcome<void>>; state(groupId: string): Promise<Outcome<GroupState | null>>; onJoin(rule: JoinRule): void }`
   - `openInbox` in `src/client/inbox.ts`: `openInbox(connection: Connection, identity: Identity, engine: GroupEngine & GroupCrypto, groups: GroupBook, store: SealedStore, emit: (event: ClientEvent) => void): Inbox`
 - Uses:
+  - `joined` in `src/client/mls.ts`: `joined(welcome: string): Promise<Outcome<void>>` (M5-S2-T03)
   - `checkMember` in `src/client/contacts.ts`: `checkMember(book: ContactBook, credential: string, signatureKey: string): Promise<Outcome<Contact>>` (M5-S1-T07)
   - `Connection` in `src/client/connection.ts`: `interface Connection { send(frame: object): Promise<Outcome<object>>; onFrame(type: string, handler: (frame: object) => Promise<void>): void; onOpen(handler: () => Promise<void>): void; close(): void }` (M5-S2-T02)
   - `GroupState` in `src/client/mls.ts`: `interface GroupState { groupId: string; epoch: number; bytes: string; accounts: string[]; leaves: string[] }` (M5-S2-T03)
@@ -267,7 +269,7 @@ Expected: `4 pass`, `0 fail`; exit code 0.
 2. Create `src/client/inbox.ts`. For each event, process it, write the entry with the message in `undelivered`, then call `emit`, then send the receipt. Keep the message itself under `message/<messageId>`. If the write does not succeed, send no receipt and give the result of the write.
 3. The `messageId` is `<groupId>/<sender>/<content id>` with the sender of `GroupCrypto`. A known `messageId` gives no second message.
 4. An event whose text equals `pending.commit` is the own commit: take `pending.state`. A message of the own device needs no decryption. Send the receipt for both.
-5. For a welcome call `prepare`, then `join`, then `admit`. If `prepare` gives no success, send no receipt. The group identifier of the state must equal the one of the event.
+5. For a welcome call `prepare`, then `join`, then `admit`, write the entry, and then call `joined`. If `prepare` gives no success, send no receipt. The group identifier of the state must equal the one of the event.
 6. Give `process` a `CommitRule` that accepts only leaves of the two accounts of a conversation. For a refused commit send a `commit_invalid` frame.
 7. For an event number that is not larger than the stored number, send the receipt and do nothing else. If the sequence number jumps, set `missing` to the number of absent messages.
 8. If a message does not decrypt, call `emit` with the kind `undecryptable`, store the event number and send the receipt. After a restart, give each stored message without a delivery mark to `emit` again, and set the mark after `emit` returns.
