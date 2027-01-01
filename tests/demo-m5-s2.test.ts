@@ -1356,7 +1356,7 @@ test("M5-S2-T09: a failure of the client names no text of a message", async () =
   expect(await first.timers.sweep()).toEqual(success([]));
 }, TEST_MS);
 
-test("M5-S2-T09: a device that was registered before starts without a network", async () => {
+test("LIB-38: a device that was registered before starts without a network", async () => {
   const run = await startRun();
   const a1 = await person(run, "a1", "d1");
   const a2 = await person(run, "a2", "d2");
@@ -1714,7 +1714,7 @@ test("M5-S2-T09: nothing reaches the application after close", async () => {
   expect(a2.events).toEqual([]);
 }, TEST_MS);
 
-test("M5-S2-T09: a closed client leaves no interval, whatever it was doing", async () => {
+test("LIB-41: a closed client leaves no interval, whatever it was doing", async () => {
   const run = await startRun();
   const a1 = await person(run, "a1", "d1");
   const a2 = await person(run, "a2", "d2");

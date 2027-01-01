@@ -1115,7 +1115,7 @@ test("M5-S2-T07: a text that the gateway accepted in the old conversation is not
   expect(value(await c1.open("a2"))).toBe(next);
 });
 
-test("LIB-24: a message that the gateway accepted before the block is not given to the application", async () => {
+test("LIB-37: a message that the gateway accepted before the block is not given to the application", async () => {
   const h = await startHarness();
   running.push(h);
   const a1 = await h.client("a1", "d1");
@@ -1226,7 +1226,7 @@ test("LIB-24: an event of a blocked account that is still undelivered is dropped
   expect((await entryOf(a1, group))?.number).toBe(nextNumber(a1, a2) - 1);
 });
 
-test("M5-S2-T07: a removal alone in a group_sync is ignored", async () => {
+test("LIB-40: a removal alone in a group_sync is ignored", async () => {
   const h = await startHarness();
   running.push(h);
   const a1 = await h.client("a1", "d1");
@@ -1367,7 +1367,7 @@ test("M5-S2-T07: a replacement with another identity key waits for the person", 
   await waitFor(() => textsOf(a1.events).includes("from the second device"), "the text of the second device");
 });
 
-test("LIB-24: unblock gives an accepted contact its grant again", async () => {
+test("LIB-36: unblock gives an accepted contact its grant again", async () => {
   const h = await startHarness();
   running.push(h);
   const a1 = await h.client("a1", "d1");

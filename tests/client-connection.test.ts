@@ -794,7 +794,7 @@ test("LIB-8: a late close changes nothing", async () => {
   expect(opened).toBe(2);
 });
 
-test("LIB-7: a frame without an answer ends the session", async () => {
+test("LIB-39: a frame without an answer ends the session", async () => {
   const h = await harness();
   const { identity, tokens } = await h.device("a1", "d1");
   const sockets: FakeSocket[] = [];
