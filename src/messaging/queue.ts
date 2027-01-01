@@ -246,8 +246,12 @@ export function isPendingGroupEvent(event: PendingEvent): event is PendingGroupE
  * client device gets the one account of a group of one account. In a group of
  * two accounts the account of the member is the account of its device record,
  * and a member whose device is not a device of an account of the group is not
- * in the result. A member whose name is empty or holds the character `/` gives
- * `failure("invalid", ...)`.
+ * in the result. A chat is like a group of two accounts whatever the number
+ * of its accounts: the record of the group of a chat holds the accounts that
+ * did not leave it, and the leaf of an account that left is still a member
+ * until a commit removes it, so the account of a leaf of a chat is always the
+ * account of its device record. A member whose name is empty or holds the
+ * character `/` gives `failure("invalid", ...)`.
  */
 async function memberAccounts(records: RecordStore, record: GroupRecord, members: string[]): Promise<Outcome<Map<string, string>>> {
   for (const member of members) {
@@ -261,7 +265,7 @@ async function memberAccounts(records: RecordStore, record: GroupRecord, members
     if (member.startsWith(SERVICE_MEMBER)) {
       const named = member.slice(SERVICE_MEMBER.length);
       account = isName(named) ? named : null;
-    } else if (record.accounts.length === 1) {
+    } else if (record.accounts.length === 1 && record.kind !== "chat") {
       account = record.accounts[0] ?? null;
     } else {
       if (devices === null) {

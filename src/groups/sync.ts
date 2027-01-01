@@ -21,6 +21,14 @@
  *   belongs to a notifier now. The service of a service group is no device
  *   and is never a removal.
  *
+ * A chat is a group of the kind `chat`, whose members are the client devices
+ * of its accounts like the members of every other kind. The leaves of the
+ * accounts that left a chat are removals as well, whatever the record of the
+ * group holds, and an account that left gets no addition and no frame: the
+ * sync reads the accounts that left from the store of the chats, when it has
+ * one, and a group of the kind `chat` without the record of its chat gets no
+ * frame.
+ *
  * The 30 days without a session that the specification counts as a pending
  * removal are not built. The gateway keeps no time of the last session of a
  * device: the time at which a session was accepted lives in the memory of the
@@ -89,6 +97,7 @@
  * frame announces it, and a broken group gets no `group_sync` frame.
  */
 
+import type { ChatStore } from "../chats/chats.ts";
 import type { Handler, Router } from "../http/router.ts";
 import { logEvent } from "../logger.ts";
 import { failure, success, type Outcome } from "../result.ts";
@@ -128,6 +137,12 @@ export interface GroupSyncParts extends PendingStores {
   /** The record store, which lists the identifiers of the groups. */
   records: RecordStore;
   registry: SessionRegistry;
+  /**
+   * The store of the chats, which tells the accounts that left a chat. A sync
+   * without it reads no account that left: a chat is then a group like the
+   * groups of the other kinds.
+   */
+  chats?: ChatStore;
 }
 
 /** The runs that send the pending changes of the groups. */
@@ -143,8 +158,11 @@ export interface GroupSync {
 /** The kind of the record of a group in the record store, as `src/groups/groups.ts` writes it. */
 const GROUP_RECORD_KIND = "group";
 
-/** The kinds of groups (Table 1 of the specification of groups). */
-const GROUP_KINDS: ReadonlySet<string> = new Set(["device", "service", "conversation"]);
+/** The kinds of groups (Table 1 of the specification of groups) and the chat. */
+const GROUP_KINDS: ReadonlySet<string> = new Set(["device", "service", "conversation", "chat"]);
+
+/** The kind of the groups that have a record of a chat. */
+const CHAT_KIND = "chat";
 
 /** The kind of a device that holds key packages. */
 const CLIENT = "client";
@@ -175,9 +193,9 @@ function newReads(): PendingReads {
  * removals are the members of the group that are no client device of an
  * account of the group, in the order of the members.
  *
- * A group whose kind is not a kind of Table 1 of the specification permits no
- * device and has no addition. The function writes nothing and reads no key
- * package besides the state of a key package.
+ * A group whose kind is not a kind of Table 1 of the specification and is no
+ * chat permits no device and has no addition. The function writes nothing and
+ * reads no key package besides the state of a key package.
  *
  * `reads` keeps the lists of the accounts that were read already, so that a
  * caller that computes the changes of several groups reads each account one
@@ -255,6 +273,8 @@ export function createGroupSync(parts: GroupSyncParts): GroupSync {
         }
         const record = found.value;
         if (record.broken) continue;
+        const left = await leftAccounts(record);
+        if (left === null) continue;
         const wanted = await choose(record);
         if (wanted === null) continue;
 
@@ -263,15 +283,46 @@ export function createGroupSync(parts: GroupSyncParts): GroupSync {
           report(id, pending);
           continue;
         }
-        const additions = [...wanted.added, ...pending.value.additions];
-        const removals = pending.value.removals;
+        // An account that left a chat gets no addition and no frame, and the leaves of the accounts that left are removals (CHT-9).
+        const additions = [...wanted.added, ...pending.value.additions].filter((addition) => !left.has(addition.account));
+        const gone = await leftLeaves(record, left, reads);
+        if (!gone.ok) {
+          report(id, gone);
+          continue;
+        }
+        const removals = record.members.filter((member) => pending.value.removals.includes(member) || gone.value.has(member));
         // A frame that says nothing is not sent.
         if (additions.length === 0 && removals.length === 0) continue;
-        send(record, groupSyncFrame(record, additions, removals), wanted.sessions);
+        send(record, groupSyncFrame(record, additions, removals), wanted.sessions.filter((session) => !left.has(session.account)));
       }
     } catch (error) {
       report(null, error);
     }
+  }
+
+  /** The accounts that left a group, or `null` for a group that gets no frame. */
+  async function leftAccounts(record: GroupRecord): Promise<Set<string> | null> {
+    if (record.kind !== CHAT_KIND || parts.chats === undefined) return new Set();
+    const chat = await parts.chats.read(record.id);
+    if (!chat.ok) {
+      // A group of the kind `chat` without the record of its chat is no chat, and the failure of the store ends the run of the group.
+      if (!(chat.kind === "failure" && chat.reason === "not_found")) report(record.id, chat);
+      return null;
+    }
+    return new Set(chat.value.left);
+  }
+
+  /** The leaves of the members of a group that belong to the accounts that left it. */
+  async function leftLeaves(record: GroupRecord, left: Set<string>, reads: PendingReads): Promise<Outcome<Set<string>>> {
+    const leaves = new Set<string>();
+    for (const account of left) {
+      const devices = await devicesOf(parts, reads, account);
+      if (!devices.ok) return devices;
+      for (const device of devices.value) {
+        if (device.kind === CLIENT && record.members.includes(device.deviceId)) leaves.add(device.deviceId);
+      }
+    }
+    return success(leaves);
   }
 
   return {
@@ -341,8 +392,8 @@ export function commitInvalidHandler(groups: GroupStore): FrameHandler {
  */
 export function syncingRouter(router: Router, sync: GroupSync): Router {
   return {
-    add(method: string, path: string, handler: Handler): void {
-      router.add(method, path, SYNCED_ROUTES.has(`${method.toUpperCase()} ${path}`) ? withPendingSync(handler, sync) : handler);
+    add(method: string, path: string, handler: Handler, bodyLimitBytes?: number): void {
+      router.add(method, path, SYNCED_ROUTES.has(`${method.toUpperCase()} ${path}`) ? withPendingSync(handler, sync) : handler, bodyLimitBytes);
     },
 
     handle(request: Request): Promise<Response> {

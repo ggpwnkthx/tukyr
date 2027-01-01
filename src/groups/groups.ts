@@ -109,6 +109,8 @@ export interface GroupStore {
   create(record: GroupRecord): Promise<Outcome<void>>;
   read(id: string): Promise<Outcome<GroupRecord>>;
   save(record: GroupRecord): Promise<Outcome<void>>;
+  /** Removes the record of a group, and succeeds when there is none. */
+  remove(id: string): Promise<Outcome<void>>;
   find(key: string): Promise<Outcome<GroupRecord>>;
 }
 
@@ -153,8 +155,9 @@ const operations = new Map<string, Promise<void>>();
  *
  * `create` refuses a record that is not a group record and a group whose
  * identifier exists already. `save` replaces the record of a group that
- * exists, and it refuses a group that does not exist. `find` gives the group
- * of a key that is not broken.
+ * exists, and it refuses a group that does not exist. `remove` takes the
+ * record of a group out of the store, and it succeeds when there is no such
+ * record. `find` gives the group of a key that is not broken.
  */
 export function openGroupStore(records: RecordStore): GroupStore {
   return {
@@ -180,6 +183,11 @@ export function openGroupStore(records: RecordStore): GroupStore {
         return existing.kind === "failure" && existing.reason === "not_found" ? noGroup() : existing;
       }
       return records.write(RECORD_KIND, record.id, JSON.stringify(record));
+    },
+
+    async remove(id: string): Promise<Outcome<void>> {
+      if (id === "") return noGroup();
+      return records.remove(RECORD_KIND, id);
     },
 
     async find(key: string): Promise<Outcome<GroupRecord>> {

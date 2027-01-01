@@ -174,6 +174,7 @@ function gatedStore(groups: GroupStore): { store: GroupStore; reached: Promise<v
     create: (record: GroupRecord) => groups.create(record),
     read: (id: string) => groups.read(id),
     find: (key: string) => groups.find(key),
+    remove: (id: string) => groups.remove(id),
     async save(record: GroupRecord): Promise<Outcome<void>> {
       arrive();
       await gate;
