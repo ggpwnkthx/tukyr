@@ -57,6 +57,7 @@ test("LIB-3: no receipt goes out before the state is stored", async () => {
   await a2.start();
   await waitFor(() => textsOf(a2.events).length === 1, "the message after the restart");
   expect(textsOf(a2.events)).toEqual(["first"]);
+  await waitFor(() => a2.connection.count("receipt") >= 1, "the receipt after the restart");
   expect(a2.connection.count("receipt")).toBe(1);
   expect(framesOf(a2.connection, "receipt").map((frame) => frame.number)).toEqual([3]);
   expect(a2.raw.keys().filter(isMessageKey)).toEqual([`message/${group}/a1/m1`]);
@@ -144,6 +145,7 @@ test("LIB-16: a message that does not decrypt does not stop the next one", async
   expect(textsOf(a2.events)).toEqual(["valid"]);
   expect(a2.events[0]?.messageId).toBeNull();
   expect(a2.events[0]?.sender).toBeNull();
+  await waitFor(() => a2.connection.count("receipt") >= receipts + 2, "the receipts of the two messages");
   expect(a2.connection.count("receipt")).toBe(receipts + 2);
   const entry = await entryOf(a2, group);
   expect(entry?.number).toBe(4);

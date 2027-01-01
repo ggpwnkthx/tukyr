@@ -546,6 +546,7 @@ test("LIB-3: a welcome whose prepare fails holds back the later events of its gr
   a2.stop();
   await a2.start();
   await waitFor(() => textsOf(a2.events).includes("later"), "the message after the restart");
+  await waitFor(() => receiptsOf(a2, group) >= 2, "the receipts after the restart");
   expect(receiptsOf(a2, group)).toBe(2);
 });
 
