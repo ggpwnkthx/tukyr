@@ -70,7 +70,8 @@
  * - `send` sends a frame and gives the answer frame of the gateway: the frame
  *   with the same `request_id`, or the frame of the answer that the type of
  *   the request names (`create_group` and `group_created`, `commit` and
- *   `commit_result`, `receipt` and `receipt`). A session that closes before
+ *   `commit_result`, `receipt` and `receipt`, `chat_roles` and `chat_leave`
+ *   and `chat_updated`). A session that closes before
  *   the answer gives `unknown("The session closed before the answer.")`, and
  *   a `send` without an open session gives
  *   `unknown("The session is not open.")`. A frame of a type that the gateway
@@ -594,6 +595,8 @@ function answerIndex(requests: readonly Request[], frame: object, type: string):
       return requests.findIndex((request) => (request.type === "commit" || request.type === "commit_invalid") && sameGroup(request));
     case "receipt":
       return requests.findIndex((request) => request.type === "receipt" && sameGroup(request) && request.number === number);
+    case "chat_updated":
+      return requests.findIndex((request) => (request.type === "chat_roles" || request.type === "chat_leave") && sameGroup(request));
     case "authenticated":
       return requests.findIndex((request) => request.type === "authenticate");
     case "error":

@@ -91,8 +91,9 @@
  * value of the last event when they set the timer at the same moment.
  *
  * Nothing in this module puts the timer of the conversation into an ordinary
- * message: the application fills `content.timer` of a message that it sends
- * from `GroupEntry.timer`.
+ * message: `timerOf` gives the application the timer that a text goes out
+ * with, which is the timer of `GroupEntry` when no change of it is still in
+ * the outgoing messages of the entry.
  *
  * ## The order of the start
  *
@@ -223,6 +224,27 @@ export function readTimerBody(body: object): number | null | undefined {
   const value: unknown = (body as Record<string, unknown>).seconds;
   if (value === null) return null;
   return isTimer(value) ? value : undefined;
+}
+
+/**
+ * The timer that a text of a group goes out with.
+ *
+ * A change of the timer is a message of the kind `timer`, and the entry of
+ * the group gets the new value only with the own event of that message. The
+ * newest change that is still in the outgoing messages of the entry is
+ * therefore the timer of the group, and the timer of the entry is it only
+ * when the entry holds no such message.
+ */
+export function timerOf(entry: GroupEntry | null): number | null {
+  if (entry === null) return null;
+  for (let index = entry.outgoing.length - 1; index >= 0; index -= 1) {
+    const content = entry.outgoing[index]?.content;
+    if (content === undefined || content.kind !== TIMER) continue;
+    const seconds = readTimerBody(content.body);
+    // A body that names no timer that is valid changes nothing, like the event of that message.
+    if (seconds !== undefined) return seconds;
+  }
+  return entry.timer;
 }
 
 /**

@@ -127,6 +127,22 @@
  * of the group. A call whose additions and removals come to nothing sends no
  * commit and gives the state of the group as a success.
  *
+ * ## A chat
+ *
+ * A message of a chat goes to the chat: its frame carries the channel `chat`
+ * and the identifier of the group, and no recipient.
+ *
+ * A commit of a chat that adds a member carries no ratchet tree in its
+ * welcome, because the tree of a chat with 100 accounts can be larger than
+ * one frame. The outbox stores that tree under `chat-tree/<groupId>/<epoch>`
+ * before the frame of the commit leaves, and the chats store it at the
+ * gateway. A commit that adds nothing makes no welcome and stores no tree.
+ *
+ * Each remove proposal of a commit of a chat names the account of its leaf,
+ * which the outbox reads from the state of the group: the gateway does not
+ * know the owner of a leaf whose device was replaced. The proposals of a
+ * group of another kind are unchanged.
+ *
  * ## One attempt
  *
  * `probe(groupId)` sends one commit without proposals and gives the state
@@ -179,7 +195,7 @@ import { failure, success, unknown, type Failure, type Outcome, type Unknown } f
 import type { Connection } from "./connection.ts";
 import type { ContactBook } from "./contacts.ts";
 import { decodeContent, encodeContent, type Content } from "./content.ts";
-import { messageKey, onGroupChange, outgoingKey, type GroupBook, type GroupChange, type GroupEntry, type OutgoingMessage, type PendingCommit } from "./groups.ts";
+import { chatTreeKey, messageKey, onGroupChange, outgoingKey, type GroupBook, type GroupChange, type GroupEntry, type OutgoingMessage, type PendingCommit } from "./groups.ts";
 import type { Identity } from "./identity.ts";
 import { toBase64Url } from "./keys.ts";
 import type { GroupCrypto, GroupEngine, GroupState } from "./mls.ts";
@@ -218,6 +234,9 @@ export interface Replacement {
 
 /** The topic of every message of the library. */
 const TOPIC = "chat";
+
+/** The kind of the entry of a chat. */
+const CHAT = "chat";
 
 /** The state of a message that the outbox keeps and has no answer for. */
 const SENDING = "sending";
@@ -817,14 +836,14 @@ export function openOutbox(
       const target = state === null ? null : targetOf(entry, identity.account);
       if (state === null || target === null) return failure("group", state === null ? MESSAGES.group : MESSAGES.channel);
       // The message stays `sending`: the next connection tries it again, when the recipient has a leaf in the state.
-      if (!state.accounts.includes(target.recipient)) return failure("group", MESSAGES.recipient);
+      if (target.recipient !== null && !state.accounts.includes(target.recipient)) return failure("group", MESSAGES.recipient);
 
       const answer = await sendFrame({
         type: "publish",
         request_id: crypto.randomUUID(),
         group_id: groupId,
         epoch: message.epoch,
-        recipient: target.recipient,
+        ...(target.recipient === null ? {} : { recipient: target.recipient }),
         channel: target.channel,
         topic: TOPIC,
         message: message.message,
@@ -874,7 +893,7 @@ export function openOutbox(
     const target = targetOf(entry, identity.account);
     if (target === null) return failure("group", MESSAGES.channel);
     // Nobody could read the message: the recipient has no leaf in the state.
-    if (!state.accounts.includes(target.recipient)) return failure("group", MESSAGES.recipient);
+    if (target.recipient !== null && !state.accounts.includes(target.recipient)) return failure("group", MESSAGES.recipient);
     const encoded = encodeContent(content);
     if (!encoded.ok) return encoded;
     const checked = decodeContent(encoded.value);
@@ -914,6 +933,7 @@ export function openOutbox(
     const state = entry?.state ?? null;
     if (entry === null || state === null) return failure("group", MESSAGES.group);
     const accounts = [...new Set(held.map((item) => item.account))];
+    const chat = entry.kind === CHAT;
     let remaining = held.filter((item) => !state.leaves.includes(item.deviceId));
     if (named && remaining.length === 0 && remove.length === 0) return success({ entry, result: { kind: "none", state } });
 
@@ -922,13 +942,19 @@ export function openOutbox(
     for (;;) {
       // The leaves of `replace` go with the devices that are still in the commit: a leaf whose account gets no device stays.
       const removals = removalsOf(state, remaining, remove, replace);
-      const changed = await engine.change(state, remaining.map((item) => item.entry), removals, true);
+      const changed = await engine.change(state, remaining.map((item) => item.entry), removals, !chat, chat);
       if (changed.ok) {
+        // The tree of a welcome of a chat is stored before the frame of the commit leaves: the new member reads it
+        // from the gateway, and a stop between the two leaves the tree for the next start.
+        if (chat && changed.value.welcome !== null) {
+          const written = await store.write(chatTreeKey(state.groupId, changed.value.state.epoch), changed.value.tree);
+          if (!written.ok) return written;
+        }
         const pending: PendingCommit = {
           commit: changed.value.commit,
           state: changed.value.state,
           epoch: state.epoch,
-          proposals: proposalsOf(remaining, changed.value.welcome, removals),
+          proposals: proposalsOf(remaining, changed.value.welcome, removals, chat ? (leaf) => ownerOf(state, leaf) : null),
         };
         return success({ entry: { ...entry, pending }, result: { kind: "commit", pending } });
       }
@@ -937,7 +963,7 @@ export function openOutbox(
       // The set is refused as a whole: each key package alone tells which device is left out.
       const good: Held[] = [];
       for (const candidate of remaining) {
-        const alone = await engine.change(state, [candidate.entry], removals, true);
+        const alone = await engine.change(state, [candidate.entry], removals, !chat, chat);
         if (alone.ok) {
           good.push(candidate);
           continue;
@@ -1255,9 +1281,10 @@ export function openOutbox(
   return outbox;
 }
 
-/** The recipient and the channel of a message of a group, or `null` when the group has no recipient for this device. */
-function targetOf(entry: GroupEntry, account: string): { channel: string; recipient: string } | null {
+/** The recipient and the channel of a message of a group, or `null` when the group has no recipient for this device. A chat has no recipient. */
+function targetOf(entry: GroupEntry, account: string): { channel: string; recipient: string | null } | null {
   if (entry.kind === "device") return { channel: "device", recipient: account };
+  if (entry.kind === CHAT) return { channel: CHAT, recipient: null };
   if (entry.kind !== "conversation" && entry.kind !== "service") return null;
   // The accounts that the group was made for: they stay when a commit removed a member.
   const others = entry.accounts.filter((name) => name !== account);
@@ -1281,14 +1308,27 @@ function removalsOf(state: GroupState, remaining: Held[], remove: string[], repl
   return leaves;
 }
 
-/** The proposals of a commit: one add for each taken key package, then one remove for each leaf. */
-function proposalsOf(held: Held[], welcome: string | null, remove: string[]): object[] {
+/** The account of a leaf in a state, or `null` if the state holds no such leaf. */
+function ownerOf(state: GroupState, leaf: string): string | null {
+  const index = state.leaves.indexOf(leaf);
+  return index === -1 ? null : (state.accounts[index] ?? null);
+}
+
+/**
+ * The proposals of a commit: one add for each taken key package, then one remove for each leaf.
+ *
+ * With `owner`, each remove proposal names the account of its leaf.
+ */
+function proposalsOf(held: Held[], welcome: string | null, remove: string[], owner: ((leaf: string) => string | null) | null): object[] {
   const proposals: object[] = held.map((item) => {
     const proposal: Record<string, unknown> = { kind: "add", leaf: item.deviceId, key_package: item.id, account: item.account };
     if (welcome !== null) proposal.welcome = welcome;
     return proposal;
   });
-  for (const leaf of remove) proposals.push({ kind: "remove", leaf, key_package: null });
+  for (const leaf of remove) {
+    const account = owner === null ? null : owner(leaf);
+    proposals.push(account === null ? { kind: "remove", leaf, key_package: null } : { kind: "remove", leaf, key_package: null, account });
+  }
   return proposals;
 }
 

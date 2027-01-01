@@ -1,0 +1,358 @@
+/**
+ * The chats of the client library, end to end over the real gateway of the
+ * test process.
+ *
+ * Every test starts a gateway on a port of the loopback interface with a
+ * temporary data directory and clients that open real sessions (see
+ * `tests/fixtures/client-messages.ts`). The clock is a clock that the test
+ * moves, and no test waits for a real time.
+ *
+ * A client of these tests is a client of the fixture with its conversations
+ * and its chats. A member that reads its ratchet tree before the admin stored
+ * it at the gateway gets it 5 seconds of the clock later: a test that waits
+ * for a state moves the clock when the state is not there yet.
+ */
+
+import { afterEach, expect, test } from "bun:test";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { openChats, type Chats } from "../src/client/chats.ts";
+import { openConversations, type Conversations, type Invitations } from "../src/client/conversations.ts";
+import type { Contact } from "../src/client/contacts.ts";
+import type { ClientEvent } from "../src/client/inbox.ts";
+import { deferred, entryOf, startHarness, textOf, value, waitFor, type Client, type Harness } from "./fixtures/client-messages.ts";
+
+/** The name of a chat, which only the members of the chat may read. */
+const MARKER = "chat-name-marker";
+
+/** The chats and the conversations of each client of a test. */
+const apps = new Map<Client, { chats: Chats; conversations: Conversations & Invitations }>();
+
+/** The gateways of the tests. */
+const running: Harness[] = [];
+
+afterEach(async () => {
+  for (const app of apps.values()) {
+    app.chats.close();
+    app.conversations.close();
+  }
+  apps.clear();
+  for (const harness of running.splice(0)) await harness.stop();
+});
+
+/** Starts a gateway for a test. */
+async function start(): Promise<Harness> {
+  const harness = await startHarness();
+  running.push(harness);
+  return harness;
+}
+
+/** A client of a test: a device of an account with its conversations and its chats. */
+async function client(harness: Harness, account: string): Promise<Client> {
+  return harness.client(account, `${account}-d1`, {
+    beforeOpen: (c) => {
+      const conversations = openConversations(c.connection, c.tokens, c.identity, c.engine, c.groups, c.book, c.inbox, c.outbox, c.store);
+      const chats = openChats(c.tokens, c.book, c.inbox, c.outbox, conversations, c.store, {
+        connection: c.connection,
+        identity: c.identity,
+        engine: c.engine,
+        groups: c.groups,
+        clock: harness.clock,
+      });
+      apps.set(c, { chats, conversations });
+    },
+  });
+}
+
+/** The chats of a client of a test. */
+function chatsOf(client: Client): Chats {
+  const app = apps.get(client);
+  if (app === undefined) throw new Error("The client has no chats.");
+  return app.chats;
+}
+
+/** The conversations of a client of a test. */
+function conversationsOf(client: Client): Conversations & Invitations {
+  const app = apps.get(client);
+  if (app === undefined) throw new Error("The client has no conversations.");
+  return app.conversations;
+}
+
+/** Lets two clients know each other: each pins the identity key of the other, and each grants the other the right to write. */
+async function know(harness: Harness, first: Client, second: Client): Promise<void> {
+  value(await first.book.pin(second.account, second.identity.identityKey, "invited"));
+  value(await second.book.pin(first.account, first.identity.identityKey, "invited"));
+  for (const [who, sender] of [[first, second.account], [second, first.account]] as const) {
+    const answer = await harness.call(who, "PUT", `/v1/accounts/${who.account}/grants/${sender}`);
+    expect(answer.status).toBe(200);
+  }
+}
+
+/** Adds a member to a chat and waits until the application of the member received the message request. */
+async function add(harness: Harness, admin: Client, member: Client, chat: string): Promise<void> {
+  value(await chatsOf(admin).members.add(chat, member.account));
+  await until(harness, () => eventsOf(member, "chat_request").length === 1, `the message request of ${member.account}`);
+}
+
+/** Whether a state is there within the milliseconds that a frame takes. */
+async function probe(condition: () => boolean | Promise<boolean>, milliseconds: number): Promise<boolean> {
+  const deadline = Date.now() + milliseconds;
+  for (;;) {
+    if (await condition()) return true;
+    if (Date.now() >= deadline) return false;
+    await Bun.sleep(5);
+  }
+}
+
+/**
+ * Waits for a state.
+ *
+ * An event that the inbox keeps for a later attempt is processed again 5 seconds of the clock after its last
+ * attempt: the clock moves when the state is not there yet, and the test waits for the state and never for a time.
+ */
+async function until(harness: Harness, condition: () => boolean | Promise<boolean>, what: string): Promise<void> {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    if (await probe(condition, 1000)) return;
+    harness.clock.advance(5);
+  }
+  await waitFor(condition, what);
+}
+
+/** The events of a kind that the application of a client received. */
+function eventsOf(client: Client, kind: string): ClientEvent[] {
+  return client.events.filter((event) => event.kind === kind);
+}
+
+/** The body of the content of an event. */
+function bodyOf(event: ClientEvent): Record<string, unknown> {
+  const body: unknown = event.content?.body;
+  if (typeof body !== "object" || body === null || Array.isArray(body)) throw new Error("The event has no body.");
+  return body as Record<string, unknown>;
+}
+
+/** The texts of the events of the kind `text` that the application of a client received. */
+function textsOf(client: Client): string[] {
+  return eventsOf(client, "text").map((event) => {
+    const text = bodyOf(event).text;
+    if (typeof text !== "string") throw new Error("The event has no text.");
+    return text;
+  });
+}
+
+/** The contact of an account in the book of a client. */
+async function contactOf(client: Client, account: string): Promise<Contact | null> {
+  return value(await client.book.read(account));
+}
+
+/** The accounts that a client holds for having left a chat. */
+async function leftOf(client: Client, chat: string): Promise<string[]> {
+  const stored = value(await client.store.read(`chat/${chat}`));
+  if (stored === null) return [];
+  const parsed: unknown = JSON.parse(stored);
+  if (typeof parsed !== "object" || parsed === null || !("left" in parsed) || !Array.isArray(parsed.left)) return [];
+  return parsed.left.filter((account): account is string => typeof account === "string");
+}
+
+/** The names of the keys of the storage of a client that start with a prefix. */
+function keysOf(client: Client, prefix: string): string[] {
+  return client.raw.keys().filter((key) => key.startsWith(prefix));
+}
+
+/** The types of the frames that a client gave to `send` for a group, without the receipts of the events that it received. */
+function framesTo(client: Client, groupId: string): (string | null)[] {
+  return client.connection.frames
+    .filter((frame) => textOf(frame, "group_id") === groupId && textOf(frame, "type") !== "receipt")
+    .map((frame) => textOf(frame, "type"));
+}
+
+/** The texts of the files of the data directory of a gateway. */
+function filesOf(harness: Harness): string[] {
+  const texts: string[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else texts.push(readFileSync(path, "utf8"));
+    }
+  };
+  walk(join(harness.dir, "data"));
+  return texts;
+}
+
+/** The file of the ratchet tree of an epoch, of which a test holds one for its only chat. */
+function treeOf(harness: Harness, epoch: number): { path: string; bytes: Buffer } {
+  const dir = join(harness.dir, "data", "ratchet-tree");
+  const name = readdirSync(dir).find((entry) => entry.endsWith(`%2F${epoch}`));
+  if (name === undefined) throw new Error("The gateway holds no ratchet tree of this epoch.");
+  const path = join(dir, name);
+  return { path, bytes: Buffer.from(readFileSync(path, "utf8"), "base64url") };
+}
+
+test("CHT-19: a changed tree stops the join", async () => {
+  const harness = await start();
+  const a1 = await client(harness, "a1");
+  const a2 = await client(harness, "a2");
+  await know(harness, a1, a2);
+  const chat = value(await chatsOf(a1).create("a chat"));
+
+  // The welcome of the first member that the admin adds is the event 2 of the group. It is held until the
+  // admin stored the ratchet tree at the gateway.
+  const release = deferred();
+  a2.connection.holdEvent(2, release.promise);
+  value(await chatsOf(a1).members.add(chat, "a2"));
+  // One byte of the stored tree is changed, and the member reads it.
+  const tree = treeOf(harness, 1);
+  const changed = Buffer.from(tree.bytes);
+  changed[Math.floor(changed.length / 2)] = (changed[Math.floor(changed.length / 2)] ?? 0) ^ 1;
+  writeFileSync(tree.path, changed.toString("base64url"));
+  release.resolve();
+
+  await waitFor(() => eventsOf(a2, "chat_tree").length === 1, "the report of a tree that does not fit");
+  expect(eventsOf(a2, "chat_tree")[0]?.reason).toBe("tree");
+  expect(eventsOf(a2, "chat_request")).toEqual([]);
+  expect(await entryOf(a2, chat)).toBeNull();
+  expect(keysOf(a2, "message/")).toEqual([]);
+
+  // The event is kept for a later attempt: the tree is put back, and 5 seconds of the clock later the member joins.
+  writeFileSync(tree.path, tree.bytes.toString("base64url"));
+  harness.clock.advance(5);
+  await until(harness, () => eventsOf(a2, "chat_request").length === 1, "the message request of the member");
+  expect(eventsOf(a2, "chat_tree")).toHaveLength(1);
+  expect(await entryOf(a2, chat)).not.toBeNull();
+});
+
+test("CHT-22 CHT-23: the name reaches only the members", async () => {
+  const harness = await start();
+  const a1 = await client(harness, "a1");
+  const a2 = await client(harness, "a2");
+  const a3 = await client(harness, "a3");
+  await know(harness, a1, a2);
+  await know(harness, a1, a3);
+  const chat = value(await chatsOf(a1).create(MARKER));
+  await add(harness, a1, a2, chat);
+  await add(harness, a1, a3, chat);
+
+  // The application of the new member receives the name and the roles, in the new epoch.
+  await until(harness, () => eventsOf(a3, "chat_state").length === 1, "the state of the chat");
+  const state = eventsOf(a3, "chat_state")[0];
+  expect(state?.sender).toBe("a1");
+  expect(bodyOf(state ?? { kind: "", groupId: "", messageId: null, sender: null, content: null, missing: 0 })).toEqual({
+    groupId: chat,
+    name: MARKER,
+    admins: ["a1"],
+    postPolicy: "everyone",
+    members: ["a1", "a2", "a3"],
+    accepted: false,
+  });
+  expect(value(await a3.store.read(`chat/${chat}`))).toContain(MARKER);
+
+  // No frame of a client and no file of the gateway holds the name.
+  for (const member of [a1, a2, a3]) expect(JSON.stringify(member.connection.frames)).not.toContain(MARKER);
+  expect(filesOf(harness).filter((text) => text.includes(MARKER))).toEqual([]);
+  expect(harness.logs().join("\n")).not.toContain(MARKER);
+});
+
+test("CHT-24 CHT-25: a chat is a message request", async () => {
+  const harness = await start();
+  const a1 = await client(harness, "a1");
+  const a2 = await client(harness, "a2");
+  await know(harness, a1, a2);
+  const chat = value(await chatsOf(a1).create("a request"));
+  await add(harness, a1, a2, chat);
+
+  expect(eventsOf(a2, "chat_request").map((event) => [event.groupId, event.sender])).toEqual([[chat, "a1"]]);
+
+  // The messages of the chat wait for the decision.
+  value(await chatsOf(a1).send(chat, "before the decision"));
+  await until(harness, () => keysOf(a2, `message/${chat}/`).length === 2, "the stored messages of the chat");
+  expect(textsOf(a2)).toEqual([]);
+
+  value(await chatsOf(a2).members.decide(chat, false));
+  expect(a2.connection.countSent("chat_leave")).toBe(1);
+  expect(keysOf(a2, `message/${chat}/`)).toEqual([]);
+  expect(keysOf(a2, `group/${chat}`)).toEqual([]);
+  expect(keysOf(a2, `chat/${chat}`)).toEqual([]);
+  expect(await entryOf(a2, chat)).toBeNull();
+});
+
+test("CHT-26: an admin introduces a member", async () => {
+  const harness = await start();
+  const a1 = await client(harness, "a1");
+  const a2 = await client(harness, "a2");
+  const a3 = await client(harness, "a3");
+  const a4 = await client(harness, "a4");
+  await know(harness, a1, a2);
+  await know(harness, a1, a3);
+  const chat = value(await chatsOf(a1).create("a chat"));
+  await add(harness, a1, a2, chat);
+  await add(harness, a1, a3, chat);
+
+  // The admin a1, whom a2 knows, added a3: a2 holds a3 as introduced, and a3 holds a2 as introduced.
+  await until(harness, async () => (await contactOf(a2, "a3")) !== null, "the contact of the new member");
+  expect((await contactOf(a2, "a3"))?.state).toBe("introduced");
+  expect((await contactOf(a3, "a2"))?.state).toBe("introduced");
+
+  // The account a4, which a2 does not know, adds a2 to a chat of its own: a2 refuses the commit.
+  value(await a4.book.pin("a2", a2.identity.identityKey, "invited"));
+  const granted = await harness.call(a2, "PUT", `/v1/accounts/a2/grants/a4`);
+  expect(granted.status).toBe(200);
+  const other = value(await chatsOf(a4).create("another chat"));
+  expect((await chatsOf(a4).members.add(other, "a2")).ok).toBe(true);
+
+  await until(harness, () => eventsOf(a2, "chat_broken").length === 1, "the report of the refused commit");
+  expect(eventsOf(a2, "chat_broken").map((event) => [event.groupId, event.reason])).toEqual([[other, "unknown_member"]]);
+  expect(await entryOf(a2, other)).toBeNull();
+  expect(keysOf(a2, `message/${other}/`)).toEqual([]);
+  expect(await contactOf(a2, "a4")).toBeNull();
+});
+
+test("CHT-27: a pending removal comes before the message", async () => {
+  const harness = await start();
+  const a1 = await client(harness, "a1");
+  const a2 = await client(harness, "a2");
+  const a3 = await client(harness, "a3");
+  await know(harness, a1, a2);
+  await know(harness, a1, a3);
+  const chat = value(await chatsOf(a1).create("a chat"));
+  await add(harness, a1, a2, chat);
+  await add(harness, a1, a3, chat);
+  value(await chatsOf(a2).members.decide(chat, true));
+  value(await chatsOf(a3).members.decide(chat, true));
+
+  // a3 leaves the chat: its leaf is a pending removal for the members that stay.
+  value(await chatsOf(a3).members.decide(chat, false));
+  await until(harness, async () => (await leftOf(a2, chat)).includes("a3"), "the pending removal of the account that left");
+
+  value(await chatsOf(a2).send(chat, "after the leave"));
+  expect(framesTo(a2, chat)).toEqual(["commit", "publish"]);
+  await until(harness, () => textsOf(a1).length === 1, "the text of the member that stayed");
+  expect(textsOf(a1)).toEqual(["after the leave"]);
+  // The account that left holds no message of the chat.
+  expect(keysOf(a3, `message/${chat}/`)).toEqual([]);
+});
+
+test("LIB-25: a blocked account is silent in a chat", async () => {
+  const harness = await start();
+  const a1 = await client(harness, "a1");
+  const a2 = await client(harness, "a2");
+  const a3 = await client(harness, "a3");
+  await know(harness, a1, a2);
+  await know(harness, a1, a3);
+  const chat = value(await chatsOf(a1).create("a chat"));
+  await add(harness, a1, a2, chat);
+  await add(harness, a1, a3, chat);
+  value(await chatsOf(a2).members.decide(chat, true));
+  value(await chatsOf(a3).members.decide(chat, true));
+
+  value(await conversationsOf(a1).block("a2"));
+  const receipts = a1.connection.count("receipt");
+  value(await chatsOf(a2).send(chat, "from the blocked account"));
+
+  // The third account receives the message, and the application of the account that blocked receives nothing.
+  await until(harness, () => textsOf(a3).length === 1, "the text of the third account");
+  expect(textsOf(a3)).toEqual(["from the blocked account"]);
+  expect(textsOf(a1)).toEqual([]);
+  // The frames of the account that blocked are the frames of a message that it received: the receipt, and no report.
+  await until(harness, () => a1.connection.count("receipt") > receipts, "the receipt of the message");
+  expect(framesTo(a1, chat)).not.toContain("commit_invalid");
+});

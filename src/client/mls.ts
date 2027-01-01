@@ -81,7 +81,29 @@
  *   its place before the commit or a leaf that the authentication service
  *   accepted during the commit.
  *
- * ## The failures
+ * ## The welcome of a chat
+
+A commit of a chat carries no ratchet tree in its welcome: the tree of a chat
+with 100 accounts can be larger than one frame, and the new member reads it
+from the gateway. The welcome of a chat is marked with an extension of its
+group info, which is signed by the committer and encrypted for the new member,
+so the gateway can neither add nor remove that mark. `readWelcome` tells
+whether a welcome is marked and names the epoch of its group.
+
+`joinChat` joins a marked welcome with the tree beside it. The package checks
+the tree against the hash of the welcome; a tree that does not fit gives the
+failure `tree`. The leaves are read before the contact book knows them: the
+account whose commit made the welcome is the account of the leaf that signed
+the group info, and it must be a contact whose key is the pinned key. Every
+other account that is no contact is given to `introduce`, which pins its key
+as `introduced`, and each leaf is checked against the contact book after that.
+
+`process` takes the same step for a commit: a leaf that a commit adds and
+whose account is no contact is given to `introduce` after the rule allowed
+the commit. The leaf of the committer is always checked against the contact
+book, so a commit of an account that is no contact is refused.
+
+## The failures
  *
  * Besides the failures of `checkMember` (`certificate`, `leaf_key`,
  * `unknown_member`, `changed_key`) and of the storage, the module gives these
@@ -91,6 +113,7 @@
  * | --- | --- |
  * | `other_account` | The certificate of a taken key package names another account than the requested one. |
  * | `commit_refused` | `CommitRule` gave `false`, the commit does not come from a member leaf, it holds a proposal that the library does not make, or the package does not apply it. |
+ * | `tree` | The ratchet tree beside a welcome is no tree of that welcome. |
  * | `decrypt` | A payload does not decrypt, is no message of the group, or holds no text. |
  * | `key_package` | An entry of `add` is no JSON with an `account` and an `mls` member that holds a key package in its one form, or the lifetime of that key package does not hold. |
  * | `proposal` | The payload is a proposal outside a commit. |
@@ -132,6 +155,7 @@ import {
   keyPackageDecoder,
   keyPackageEncoder,
   leafNodeSources,
+  makeCustomExtension,
   makeKeyPackageRef,
   mlsMessageDecoder,
   mlsMessageEncoder,
@@ -226,14 +250,35 @@ export interface GroupEngine {
    * `account` and its member `mls`. Each entry of `remove` is the device
    * identifier of a leaf of the group. The `tree` is the ratchet tree of the
    * new state; with `treeInWelcome` the welcome holds it too, and `join` then
-   * gets `null` for the tree.
+   * gets `null` for the tree. With `chat` the welcome is marked as the welcome
+   * of a chat, which `readWelcome` reads.
    */
   change(
     state: GroupState,
     add: string[],
     remove: string[],
     treeInWelcome: boolean,
+    chat?: boolean,
   ): Promise<Outcome<{ state: GroupState; commit: string; welcome: string | null; tree: string }>>;
+}
+
+/** A member that a welcome or a commit brings into a group and that the contact book does not know yet. */
+export interface NewMember {
+  /** The account of the certificate of its leaf. */
+  account: string;
+  /** The identity key of the certificate of its leaf. */
+  identityKey: string;
+}
+
+/** The step that pins the identity keys of the members that a welcome or a commit brings into a group. */
+export type Introducer = (members: NewMember[]) => Promise<Outcome<void>>;
+
+/** What a welcome tells about its group. */
+export interface WelcomeRead {
+  /** Whether the commit that made the welcome marks its group as a chat. */
+  chat: boolean;
+  /** The epoch of the group after that commit. */
+  epoch: number;
 }
 
 /** The part of the engine that joins a group and exchanges messages in it. */
@@ -243,6 +288,14 @@ export interface GroupCrypto {
    * device. The key package stays stored until `joined`.
    */
   join(welcome: string, tree: string | null): Promise<Outcome<GroupState>>;
+  /** Reads whether a welcome is the welcome of a chat and the epoch of its group. */
+  readWelcome(welcome: string): Promise<Outcome<WelcomeRead>>;
+  /**
+   * Joins the welcome of a chat with the ratchet tree beside it, and names the account whose commit made the welcome.
+   *
+   * The key package stays stored until `joined`.
+   */
+  joinChat(welcome: string, tree: string, introduce: Introducer): Promise<Outcome<{ state: GroupState; committer: string }>>;
   /**
    * Removes the stored key package that a welcome names, after the caller
    * stored the state that `join` gave for that welcome.
@@ -253,8 +306,12 @@ export interface GroupCrypto {
   joined(welcome: string): Promise<Outcome<void>>;
   /** Encrypts a text and gives the advanced state, which the caller stores before it sends the message. */
   encrypt(state: GroupState, content: string): Promise<Outcome<{ state: GroupState; message: string }>>;
-  /** Processes one payload of the group: an application message or a commit. */
-  process(state: GroupState, payload: string, rule: CommitRule): Promise<Outcome<Processed>>;
+  /**
+   * Processes one payload of the group: an application message or a commit.
+   *
+   * With `introduce`, a leaf that a commit adds and whose account is no contact is given to that step after the rule allowed the commit.
+   */
+  process(state: GroupState, payload: string, rule: CommitRule, introduce?: Introducer): Promise<Outcome<Processed>>;
 }
 
 /** The name of the cipher suite 1 of RFC 9420, which is the suite of the gateway. */
@@ -306,8 +363,12 @@ const CAPABILITIES = {
   credentials: [defaultCredentialTypes.basic],
 };
 
+/** The type of the extension of a group info that marks the welcome of a chat. It is no type of RFC 9420. */
+const CHAT_EXTENSION = 0x7c4a;
+
 const MESSAGES = {
   other_account: "The key package belongs to another account.",
+  tree: "The ratchet tree does not fit the welcome message.",
   commit_refused: "The commit breaks a rule of the group.",
   decrypt: "The message does not decrypt.",
   key_package: "The key package has no protocol part.",
@@ -409,8 +470,8 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
   }
 
   /** The check of the members of one operation, which the package calls through the context of the operation. */
-  function memberCheck(current: Ready): MemberCheck {
-    return new MemberCheck(identity, book, current.own);
+  function memberCheck(current: Ready, mode: CheckMode = "strict"): MemberCheck {
+    return new MemberCheck(identity, book, current.own, mode);
   }
 
   function contextOf(current: Ready, check: MemberCheck): MlsContext {
@@ -502,6 +563,7 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
     add: string[],
     remove: string[],
     treeInWelcome: boolean,
+    chat = false,
   ): Promise<Outcome<{ state: GroupState; commit: string; welcome: string | null; tree: string }>> {
     const current = await ready();
     if (!current.ok) return current;
@@ -543,6 +605,7 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
         state: client,
         extraProposals: proposals,
         ratchetTreeExtension: treeInWelcome,
+        groupInfoExtensions: chat ? [makeCustomExtension({ extensionType: CHAT_EXTENSION, extensionData: new Uint8Array(0) })] : [],
       });
     } catch (error) {
       // The service of this module refuses a credential, and the package
@@ -568,7 +631,7 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
     const current = await ready();
     if (!current.ok) return current;
     const { cipherSuite } = current.value;
-    const message = readWelcome(welcome);
+    const message = welcomeOf(welcome);
     if (!message.ok) return message;
     let ratchetTree: RatchetTree | undefined;
     if (tree !== null) {
@@ -602,10 +665,87 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
     return refused("decrypt");
   }
 
+  async function readWelcome(welcome: string): Promise<Outcome<WelcomeRead>> {
+    const current = await ready();
+    if (!current.ok) return current;
+    const message = welcomeOf(welcome);
+    if (!message.ok) return message;
+    const records = await keyPackagesOf(message.value, current.value.cipherSuite.hash);
+    if (!records.ok) return records;
+    for (const { record } of records.value) {
+      const info = await groupInfoOf(message.value, record, current.value.cipherSuite);
+      if (info !== null) return success({ chat: info.chat, epoch: info.epoch });
+    }
+    return refused("decrypt");
+  }
+
+  async function joinChat(
+    welcome: string,
+    tree: string,
+    introduce: Introducer,
+  ): Promise<Outcome<{ state: GroupState; committer: string }>> {
+    const current = await ready();
+    if (!current.ok) return current;
+    const { cipherSuite } = current.value;
+    const message = welcomeOf(welcome);
+    if (!message.ok) return message;
+    const read = decodeTree(tree);
+    if (read === null) return refused("tree");
+    const records = await keyPackagesOf(message.value, cipherSuite.hash);
+    if (!records.ok) return records;
+    for (const { record } of records.value) {
+      // The package checks the tree against the welcome and the signature of the group info, and the leaves are read
+      // without the contact book: a leaf that enters the group is a leaf whose certificate is valid.
+      const check = memberCheck(current.value, "discover");
+      let client: ClientState;
+      try {
+        client = await joinGroup({
+          context: contextOf(current.value, check),
+          welcome: message.value.welcome,
+          keyPackage: record.keyPackage,
+          privateKeys: record.privateKeys,
+          ratchetTree: read,
+        });
+      } catch {
+        // A leaf whose certificate is not valid is a failure of a member. Anything else is a tree that does not fit the welcome.
+        return check.failure ?? refused("tree");
+      }
+      const groupId = groupIdText(client.groupContext.groupId);
+      if (groupId === null) return refused("state");
+
+      const info = await groupInfoOf(message.value, record, cipherSuite);
+      if (info === null || !info.chat) return refused("decrypt");
+      const node = client.ratchetTree[info.signer * 2];
+      if (node === undefined || node.nodeType !== nodeTypes.leaf) return refused("decrypt");
+      // The package checked the signature of the group info with the key of this leaf, and the library checks it again.
+      if (!(await signedBy(info, node.leaf.signaturePublicKey, cipherSuite))) return refused("decrypt");
+      const committer = check.accepted(node.leaf);
+      if (committer === null) return refused("certificate");
+      const checked = await checkMember(book, committer.certificate, committer.signatureKey);
+      if (!checked.ok) return checked;
+
+      const members = await newMembers(check.unchecked.filter((leaf) => leaf.account !== identity.account && leaf.account !== committer.account));
+      if (!members.ok) return members;
+      if (members.value.length > 0) {
+        const pinned = await introduce(members.value);
+        if (!pinned.ok) return pinned;
+      }
+      for (const leaf of check.unchecked) {
+        if (leaf.account === identity.account) continue;
+        const contact = await checkMember(book, leaf.certificate, leaf.signatureKey);
+        if (!contact.ok) return contact;
+      }
+      const sealed = await sealState(client, groupId);
+      if (!sealed.ok) return sealed;
+      return success({ state: sealed.value, committer: committer.account });
+    }
+    return refused("decrypt");
+  }
+
   async function joined(welcome: string): Promise<Outcome<void>> {
     const current = await ready();
     if (!current.ok) return current;
-    const message = readWelcome(welcome);
+    const message = welcomeOf(welcome);
     // A welcome that no stored key package answers leaves nothing to remove.
     if (!message.ok) return success(undefined);
     const records = await keyPackagesOf(message.value, current.value.cipherSuite.hash);
@@ -663,7 +803,7 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
     return success({ state: sealed.value, message: toBase64Url(encode(mlsMessageEncoder, made.message)) });
   }
 
-  async function process(state: GroupState, payload: string, rule: CommitRule): Promise<Outcome<Processed>> {
+  async function process(state: GroupState, payload: string, rule: CommitRule, introduce?: Introducer): Promise<Outcome<Processed>> {
     // A payload that is no message is refused before the state is read.
     const message = readPayload(payload);
     if (!message.ok) return message;
@@ -682,7 +822,7 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
       }
     }
 
-    const check = memberCheck(current.value);
+    const check = memberCheck(current.value, introduce === undefined ? "strict" : "tolerate");
     let decision: Failure | null = null;
     let committer: string | null = null;
     const callback: IncomingMessageCallback = (incoming) => {
@@ -741,6 +881,19 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
 
     if (result.actionTaken === "reject") return decision ?? refused("commit_refused");
     for (const key of result.consumed) zeroOutUint8Array(key);
+    // A leaf that the commit adds and whose account is no contact is pinned after the rule allowed the commit.
+    if (introduce !== undefined && check.unchecked.length > 0) {
+      const members = await newMembers(check.unchecked);
+      if (!members.ok) return members;
+      if (members.value.length > 0) {
+        const pinned = await introduce(members.value);
+        if (!pinned.ok) return pinned;
+      }
+      for (const leaf of check.unchecked) {
+        const contact = await checkMember(book, leaf.certificate, leaf.signatureKey);
+        if (!contact.ok) return contact;
+      }
+    }
     // Each leaf of the new tree is a leaf that stood there before the commit or a leaf that the service accepted.
     const next = await membersOf(result.newState);
     if (!next.ok || !carries(client.ratchetTree, next.value, check)) return refused("commit_refused");
@@ -749,7 +902,7 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
     return success({ state: sealed.value, content: null, sender: committer ?? "" });
   }
 
-  return { keyPackage, create, change, join, joined, encrypt, process };
+  return { keyPackage, create, change, join, readWelcome, joinChat, joined, encrypt, process };
 }
 
 /**
@@ -761,19 +914,26 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
  * first failure and the leaves that it accepted, so that the operation can
  * tell why the package refused a message and which accounts a commit adds.
  */
+/** How the check of the members of one operation treats an account that the contact book does not know. */
+type CheckMode = "strict" | "discover" | "tolerate";
+
 class MemberCheck implements AuthenticationService {
   readonly batchSize = BATCH_SIZE;
   /** The first failure that the check of a credential gave, or `null`. */
   failure: Failure | Unknown | null = null;
+  /** The leaves of other accounts that entered the group without the check of the contact book. */
+  readonly unchecked: Leaf[] = [];
   private readonly leaves = new Map<string, Leaf>();
   private readonly identity: Identity;
   private readonly book: ContactBook;
   private readonly own: OwnKeys;
+  private readonly mode: CheckMode;
 
-  constructor(identity: Identity, book: ContactBook, own: OwnKeys) {
+  constructor(identity: Identity, book: ContactBook, own: OwnKeys, mode: CheckMode) {
     this.identity = identity;
     this.book = book;
     this.own = own;
+    this.mode = mode;
   }
 
   async validateCredentialBatch(batches: CredentialBatchItem[][]): Promise<AuthenticationResult> {
@@ -799,19 +959,35 @@ class MemberCheck implements AuthenticationService {
       if (!before.ok) return refused("certificate");
       // A leaf keeps its account: no device takes the certificate of another account.
       if (before.value.account !== leaf.value.account) return refused("certificate");
+      // The leaf of a member that is in the group already is always checked against the contact book.
+      return this.accept(leaf.value, false);
     }
-    return this.accept(leaf.value);
+    return this.accept(leaf.value, this.mode === "tolerate");
   }
 
-  /** Accepts a leaf for its account: the own device by its own certificate, another account by the contact book. */
-  async accept(leaf: Leaf): Promise<Outcome<Leaf>> {
+  /**
+   * Accepts a leaf for its account: the own device by its own certificate, another account by the contact book.
+   *
+   * With `tolerate`, an account that is no contact is accepted for the moment and kept in `unchecked`.
+   */
+  async accept(leaf: Leaf, tolerate = this.mode !== "strict"): Promise<Outcome<Leaf>> {
     if (leaf.account === this.identity.account) {
       if (leaf.certificate !== this.identity.certificate) return refused("certificate");
       if (leaf.signatureKey !== this.own.signatureKey) return refused("leaf_key");
       return success(leaf);
     }
+    if (this.mode === "discover") {
+      this.unchecked.push(leaf);
+      return success(leaf);
+    }
     const contact = await checkMember(this.book, leaf.certificate, leaf.signatureKey);
-    if (!contact.ok) return contact;
+    if (!contact.ok) {
+      if (tolerate && contact.kind === "failure" && contact.reason === "unknown_member") {
+        this.unchecked.push(leaf);
+        return success(leaf);
+      }
+      return contact;
+    }
     return success(leaf);
   }
 
@@ -928,6 +1104,184 @@ function sameLeaf(first: LeafNode, second: LeafNode): boolean {
     sameBytes(first.signaturePublicKey, second.signaturePublicKey) &&
     sameBytes(first.hpkePublicKey, second.hpkePublicKey)
   );
+}
+
+/** The accounts of the leaves that the contact book does not know, each one time, with the identity key of its certificate. */
+async function newMembers(leaves: readonly Leaf[]): Promise<Outcome<NewMember[]>> {
+  const members: NewMember[] = [];
+  for (const leaf of leaves) {
+    if (members.some((member) => member.account === leaf.account)) continue;
+    const certificate = await readCertificate(leaf.certificate);
+    if (!certificate.ok) return certificate;
+    members.push({ account: leaf.account, identityKey: certificate.value.identityKey });
+  }
+  return success(members);
+}
+
+/** The group info of a welcome, as far as the library reads it. */
+interface GroupInfoRead {
+  /** The index of the leaf of the member whose commit made the welcome. */
+  signer: number;
+  /** The epoch of the group after that commit. */
+  epoch: number;
+  /** Whether the group info is marked as the group info of a chat. */
+  chat: boolean;
+  /** The bytes that the signature of the group info covers. */
+  signed: Uint8Array;
+  /** The signature of the group info. */
+  signature: Uint8Array;
+}
+
+/** A reader of the bytes of a structure of RFC 9420, which gives `null` for bytes that are not there. */
+class Reader {
+  private offset = 0;
+
+  constructor(private readonly bytes: Uint8Array) {}
+
+  /** The next `size` bytes. */
+  take(size: number): Uint8Array | null {
+    if (size < 0 || this.offset + size > this.bytes.length) return null;
+    const part = this.bytes.subarray(this.offset, this.offset + size);
+    this.offset += size;
+    return part;
+  }
+
+  /** The next byte. */
+  byte(): number | null {
+    const part = this.take(1);
+    return part === null ? null : (part[0] ?? null);
+  }
+
+  /** The next whole number of 2, 4 or 8 bytes. */
+  whole(size: 2 | 4 | 8): number | null {
+    const part = this.take(size);
+    if (part === null) return null;
+    let value = 0;
+    for (const byte of part) value = value * 256 + byte;
+    return value;
+  }
+
+  /** The next vector, whose length is a number of bytes. */
+  data(): Uint8Array | null {
+    const first = this.byte();
+    if (first === null) return null;
+    const prefix = first >> 6;
+    const size = prefix === 0 ? 1 : prefix === 1 ? 2 : prefix === 2 ? 4 : 0;
+    if (size === 0) return null;
+    const rest = this.take(size - 1);
+    if (rest === null) return null;
+    let length = first & 0x3f;
+    for (const byte of rest) length = length * 256 + byte;
+    return this.take(length);
+  }
+}
+
+/** The bytes of the length of a vector. */
+function lengthField(length: number): Uint8Array {
+  if (length < 64) return new Uint8Array([length]);
+  if (length < 16384) return new Uint8Array([0x40 | (length >> 8), length & 0xff]);
+  return new Uint8Array([0x80 | (length >> 24), (length >> 16) & 0xff, (length >> 8) & 0xff, length & 0xff]);
+}
+
+/** The bytes of a vector that holds the bytes of `content`. */
+function vector(content: Uint8Array): Uint8Array {
+  const field = lengthField(content.length);
+  const bytes = new Uint8Array(field.length + content.length);
+  bytes.set(field);
+  bytes.set(content, field.length);
+  return bytes;
+}
+
+/** The bytes of a vector that holds the bytes of `first` and of `second`. */
+function joined(first: Uint8Array, second: Uint8Array): Uint8Array {
+  const bytes = new Uint8Array(first.length + second.length);
+  bytes.set(first);
+  bytes.set(second, first.length);
+  return bytes;
+}
+
+/** The bytes of a label of RFC 9420: the text `MLS 1.0 `, the label, and a context. */
+function labelled(label: string, context: Uint8Array): Uint8Array {
+  return joined(vector(encoder.encode(`MLS 1.0 ${label}`)), vector(context));
+}
+
+/** The secret of a label of RFC 9420. */
+function expandWithLabel(secret: Uint8Array, label: string, length: number, kdf: CiphersuiteImpl["kdf"]): Promise<Uint8Array> {
+  const size = new Uint8Array([(length >> 8) & 0xff, length & 0xff]);
+  return kdf.expand(secret, joined(joined(size, vector(encoder.encode(`MLS 1.0 ${label}`))), vector(new Uint8Array(0))), length);
+}
+
+/** The joiner secret of the group secrets of a welcome, or `null` if the library does not make such secrets. */
+function joinerSecretOf(bytes: Uint8Array): Uint8Array | null {
+  const reader = new Reader(bytes);
+  const joinerSecret = reader.data();
+  if (joinerSecret === null) return null;
+  const path = reader.byte();
+  if (path === null || (path !== 0 && path !== 1)) return null;
+  if (path === 1 && reader.data() === null) return null;
+  // The library makes no preshared key: the list of them is there, and it is empty.
+  const psks = reader.data();
+  return psks !== null && psks.length === 0 ? joinerSecret : null;
+}
+
+/** The group info of the bytes of a group info, or `null` if the bytes are no group info. */
+function readGroupInfo(bytes: Uint8Array): GroupInfoRead | null {
+  const reader = new Reader(bytes);
+  // The version and the cipher suite of the group context, and its identifier.
+  if (reader.whole(2) === null || reader.whole(2) === null || reader.data() === null) return null;
+  const epoch = reader.whole(8);
+  if (epoch === null) return null;
+  // The tree hash, the confirmed transcript hash and the extensions of the group context.
+  if (reader.data() === null || reader.data() === null || reader.data() === null) return null;
+  const listed = reader.data();
+  if (listed === null) return null;
+  let chat = false;
+  const extensions = new Reader(listed);
+  for (;;) {
+    const type = extensions.whole(2);
+    if (type === null) break;
+    if (extensions.data() === null) return null;
+    if (type === CHAT_EXTENSION) chat = true;
+  }
+  // The confirmation tag.
+  if (reader.data() === null) return null;
+  const signer = reader.whole(4);
+  if (signer === null) return null;
+  const signature = reader.data();
+  if (signature === null) return null;
+  const field = lengthField(signature.length).length;
+  return { signer, epoch, chat, signature, signed: bytes.subarray(0, bytes.length - field - signature.length) };
+}
+
+/**
+ * Reads the group info of a welcome for one of the stored key packages of the device.
+ *
+ * The group secrets are opened with the private key of the key package, and the group info with the welcome key
+ * that they give. `null` means that the welcome is not for this key package or that its bytes are no group info.
+ */
+async function groupInfoOf(welcome: MlsWelcomeMessage, record: StoredKeyPackage, suite: CiphersuiteImpl): Promise<GroupInfoRead | null> {
+  const reference = await makeKeyPackageRef(record.keyPackage, suite.hash);
+  const secret = welcome.welcome.secrets.find((item) => sameBytes(item.newMember, reference));
+  if (secret === undefined) return null;
+  try {
+    const key = await suite.hpke.importPrivateKey(record.privateKeys.initPrivateKey);
+    const { kemOutput, ciphertext } = secret.encryptedGroupSecrets;
+    const secrets = await suite.hpke.open(key, kemOutput, ciphertext, labelled("Welcome", welcome.welcome.encryptedGroupInfo), new Uint8Array());
+    const joinerSecret = joinerSecretOf(secrets);
+    if (joinerSecret === null) return null;
+    const extracted = await suite.kdf.extract(joinerSecret, new Uint8Array(suite.kdf.size));
+    const welcomeSecret = await expandWithLabel(extracted, "welcome", suite.kdf.size, suite.kdf);
+    const contentKey = await expandWithLabel(welcomeSecret, "key", suite.hpke.keyLength, suite.kdf);
+    const nonce = await expandWithLabel(welcomeSecret, "nonce", suite.hpke.nonceLength, suite.kdf);
+    return readGroupInfo(await suite.hpke.decryptAead(contentKey, nonce, undefined, welcome.welcome.encryptedGroupInfo));
+  } catch {
+    return null;
+  }
+}
+
+/** Whether the signature of a group info is the signature of its leaf. */
+function signedBy(info: GroupInfoRead, publicKey: Uint8Array, suite: CiphersuiteImpl): Promise<boolean> {
+  return suite.signature.verify(publicKey, labelled("GroupInfoTBS", info.signed), info.signature);
 }
 
 /**
@@ -1226,7 +1580,7 @@ function readStored(text: string): StoredKeyPackage | null {
 }
 
 /** Reads a welcome, which is the base64url text of a welcome message of the protocol. */
-function readWelcome(text: string): Outcome<MlsWelcomeMessage> {
+function welcomeOf(text: string): Outcome<MlsWelcomeMessage> {
   const message = readMessage(text);
   if (message === undefined || message.wireformat !== wireformats.mls_welcome) return refused("decrypt");
   return success(message);
