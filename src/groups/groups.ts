@@ -15,7 +15,10 @@
  * place, so the key of the device group of the account `a1` is `device/a1/`,
  * the key of the conversation group of `a1` and `a2` is `conversation/a1/a2/`
  * and the key of the service group of `a1` and the service `p1` is
- * `service/a1/p1`. No part of a key holds the character `/`.
+ * `service/a1/p1`. The key of a chat is the word `chat`, the character `/`
+ * and the identifier of the group, so two chats never share a key and the
+ * same accounts can share more than one chat (CHT-3). No part of a key holds
+ * the character `/`.
  *
  * The store keeps no index of the keys: `find` reads every group of the store
  * at each call and gives the group of the key that is not broken. A group that
@@ -29,8 +32,8 @@
  *
  * | Key | Value |
  * | --- | --- |
- * | `kind` | `device`, `service` or `conversation`. |
- * | `accounts` | The accounts of the group: one account, or two for a conversation. |
+ * | `kind` | `device`, `service`, `conversation` or `chat`. |
+ * | `accounts` | The accounts of the group: one account, or two for a conversation. A chat starts with the account of its creator. |
  * | `service` | The service of a service group, and `null` for every other kind. |
  * | `group_id` | The base64url of the 32 bytes of the group identifier. |
  *
@@ -40,7 +43,7 @@
  *
  * | Check | Failure |
  * | --- | --- |
- * | the kind is not `device`, `service` or `conversation` | `bad_request` |
+ * | the kind is not `device`, `service`, `conversation` or `chat` | `bad_request` |
  * | the group identifier is not 32 bytes | `bad_request` |
  * | the accounts or the service do not fit the kind | `bad_request` |
  * | the kind does not permit the creator | `forbidden` |
@@ -59,6 +62,21 @@
  * and `epoch`, and the record of the group holds the creator as its only
  * member at the epoch 0.
  *
+ * ## The chat
+ *
+ * A chat is a group of the kind `chat` without a service, whose only account
+ * is the account of its creator. It has a second record, the record of the
+ * chat in `src/chats/chats.ts`, which holds the accounts, the admins, the post
+ * policy, the accounts that left and the epochs of the chat. The record of
+ * the chat is written before the record of the group. If the record of the
+ * group is not written, the record of the chat is removed and the answer is
+ * the failure of the write of the group. A stop between the two writes leaves
+ * the record of a chat whose group does not exist: nothing reads the record
+ * of a chat whose group record is missing or has another kind.
+ *
+ * The record of the group of a chat holds the accounts of the chat, so the
+ * members of the group and their accounts are found as in every other group.
+ *
  * ## The turn of a group
  *
  * `withGroupLock` runs the operations of one group that read its record and
@@ -70,8 +88,10 @@
  * broken while the commit ran.
  */
 
+import type { ChatRecord, ChatStore } from "../chats/chats.ts";
 import type { PublishPolicy } from "../config.ts";
-import { failure, success, type Failure, type Outcome } from "../result.ts";
+import { logEvent } from "../logger.ts";
+import { failure, success, type Failure, type Outcome, type Unknown } from "../result.ts";
 import type { Session } from "../session/handshake.ts";
 import type { RecordStore } from "../store/records.ts";
 
@@ -95,8 +115,14 @@ export interface GroupStore {
 /** The kind of the record of a group in the record store. */
 const RECORD_KIND = "group";
 
-/** The kinds of groups (Table 1 of the specification of groups). */
-const KINDS: ReadonlySet<string> = new Set(["device", "service", "conversation"]);
+/** The kinds of groups (Table 1 of the specification of groups) and the chat. */
+const KINDS: ReadonlySet<string> = new Set(["device", "service", "conversation", "chat"]);
+
+/** The kind of the groups that have a record of a chat. */
+const CHAT_KIND = "chat";
+
+/** The post policy of a new chat: every account of the chat may send messages. */
+const FIRST_POST_POLICY = "everyone";
 
 /** The bytes of the identifier of a group, which the creator chooses. */
 const GROUP_ID_BYTES = 32;
@@ -183,6 +209,9 @@ export function openGroupStore(records: RecordStore): GroupStore {
  * An accepted frame gives the `group_created` frame of the new group, whose
  * epoch is 0 and whose only member is the creator.
  *
+ * A chat is created only when `chats` is given: a handler without the store
+ * of the chats knows three kinds.
+ *
  * The creations of the groups of one key run one after the other: the second
  * creation of a key reads the store after the first one wrote its record. Two
  * frames that arrive at the same moment cannot both create a group of one key.
@@ -192,10 +221,11 @@ export function createGroup(
   policy: PublishPolicy,
   session: Session,
   frame: object,
+  chats?: ChatStore,
 ): Promise<Outcome<object>> {
-  const wanted = wantedGroup(policy, session, frame);
+  const wanted = wantedGroup(policy, session, frame, chats);
   if (!wanted.ok) return Promise.resolve(wanted);
-  return serialized(creations, wanted.value.key, () => createUnbrokenGroup(groups, wanted.value));
+  return serialized(creations, wanted.value.key, () => createUnbrokenGroup(groups, chats, wanted.value));
 }
 
 /**
@@ -283,11 +313,11 @@ interface WantedGroup {
 }
 
 /** Reads the group of a frame and checks what the kind and the policy permit. */
-function wantedGroup(policy: PublishPolicy, session: Session, frame: object): Outcome<WantedGroup> {
+function wantedGroup(policy: PublishPolicy, session: Session, frame: object, chats: ChatStore | undefined): Outcome<WantedGroup> {
   const fields = isRecord(frame) ? frame : {};
 
   const kind = fields.kind;
-  if (typeof kind !== "string" || !KINDS.has(kind)) {
+  if (typeof kind !== "string" || !KINDS.has(kind) || (kind === CHAT_KIND && chats === undefined)) {
     return failure("bad_request", "The kind of the group is not valid.");
   }
 
@@ -311,6 +341,7 @@ function wantedGroup(policy: PublishPolicy, session: Session, frame: object): Ou
   const account = accounts[0] ?? "";
   const accountsOfKind = kind === "conversation" ? 2 : 1;
   if (accounts.length !== accountsOfKind) {
+    if (kind === CHAT_KIND) return failure("bad_request", "A chat starts with the account of its creator.");
     return failure("bad_request", "The accounts of the group do not fit its kind.");
   }
 
@@ -351,14 +382,51 @@ function permitsCreator(session: Session, kind: string, accounts: string[], serv
 }
 
 /** Creates the group of a frame whose checks passed, if no group of its key is unbroken. */
-async function createUnbrokenGroup(groups: GroupStore, wanted: WantedGroup): Promise<Outcome<object>> {
+async function createUnbrokenGroup(groups: GroupStore, chats: ChatStore | undefined, wanted: WantedGroup): Promise<Outcome<object>> {
   const existing = await groups.find(wanted.key);
   if (existing.ok) return failure("conflict", "There is already a group of this kind and these accounts.");
   if (existing.kind === "failure" && existing.reason !== "not_found") return existing;
 
+  if (wanted.record.kind === CHAT_KIND && chats !== undefined) return createChat(groups, chats, wanted.record);
+
   const created = await groups.create(wanted.record);
   if (!created.ok) return created;
   return success({ type: "group_created", group_id: wanted.record.id, epoch: 0 });
+}
+
+/**
+ * Creates a chat: the record of the chat first, then the record of the group.
+ *
+ * The record of the chat holds the creator as its only account and its only
+ * admin, no account that left, no epoch and the post policy `everyone`. If
+ * the record of the group is not written, the record of the chat is removed
+ * and the answer is the failure of the write of the group.
+ */
+async function createChat(groups: GroupStore, chats: ChatStore, record: GroupRecord): Promise<Outcome<object>> {
+  // A group of the identifier that exists already keeps the record of its chat, if it has one.
+  const taken = await groups.read(record.id);
+  if (taken.ok) return failure("conflict", "A group of this identifier exists already.");
+  if (taken.kind === "failure" && taken.reason !== "not_found") return taken;
+
+  const creator = record.accounts[0] ?? "";
+  const chat: ChatRecord = {
+    groupId: record.id,
+    accounts: [creator],
+    admins: [creator],
+    postPolicy: FIRST_POST_POLICY,
+    left: [],
+    epochs: [],
+  };
+  const saved = await chats.save(chat);
+  if (!saved.ok) return saved;
+
+  const created = await groups.create(record);
+  if (!created.ok) {
+    const removed = await chats.remove(chat.groupId);
+    if (!removed.ok) logEvent("error", "chat_record_not_removed", { groupId: record.id, reason: reasonOf(removed) });
+    return created;
+  }
+  return success({ type: "group_created", group_id: record.id, epoch: 0 });
 }
 
 /**
@@ -383,8 +451,9 @@ function settled(): undefined {
   return undefined;
 }
 
-/** The key of a group: its kind, its sorted accounts and its service, joined by the character `/`. */
-function groupKey(record: { kind: string; accounts: string[]; service: string | null }): string {
+/** The key of a group: its kind, its sorted accounts and its service, joined by the character `/`, or the identifier of a chat. */
+function groupKey(record: { id: string; kind: string; accounts: string[]; service: string | null }): string {
+  if (record.kind === CHAT_KIND) return `${CHAT_KIND}/${record.id}`;
   return [record.kind, ...[...record.accounts].sort(), record.service ?? ""].join("/");
 }
 
@@ -450,6 +519,11 @@ function isNameArray(value: unknown): value is string[] {
 
 function invalidRecord(): Failure {
   return failure("invalid", "The record is not a group record.");
+}
+
+/** The reason of an outcome that is not a success. */
+function reasonOf(outcome: Failure | Unknown): string {
+  return outcome.kind === "failure" ? outcome.reason : outcome.cause;
 }
 
 function noGroup(): Failure {
