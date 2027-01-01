@@ -3,9 +3,9 @@
 Milestone: M5 private messages
 Sprint: M5-S2
 Depends on: M5-S1
-Requirements: IDN 4, 12, 35, 40-41; LIB 1, 3-24, 26-35
+Requirements: IDN 4, 12, 35, 40-41; LIB 1, 3-24, 26-41
 Specifications: docs/specs/identity/identity.md, docs/specs/client/client-library.md
-Tasks: 9
+Tasks: 11
 New dependencies: ts-mls (group encryption of RFC 9420 in the exact version 2.0.0), @noble/hashes (the entry file of ts-mls imports it, exact version 2.4.0)
 
 ## Goal
@@ -31,6 +31,7 @@ Expected: exit code 0.
 - D3: Each message arrives one time after a fault, a retry or a restart (M5-S2-T05, M5-S2-T06)
 - D4: A person decides about a message request and blocks an account (M5-S2-T07)
 - D5: A message disappears after its timer, and the script shows the sprint (M5-S2-T08, M5-S2-T09)
+- D6: The library resists a false gateway, starts without a network and ends completely (M5-S2-T10, M5-S2-T11)
 
 ## Tasks
 
@@ -527,6 +528,81 @@ Expected: `3 pass`, `0 fail`; exit code 0.
 **Done when**
 - [ ] `src/client/client.ts` is the only module that an application imports.
 
+### M5-S2-T10 Protect the conversations from a false gateway
+
+- Size: medium
+- Depends on: M5-S2-T09
+- Implements: LIB-36, LIB-37, LIB-40
+- Read: docs/specs/client/client-library.md section 5 "Requirements"
+- Files: change `src/client/conversations.ts`; change `src/client/inbox.ts`; change `src/client/outbox.ts`; change `tests/client-conversations.test.ts`
+- Gives:
+  - `Conversations` in `src/client/conversations.ts`: `interface Conversations { open(account: string): Promise<Outcome<string>>; block(account: string): Promise<Outcome<void>>; unblock(account: string): Promise<Outcome<void>>; blocks(): Promise<Outcome<string[]>>; blocked(account: string): Promise<boolean>; close(): void }`
+- Uses: none
+
+**Goal.** A review attacked the joined client. Each fault that it proved in the conversations has a test and a repair.
+
+**Steps**
+1. Keep the link of a redemption while its request is under way, and send it again when it never arrived.
+2. Move a text into a new conversation only when the gateway did not accept it in the old one.
+3. Drop each message of a blocked account before it is stored. `unblock` restores the grant and then removes the block.
+4. Follow a removal in a `group_sync` frame only together with a new device of the same account.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `LIB-36: unblock gives an accepted contact its grant again` | `tests/client-conversations.test.ts` | The list of grants holds `a2` after `unblock`. |
+| `LIB-37: a message that the gateway accepted before the block is not given to the application` | same | The application of `a1` receives `0` messages of `a2`. |
+| `LIB-40: a removal alone in a group_sync is ignored` | same | The group keeps `2` members. |
+
+**Acceptance**
+
+```sh
+bun run check
+```
+
+Expected: exit code 0.
+
+**Done when**
+- [ ] Each of the eight demonstrations ends with exit code 0.
+
+### M5-S2-T11 Start without a network and end completely
+
+- Size: medium
+- Depends on: M5-S2-T10
+- Implements: LIB-38, LIB-39, LIB-41
+- Read: docs/specs/client/client-library.md section 5 "Requirements"
+- Files: change `src/client/client.ts`; change `src/client/connection.ts`; change `src/client/inbox.ts`; change `src/client/outbox.ts`; change `src/client/timers.ts`; change `tests/client-connection.test.ts`; change `tests/demo-m5-s2.test.ts`
+- Gives: none
+- Uses: none
+
+**Goal.** The library waits for no answer without an end, and a person can open the application without a network.
+
+**Steps**
+1. End a session that leaves a frame without an answer for 30 seconds.
+2. Keep an event in memory that the storage refused, and process it again after 5 seconds.
+3. Start a registered device without a network, and register it again in the background.
+4. End each timer, each wait and each request when the application closes the client.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `LIB-38: a device that was registered before starts without a network` | `tests/demo-m5-s2.test.ts` | The text arrives `1` time after the network comes. |
+| `LIB-39: a frame without an answer ends the session` | `tests/client-connection.test.ts` | The frame gives `unknown` after `30` seconds. |
+| `LIB-41: a closed client leaves no interval, whatever it was doing` | `tests/demo-m5-s2.test.ts` | The count of intervals after `close` is `0`. |
+
+**Acceptance**
+
+```sh
+bun run check
+```
+
+Expected: exit code 0.
+
+**Done when**
+- [ ] Each of the eight demonstrations ends with exit code 0.
+
 ## Carried
 
 None.
@@ -570,3 +646,5 @@ Sprint list: none
 | M5-S2-T07 | none | The project has no catalog of skills. |
 | M5-S2-T08 | none | The project has no catalog of skills. |
 | M5-S2-T09 | none | The project has no catalog of skills. |
+| M5-S2-T10 | none | The project has no catalog of skills. |
+| M5-S2-T11 | none | The project has no catalog of skills. |

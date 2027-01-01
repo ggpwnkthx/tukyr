@@ -162,6 +162,8 @@ A `cnf` claim that holds a key which the gateway does not accept is refused as `
 | D-36 | The library sends no display text, so a push notification shows only a generic text. | Recommendation of the writer of the specification that the project owner accepted, because a display text is clear text at the gateway and at the push provider. | LIB-12 of Client library. | Decided 2026-12-31 |
 | D-40 | A client device can register without a push destination. | Decision of the orchestrator, because a person who permits no push notification must still be able to exchange messages. | PSH-54 of Push notifications and LIB-35 of Client library. | Decided 2026-12-31 |
 | D-41 | The library adds the package @noble/hashes in the version 2.4.0. | Statement of the project owner, because ts-mls does not load in the Bun runtime without it. | LIB-1 of Client library. | Decided 2027-01-01 |
+| D-42 | The library removes a device of a contact only together with its replacement. A device that is lost and not replaced stays a member. | Decision of the orchestrator, because a false removal by the gateway would end the conversation for the contact. | LIB-40 of Client library. | Decided 2027-01-01 |
+| D-43 | A text whose answer is not known moves into the new conversation when a conversation breaks, and it can arrive two times. | Decision of the orchestrator, because the other choice loses the text without a report. | LIB-15 and LIB-23 of Client library. | Decided 2027-01-01 |
 
 ## 10. Group chats
 
