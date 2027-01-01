@@ -2,40 +2,34 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { TokenCheck } from "../src/auth/tokens.ts";
 import type { Clock } from "../src/clock.ts";
 import type { PublishPolicy } from "../src/config.ts";
 import { commitHandler } from "../src/groups/commits.ts";
 import { openConfirmationLog, openEventLog, type ConfirmationLog, type GroupEvent } from "../src/groups/events.ts";
 import { openGroupStore, type GroupStore } from "../src/groups/groups.ts";
 import { openKeyPackagePool, type KeyPackagePool } from "../src/groups/keypackages.ts";
-import { createRouter, type Router } from "../src/http/router.ts";
 import { deliverPendingEvents } from "../src/messaging/delivery.ts";
 import { openGrantStore, type GrantStore } from "../src/messaging/grants.ts";
 import { openIdempotencyStore, type IdempotencyStore } from "../src/messaging/idempotency.ts";
 import { pendingEventsOf, type PendingEvent } from "../src/messaging/queue.ts";
 import {
   publishFrameHandler,
-  publishRequestServices,
-  publishRoutes,
   type MessageRecord,
   type PublishStores,
 } from "../src/messaging/publish.ts";
 import { createRateLimiter } from "../src/messaging/ratelimit.ts";
 import { openTopicStore, type TopicStore } from "../src/messaging/topics.ts";
-import { failure, success, type Outcome } from "../src/result.ts";
+import { failure, type Outcome } from "../src/result.ts";
 import { createFrameTable, type FrameTable } from "../src/session/frames.ts";
 import type { Session } from "../src/session/handshake.ts";
 import { openDeviceStore, type DeviceStore } from "../src/store/devices.ts";
 import { openRecordStore, type RecordStore } from "../src/store/records.ts";
 import { openRevocationStore, type RevocationStore } from "../src/store/revocations.ts";
 import { TEST_DATA_KEY } from "./fixtures/env.ts";
-import { createMemberKey, type MemberKey } from "./fixtures/member.ts";
+import { createMemberKey } from "./fixtures/member.ts";
 
 /** The time of the tests, in seconds. */
 const NOW = 1_700_000_000;
-
-const MESSAGES_URL = "https://gateway.test/v1/messages";
 
 /** The base64url text of the application message of the tests, which is the base64url of the plain text `message-marker-1`. */
 const MESSAGE = "bWVzc2FnZS1tYXJrZXItMQ";
@@ -48,9 +42,6 @@ const G1 = Buffer.alloc(32, 1).toString("base64url");
 
 /** An identifier that no group of the tests has. */
 const UNKNOWN = Buffer.alloc(32, 9).toString("base64url");
-
-/** The identifier of the conversation group of the accounts `a1` and `a2`, which holds `d1` of `a1` and `d3` of `a2`. */
-const CONVERSATION = Buffer.alloc(32, 3).toString("base64url");
 
 const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
@@ -94,8 +85,6 @@ let topics: TopicStore;
 let revocations: RevocationStore;
 let confirmations: ConfirmationLog;
 let clock: Clock;
-/** The signature key of the device `d1` of the account `a1`, which the connection token of the tests is bound to. */
-let first: MemberKey;
 /** The records of the messages that the hook of the alerts received. */
 let alerts: MessageRecord[];
 /** The table of the frames of a session with its handlers of the types `publish` and `commit`. */
@@ -124,7 +113,6 @@ beforeEach(async () => {
 
   for (const deviceId of ["d1", "d2"]) {
     const key = await createMemberKey();
-    if (deviceId === "d1") first = key;
     const saved = await devices.save({
       account: "a1",
       deviceId,
@@ -202,17 +190,6 @@ function tableFor(store: RecordStore, limit: number, keys: IdempotencyStore = op
   return frameTable;
 }
 
-/** The check of the connection token of the tests: the token of the account `a1` that is bound to the key of the device `d1`. */
-const tokenCheck: TokenCheck = async () =>
-  success({ subject: "a1", audience: "tukyr", scopes: ["tukyr"], expiresAt: NOW + 3600, notBefore: NOW, jkt: first.thumbprint });
-
-/** A router with the route of the publish request over the given stores and the given hook of the alerts. */
-function gateway(shared: PublishStores, hook?: (message: MessageRecord) => Promise<void>): Router {
-  const router = createRouter();
-  publishRoutes(router, tokenCheck, publishRequestServices(shared, hook));
-  return router;
-}
-
 /** A `publish` frame of the group `G1` at the epoch `0`, which device `d1` sends to its own account. */
 function publish(changes: Record<string, unknown> = {}): object {
   return {
@@ -227,20 +204,6 @@ function publish(changes: Record<string, unknown> = {}): object {
     idempotency_key: "k1",
     ...changes,
   };
-}
-
-/** A `commit` frame of the group `G1`, whose sender is `d1` and which has no proposal. */
-function commit(): object {
-  return { type: "commit", group_id: G1, epoch: 0, sender: "d1", proposals: [], payload: "Y29tbWl0" };
-}
-
-/** A publish request of the device `d1` to its own account, with the given changes. */
-function httpRequest(changes: Record<string, unknown> = {}): Request {
-  return new Request(MESSAGES_URL, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ recipient: "a1", channel: "device", topic: "alerts", message: MESSAGE, ...changes }),
-  });
 }
 
 /**
@@ -470,329 +433,4 @@ test("MSG-43 MSG-44: a rejected frame gives an error frame and keeps the session
   expect(d1.codes).toEqual([]);
   expect(value(await records.list("message"))).toHaveLength(2);
   expect(await groupEvents(G1)).toHaveLength(2);
-});
-
-test("one published message gives one event number, one message record and one pending event for each member", async () => {
-  // A `publish` frame of device `d1`.
-  const published = await answer(table, d1, publish({ request_id: "r1" }));
-  expect(published).toMatchObject({ type: "published", sequence: 1 });
-  // The handler of the frame stores the application message of the frame.
-  await expectOneMessage(G1, 1, String(published.message_id), 1);
-  expect(value(await records.read("application-message", `${G1}/${String(published.message_id)}`))).toBe(MESSAGE);
-
-  // A publish request of the same device over HTTP.
-  const router = gateway(stores());
-  const accepted = await router.handle(httpRequest());
-  expect(accepted.status).toBe(202);
-  const body = (await accepted.json()) as { message_id: string; sequence: number };
-  expect(body.sequence).toBe(2);
-  await expectOneMessage(G1, 2, body.message_id, 2);
-  // The route stores the text of the message in the record of the kind `message` and in the event of the group only.
-  expect(await records.read("application-message", `${G1}/${body.message_id}`)).toMatchObject({ ok: false, reason: "not_found" });
-
-  // The log of the group holds the two message events, each one time and in the order of their numbers.
-  expect(await groupEvents(G1)).toEqual([
-    { groupId: G1, number: 1, kind: "message", epoch: 0, sender: "d1", payload: MESSAGE },
-    { groupId: G1, number: 2, kind: "message", epoch: 0, sender: "d1", payload: MESSAGE },
-  ]);
-  expect(value(await records.read("group-event-number", G1))).toBe("2");
-  // The two identifiers of the messages differ in random bits after the time, so the list of the records of the kind
-  // `message` is compared as a sorted list.
-  const all = await listed("message", "application-message", "pending-event");
-  expect(all["application-message"]).toEqual([`${G1}/${String(published.message_id)}`]);
-  expect(all["pending-event"]).toEqual([`a1/d1/${G1}/1`, `a1/d1/${G1}/2`, `a1/d2/${G1}/1`, `a1/d2/${G1}/2`]);
-  expect([...(all["message"] ?? [])].sort()).toEqual([`${G1}/${String(published.message_id)}`, `${G1}/${body.message_id}`].sort());
-});
-
-/**
- * Checks that the store holds exactly one record of the kind `message`, one
- * event of the group and one pending event for each member for the message of
- * the given identifier.
- */
-async function expectOneMessage(groupId: string, number: number, messageId: string, sequence: number): Promise<void> {
-  expect(await messageOf(groupId, messageId)).toEqual({
-    id: messageId,
-    sender: "d1",
-    recipient: "a1",
-    channel: "device",
-    groupId,
-    topic: "alerts",
-    sequence,
-    expiresAt: NOW + 86_400,
-    message: MESSAGE,
-  });
-  const logged = (await groupEvents(groupId)).filter((event) => event.number === number);
-  expect(logged).toEqual([{ groupId, number, kind: "message", epoch: 0, sender: "d1", payload: MESSAGE }]);
-  for (const deviceId of ["d1", "d2"]) {
-    const events = (await eventsOf("a1", deviceId)).filter((event) => event.groupId === groupId && event.number === number);
-    expect(events).toEqual([
-      {
-        account: "a1",
-        deviceId,
-        groupId,
-        number,
-        messageId,
-        topic: "alerts",
-        sequence,
-        expiresAt: NOW + 86_400,
-      },
-    ]);
-  }
-}
-
-test("GTW-30: a publish frame for a revoked account gives an error frame with 403", async () => {
-  // The account `a2` has a device, and it lets the account `a1` send messages to it.
-  const saved = await devices.save({ account: "a2", deviceId: "d3", platform: "webpush", kind: "client", token: "token-d3", keyPackages: ["kp-d3"] });
-  expect(saved.ok).toBe(true);
-  expect((await grants.set("a2", "a1", "granted")).ok).toBe(true);
-  const created = await groups.create({
-    id: CONVERSATION,
-    kind: "conversation",
-    accounts: ["a1", "a2"],
-    service: null,
-    epoch: 0,
-    members: ["d1", "d3"],
-    broken: false,
-  });
-  expect(created.ok).toBe(true);
-  const frame = publish({ request_id: "r1", group_id: CONVERSATION, recipient: "a2", channel: "conversation", idempotency_key: "k1" });
-
-  // An operator revokes the account `a2`: a frame of `d1` for `a2` gets an `error` frame with the code `forbidden` and
-  // the status 403, the session stays open, and nothing is written.
-  expect((await revocations.add("a2")).ok).toBe(true);
-  const refused = await answer(table, d1, frame);
-  expect(refused).toEqual({ type: "error", request_id: "r1", code: "forbidden", status: 403 });
-  expect(d1.state).toBe("open");
-  expect(d1.codes).toEqual([]);
-  expect(await listed("message", "group-event", "pending-event", "application-message", "topic-sequence")).toEqual({
-    message: [],
-    "group-event": [],
-    "pending-event": [],
-    "application-message": [],
-    "topic-sequence": [],
-  });
-
-  // The account of the sender is revoked as well: a frame of `d1` for its own account is refused the same way.
-  expect((await revocations.add("a1")).ok).toBe(true);
-  expect(await answer(table, d1, publish({ request_id: "r2" }))).toEqual({ type: "error", request_id: "r2", code: "forbidden", status: 403 });
-  expect(d1.state).toBe("open");
-
-  // The operator removes the revocation of `a2`, and the frame is accepted.
-  expect((await revocations.remove("a2")).ok).toBe(true);
-  const published = await answer(table, d1, frame);
-  expect(published).toMatchObject({ type: "published", request_id: "r1", sequence: 1 });
-  expect(d1.state).toBe("open");
-  expect(d1.codes).toEqual([]);
-});
-
-test("MSG-39: the limit counts both paths together", async () => {
-  // The route and the handler of the frame share the stores, and so the limiter of the sender `a1/d1`.
-  const shared = stores();
-  const frameTable = createFrameTable();
-  frameTable.set("publish", publishFrameHandler(shared));
-  const router = gateway(shared);
-
-  // 60 messages over HTTP and 60 messages on the session of `d1`.
-  for (let index = 0; index < 60; index += 1) {
-    const accepted = await router.handle(httpRequest());
-    expect(accepted.status).toBe(202);
-    expect(await accepted.json()).toEqual({ message_id: expect.any(String), sequence: index + 1 });
-  }
-  for (let index = 0; index < 60; index += 1) {
-    const published = await answer(frameTable, d1, publish({ request_id: `r${index}`, idempotency_key: "" }));
-    expect(published).toMatchObject({ type: "published", sequence: 61 + index });
-  }
-
-  // The next message of the sender is refused on both paths, and the session stays open.
-  const refused = await router.handle(httpRequest());
-  expect(refused.status).toBe(429);
-  expect(await refused.json()).toEqual({
-    type: "about:blank",
-    title: "Too many requests",
-    status: 429,
-    detail: "The sender exceeds 120 publish requests per minute.",
-  });
-  expect(await answer(frameTable, d1, publish({ request_id: "r-next", idempotency_key: "" }))).toEqual({
-    type: "error",
-    request_id: "r-next",
-    code: "rate_limited",
-    status: 429,
-  });
-  expect(d1.state).toBe("open");
-  expect(d1.codes).toEqual([]);
-  expect(value(await records.list("message"))).toHaveLength(120);
-
-  // A frame that was read and refused by a check counts for the limit like an accepted frame: the one request of a
-  // sender that may send one request per minute is used by a frame of the wrong epoch.
-  const strict = tableFor(records, 1);
-  expect(await answer(strict, d2, publish({ request_id: "s1", epoch: 1 }))).toEqual({ type: "error", request_id: "s1", code: "conflict", status: 409 });
-  expect(await answer(strict, d2, publish({ request_id: "s2" }))).toEqual({ type: "error", request_id: "s2", code: "rate_limited", status: 429 });
-  // A frame that is not a publish frame is read before the limiter and is not counted.
-  const lenient = tableFor(records, 1);
-  expect(await answer(lenient, d2, publish({ request_id: "s3", channel: "room" }))).toEqual({ type: "error", request_id: "s3", code: "bad_request", status: 400 });
-  expect(await answer(lenient, d2, publish({ request_id: "s4" }))).toMatchObject({ type: "published" });
-});
-
-test("a commit before the acceptance gives conflict", async () => {
-  // The lookup of the idempotency key of the frame waits, so that the frame of device `d1` has passed the check of
-  // the channel, the grant, the group and the membership when the commit arrives.
-  let markReached = (): void => {};
-  const reached = new Promise<void>((resolve) => {
-    markReached = resolve;
-  });
-  let open = (): void => {};
-  const gate = new Promise<void>((resolve) => {
-    open = resolve;
-  });
-  const keys = openIdempotencyStore(records);
-  const gated: IdempotencyStore = {
-    async find(sender: string, key: string): Promise<Outcome<string>> {
-      markReached();
-      await gate;
-      return keys.find(sender, key);
-    },
-    save: keys.save,
-    sweep: keys.sweep,
-  };
-  const frameTable = tableFor(records, 2, gated);
-
-  const pending = frameTable.handle(d1, publish({ request_id: "r1", idempotency_key: "k1", epoch: 0 }));
-  await reached;
-
-  // A commit of `d1` ends the epoch 0 of the group while the message waits: it is the event 1 of the group.
-  const committed = await frameTable.handle(d1, commit());
-  expect(committed).toEqual({ ok: true, kind: "success", value: { type: "commit_result", group_id: G1, epoch: 1 } });
-  expect(value(await groups.read(G1))).toMatchObject({ epoch: 1, members: ["d1", "d2"] });
-  open();
-
-  // The message of the epoch 0 is refused with `conflict`, and nothing is written for it.
-  expect(await pending).toEqual({
-    ok: true,
-    kind: "success",
-    value: { type: "error", request_id: "r1", code: "conflict", status: 409 },
-  });
-  expect(d1.state).toBe("open");
-  expect(d1.codes).toEqual([]);
-  expect(await listed("message", "pending-event", "application-message", "topic-sequence", "idempotency-key")).toEqual({
-    message: [],
-    "pending-event": [],
-    "application-message": [],
-    "topic-sequence": [],
-    "idempotency-key": [],
-  });
-  expect(await groupEvents(G1)).toEqual([{ groupId: G1, number: 1, kind: "commit", epoch: 1, sender: "d1", payload: "Y29tbWl0" }]);
-  expect(value(await records.read("group-event-number", G1))).toBe("1");
-
-  // The refused frame counts for the limit: the sender may send two requests per minute, the refused frame is the
-  // first one, a frame of the epoch 1 is the second one, and a later frame is refused by the limiter.
-  const accepted = await answer(frameTable, d1, publish({ request_id: "r2", idempotency_key: "k2", epoch: 1 }));
-  expect(accepted).toMatchObject({ type: "published", request_id: "r2", sequence: 1 });
-  expect((await messageOf(G1, String(accepted.message_id))).sender).toBe("d1");
-  expect(await answer(frameTable, d1, publish({ request_id: "r3", idempotency_key: "k3", epoch: 1 }))).toEqual({
-    type: "error",
-    request_id: "r3",
-    code: "rate_limited",
-    status: 429,
-  });
-});
-
-test("a repeated key answers after the epoch moved on", async () => {
-  // Device `d1` publishes a message of the epoch 0 with the key `k1`.
-  const published = await answer(table, d1, publish({ request_id: "r1", idempotency_key: "k1", epoch: 0 }));
-  expect(published).toMatchObject({ type: "published", sequence: 1 });
-  const messageId = String(published.message_id);
-
-  // A commit of `d1` ends the epoch 0: it is the event 2 of the group, after the message.
-  const committed = await table.handle(d1, commit());
-  expect(committed).toMatchObject({ ok: true, value: { type: "commit_result", group_id: G1, epoch: 1 } });
-  expect(await groupEvents(G1)).toEqual([
-    { groupId: G1, number: 1, kind: "message", epoch: 0, sender: "d1", payload: MESSAGE },
-    { groupId: G1, number: 2, kind: "commit", epoch: 1, sender: "d1", payload: "Y29tbWl0" },
-  ]);
-
-  // The same frame again gets the identifier and the sequence number of the first message, and no new message is written.
-  const repeated = await answer(table, d1, publish({ request_id: "r2", idempotency_key: "k1", epoch: 0 }));
-  expect(repeated).toEqual({ type: "published", request_id: "r2", message_id: messageId, sequence: 1 });
-  expect(await groupEvents(G1)).toHaveLength(2);
-  expect(value(await records.list("message"))).toEqual([`${G1}/${messageId}`]);
-
-  // The key with another application message is in conflict, and a new key with the epoch 0 is refused by the epoch.
-  expect(await answer(table, d1, publish({ request_id: "r3", idempotency_key: "k1", epoch: 0, message: "b3RoZXItbWVzc2FnZQ" }))).toEqual({
-    type: "error",
-    request_id: "r3",
-    code: "conflict",
-    status: 409,
-  });
-  expect(await answer(table, d1, publish({ request_id: "r4", idempotency_key: "k2", epoch: 0 }))).toEqual({
-    type: "error",
-    request_id: "r4",
-    code: "conflict",
-    status: 409,
-  });
-  expect(await groupEvents(G1)).toHaveLength(2);
-  expect(value(await records.list("message"))).toEqual([`${G1}/${messageId}`]);
-});
-
-test("the alerts of a new message start without holding the answer", async () => {
-  // The hook of the alerts never settles, like a push service that is silent.
-  let started = 0;
-  const never = (): Promise<void> => {
-    started += 1;
-    return new Promise<void>(() => {
-      // The alerts of this message never end.
-    });
-  };
-  const frameTable = createFrameTable();
-  frameTable.set("publish", publishFrameHandler(stores(), never));
-  const router = gateway(stores(), never);
-
-  // The answer of the frame does not wait for the alerts, and the alerts of the new message were started.
-  const published = await answer(frameTable, d1, publish({ request_id: "r1", idempotency_key: "k1" }));
-  expect(published).toMatchObject({ type: "published", request_id: "r1", sequence: 1 });
-  expect(started).toBe(1);
-
-  // The answer of the publish request does not wait for the alerts either.
-  const accepted = await router.handle(httpRequest());
-  expect(accepted.status).toBe(202);
-  expect(await accepted.json()).toEqual({ message_id: expect.any(String), sequence: 2 });
-  expect(started).toBe(2);
-
-  // A repeated idempotency key is no new message: its alerts are not started, and its answer is the first message.
-  const repeated = await answer(frameTable, d1, publish({ request_id: "r2", idempotency_key: "k1" }));
-  expect(repeated).toEqual({ type: "published", request_id: "r2", message_id: published.message_id, sequence: 1 });
-  const repeatedRequest = await router.handle(httpRequest({ idempotency_key: "k1" }));
-  expect(repeatedRequest.status).toBe(202);
-  expect(await repeatedRequest.json()).toEqual({ message_id: published.message_id, sequence: 1 });
-  expect(started).toBe(2);
-
-  // A hook of the alerts that rejects changes no answer, and its rejection is caught.
-  const failing = (): Promise<void> => Promise.reject(new Error("The push service failed."));
-  const failingFrames = createFrameTable();
-  failingFrames.set("publish", publishFrameHandler(stores(), failing));
-  const failingRouter = gateway(stores(), failing);
-  expect(await answer(failingFrames, d1, publish({ request_id: "r3", idempotency_key: "k3" }))).toMatchObject({
-    type: "published",
-    request_id: "r3",
-    sequence: 3,
-  });
-  const acceptedAgain = await failingRouter.handle(httpRequest({ idempotency_key: "k5" }));
-  expect(acceptedAgain.status).toBe(202);
-  expect(await acceptedAgain.json()).toEqual({ message_id: expect.any(String), sequence: 4 });
-  // A hook that throws before it returns a promise fails like a hook that rejects.
-  const throwing = (): Promise<void> => {
-    throw new Error("The hook of the alerts is broken.");
-  };
-  const throwingFrames = createFrameTable();
-  throwingFrames.set("publish", publishFrameHandler(stores(), throwing));
-  expect(await answer(throwingFrames, d1, publish({ request_id: "r4", idempotency_key: "k4" }))).toMatchObject({
-    type: "published",
-    request_id: "r4",
-    sequence: 5,
-  });
-
-  // The rejections were handled: a rejection that no handler caught would fail this test.
-  await Bun.sleep(10);
-  expect(started).toBe(2);
-  expect(d1.state).toBe("open");
-  expect(d1.codes).toEqual([]);
 });

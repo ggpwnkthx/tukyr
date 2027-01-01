@@ -16,8 +16,7 @@ import {
   attachSocket,
   authenticateSession,
   type Session,
-  type SessionSocket,
-} from "../src/session/handshake.ts";
+  type SessionSocket } from "../src/session/handshake.ts";
 import { createSessionRegistry, type SessionRegistry } from "../src/session/registry.ts";
 import { openDeviceStore, type DeviceStore } from "../src/store/devices.ts";
 import { openRecordStore, type RecordStore } from "../src/store/records.ts";

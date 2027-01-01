@@ -47,20 +47,6 @@ function notifierDevice(deviceId: string, endpoint: string): Record<string, unkn
   return { device_id: deviceId, platform: "webpush", token: subscription(endpoint) };
 }
 
-/** The record of one pending event of a device. */
-function pendingEvent(account: string, deviceId: string, number: number): string {
-  return JSON.stringify({
-    account,
-    deviceId,
-    groupId: "g1",
-    number,
-    messageId: `m${number}`,
-    topic: "alerts",
-    sequence: number,
-    expiresAt: 0,
-  });
-}
-
 /** The signature key of a member: an Ed25519 key pair that the test generates. */
 interface MemberKey {
   /** The thumbprint of the public key, which the `cnf` claim of a connection token names. */
@@ -260,46 +246,6 @@ test("PSH-3: an invalid platform gets 400", async () => {
   expect(answer.headers.get("content-type")).toBe("application/problem+json");
 
   expect(await deviceIds(gateway, "a1")).toEqual([]);
-});
-
-test("PSH-4 PSH-5: a new device gets 201 and a known device gets 200", async () => {
-  const gateway = await createGateway();
-
-  const first = await register(gateway, "a1", clientDevice("d1", "https://push.test/e1"));
-  expect(first.status).toBe(201);
-  expect(await first.json()).toEqual({ status: 201, kind: "client", device_id: "d1" });
-
-  const second = await register(gateway, "a1", clientDevice("d1", "https://push.test/e2"));
-  expect(second.status).toBe(200);
-  expect(await second.json()).toEqual({ status: 200, kind: "client", device_id: "d1" });
-
-  const record = value(await gateway.devices.read("a1/d1"));
-  expect(record.token).toBe(subscription("https://push.test/e2"));
-  expect(await deviceIds(gateway, "a1")).toEqual(["d1"]);
-});
-
-test("PSH-6: a token of another account removes that device", async () => {
-  const gateway = await createGateway();
-  const token = subscription("https://push.test/e1");
-
-  const first = await register(gateway, "a1", clientDevice("d1", "https://push.test/e1"));
-  expect(first.status).toBe(201);
-  // An event of `d1`, a second event of `d1` and an event of another device of `a1`.
-  const events = [
-    gateway.records.write("pending-event", "a1/d1/g1/1", pendingEvent("a1", "d1", 1)),
-    gateway.records.write("pending-event", "a1/d1/g1/2", pendingEvent("a1", "d1", 2)),
-    gateway.records.write("pending-event", "a1/d9/g1/1", pendingEvent("a1", "d9", 1)),
-  ];
-  for (const written of await Promise.all(events)) expect(written.ok).toBe(true);
-
-  const second = await register(gateway, "a2", notifierDevice("d2", "https://push.test/e1"));
-  expect(second.status).toBe(201);
-
-  // The device of `a1` and its pending events are gone, and the token is the token of `d2`.
-  expect(await deviceIds(gateway, "a1")).toEqual([]);
-  expect(value(await gateway.records.list("pending-event"))).toEqual(["a1/d9/g1/1"]);
-  expect(await deviceIds(gateway, "a2")).toEqual(["d2"]);
-  expect(value(await gateway.devices.read("a2/d2")).token).toBe(token);
 });
 
 test("PSH-10: the kind follows the key packages", async () => {

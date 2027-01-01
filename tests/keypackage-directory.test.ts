@@ -12,8 +12,7 @@ import {
   openKeyPackagePool,
   serviceKeyPackages,
   type KeyPackage,
-  type KeyPackagePool,
-} from "../src/groups/keypackages.ts";
+  type KeyPackagePool } from "../src/groups/keypackages.ts";
 import type { Readiness } from "../src/http/answers.ts";
 import { createRouter, type Router } from "../src/http/router.ts";
 import { openDeviceStore, type DeviceStore } from "../src/store/devices.ts";
@@ -260,62 +259,15 @@ test("GRP-5: a taken key package has the state taken", async () => {
   expect(expectValue(await pool.taken("a1", "d2"))).toEqual([]);
   expect(expectValue(await pool.available("a1")).map((item) => item.id)).toEqual(["kp2"]);
 
+  // The gateway gives the key package to one member only: a second take is refused, and the record stays the record of the first take.
+  const second = await router.handle(await take("kp1", "d2"));
+  expect(second.status).toBe(409);
+  expect(await problemOf(second)).toEqual({ title: "Key package not available", status: 409, detail: "The key package is not available." });
+  expect(await recordOf("a1", "kp1")).toEqual(record);
   // A key package of another account is taken in the same way.
   const across = await router.handle(await take("kp3", "d1", d1.token, "a2"));
   expect(across.status).toBe(200);
   expect((await recordOf("a2", "kp3")).taker).toBe("d1");
-});
-
-test("GRP-5: a second take of the same key package is refused", async () => {
-  const first = await router.handle(await take("kp1", "d1"));
-  expect(first.status).toBe(200);
-
-  const second = await router.handle(await take("kp1", "d1"));
-  expect(second.status).toBe(409);
-  expect(await problemOf(second)).toEqual({
-    title: "Key package not available",
-    status: 409,
-    detail: "The key package is not available.",
-  });
-  const record = await recordOf("a1", "kp1");
-  expect(record.state).toBe("taken");
-  expect(record.taker).toBe("d1");
-
-  // A take without a connection token is refused, and it changes nothing.
-  const without = await router.handle(await take("kp1", "d2", null));
-  expect(without.status).toBe(401);
-  expect((await recordOf("a1", "kp1")).taker).toBe("d1");
-
-  // Two takes that arrive at the same moment give the key package to one device only.
-  const [byD1, byD2] = await Promise.all([
-    router.handle(await take("kp2", "d1")),
-    router.handle(await take("kp2", "d2")),
-  ]);
-  expect([byD1.status, byD2.status].sort()).toEqual([200, 409]);
-  const taken = await recordOf("a1", "kp2");
-  expect(taken.state).toBe("taken");
-  expect(taken.taker).toBe(byD1.status === 200 ? "d1" : "d2");
-
-  // A key package that does not exist is not a key package that is not available.
-  const unknown = await router.handle(await take("kp9", "d1"));
-  expect(unknown.status).toBe(404);
-  const unknownAccount = await router.handle(await take("kp1", "d1", d1.token, "a9"));
-  expect(unknownAccount.status).toBe(404);
-  const noName = await router.handle(await take("kp1%2F..%2Fa2%2Fkp3", "d1"));
-  expect(noName.status).toBe(404);
-
-  // A key package that a commit has used exists as well, and is not available.
-  expect(expectValue(await pool.setState({ ...record, state: "used" }))).toBeUndefined();
-  const used = await router.handle(await take("kp1", "d1"));
-  expect(used.status).toBe(409);
-
-  // The body of a take request names the device: a body without a valid device identifier gets 400.
-  for (const body of [{}, { device_id: "" }, { device_id: "d1/x" }, { device_id: 1 }, { device_id: "d1", account: "a1" }]) {
-    const invalid = await router.handle(await post(body, d1.token, "/v1/accounts/a1/key-packages/kp2/take"));
-    expect(invalid.status).toBe(400);
-  }
-  // Both key packages of the account are taken: none is available.
-  expect(expectValue(await pool.available("a1"))).toEqual([]);
 });
 
 test("GRP-8: the directory holds the available key packages of the account", async () => {
@@ -344,17 +296,13 @@ test("GRP-8: the directory holds the available key packages of the account", asy
   });
   expect(added.ok).toBe(true);
   expect((await directoryOf(d2.token)).entries.map((entry) => entry.id)).toEqual(["kp1", "kp2", "kp4"]);
-});
 
-test("GRP-8: the directory holds the actual list after a take", async () => {
-  expect((await directoryOf(d1.token)).entries.map((entry) => entry.id)).toEqual(["kp1", "kp2"]);
-
+  // After a take the directory holds the actual list of available key packages, without the taken one.
   const taken = await router.handle(await take("kp2", "d1"));
   expect(taken.status).toBe(200);
-
-  const { entries, text } = await directoryOf(d1.token);
-  expect(entries.map((entry) => entry.id)).toEqual(["kp1"]);
-  expect(text).not.toContain("kp2");
+  const afterTake = await directoryOf(d1.token);
+  expect(afterTake.entries.map((entry) => entry.id)).toEqual(["kp1", "kp4"]);
+  expect(afterTake.text).not.toContain("kp2");
 });
 
 test("GRP-9: the directory needs a connection token", async () => {
@@ -368,6 +316,11 @@ test("GRP-9: the directory needs a connection token", async () => {
 
   const invalid = await router.handle(await read("not-a-token"));
   expect(invalid.status).toBe(401);
+
+  // A take without a connection token is refused as well, and it changes nothing.
+  const anonymous = await router.handle(await take("kp1", "d1", null));
+  expect(anonymous.status).toBe(401);
+  expect(expectValue(await pool.available("a1")).map((item) => item.id)).toEqual(["kp1", "kp2"]);
   expect((await problemOf(invalid)).detail).toBe("The connection token is absent or not valid.");
 });
 

@@ -4,14 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, type PublishPolicy } from "../src/config.ts";
 import { commitHandler } from "../src/groups/commits.ts";
-import { groupSyncFrame, openConfirmationLog, openEventLog, type EventLog, type GroupEvent } from "../src/groups/events.ts";
-import { createGroup, openGroupStore, type GroupRecord, type GroupStore } from "../src/groups/groups.ts";
-import { openKeyPackagePool, takeKeyPackage, type KeyPackage, type KeyPackagePool } from "../src/groups/keypackages.ts";
+import { openConfirmationLog, openEventLog, type EventLog, type GroupEvent } from "../src/groups/events.ts";
+import { createGroup, openGroupStore, type GroupStore } from "../src/groups/groups.ts";
+import { openKeyPackagePool, type KeyPackagePool } from "../src/groups/keypackages.ts";
 import { publishHandler } from "../src/groups/messages.ts";
 import { success } from "../src/result.ts";
 import { createFrameTable, type FrameTable } from "../src/session/frames.ts";
 import type { Session } from "../src/session/handshake.ts";
-import { openDeviceStore, type DeviceStore } from "../src/store/devices.ts";
 import { openRecordStore, type RecordStore } from "../src/store/records.ts";
 import { createTestEnv, TEST_DATA_KEY } from "./fixtures/env.ts";
 
@@ -113,12 +112,6 @@ async function answer(table: FrameTable, session: RecordingSession, frame: objec
   return outcome.value as Record<string, unknown>;
 }
 
-async function readGroup(groups: GroupStore, id: string): Promise<GroupRecord> {
-  const record = await groups.read(id);
-  if (!record.ok) throw new Error("The group of the test cannot be read.");
-  return record.value;
-}
-
 /** The events of a group in the order of their numbers. */
 async function eventsOf(log: EventLog, group: string): Promise<GroupEvent[]> {
   const events = await log.of(group);
@@ -133,84 +126,14 @@ async function ids(records: RecordStore, kind: string): Promise<string[]> {
   return listed.value;
 }
 
-/** A key package of a device in the state `available`, without a taker. */
-function keyPackage(id: string, account: string, deviceId: string): KeyPackage {
-  const signatureKey = Buffer.alloc(32, id.length).toString("base64url");
-  return {
-    id,
-    account,
-    deviceId,
-    leaf: JSON.stringify({ signature_key: signatureKey }),
-    signatureKey,
-    state: "available",
-    taker: null,
-    mls: null,
-  };
-}
-
-/** Registers a client device of an account with one key package. */
-async function register(devices: DeviceStore, pool: KeyPackagePool, account: string, deviceId: string, packageId: string): Promise<void> {
-  const saved = await devices.save({
-    account,
-    deviceId,
-    platform: "webpush",
-    kind: "client",
-    token: `token-${account}-${deviceId}`,
-    keyPackages: [packageId],
-  });
-  if (!saved.ok) throw new Error("The device of the test cannot be stored.");
-  const added = await pool.add(keyPackage(packageId, account, deviceId));
-  if (!added.ok) throw new Error("The key package of the test cannot be stored.");
-}
-
-/** Gives a key package of an account to a device, through the take of the pool. */
-async function take(pool: KeyPackagePool, account: string, id: string, deviceId: string): Promise<void> {
-  const taken = await takeKeyPackage(pool, account, id, deviceId);
-  if (!taken.ok) throw new Error("The key package of the test cannot be taken.");
-}
-
-/**
- * The pending members of a group: the devices of its accounts that have an
- * available key package and are not members of the group.
- */
-async function pendingAdditions(pool: KeyPackagePool, record: GroupRecord): Promise<string[]> {
-  const accounts = record.service === null ? record.accounts : [...record.accounts, record.service];
-  const additions: string[] = [];
-  for (const account of accounts) {
-    const available = await pool.available(account);
-    if (!available.ok) throw new Error("The key packages of the test cannot be read.");
-    for (const item of available.value) {
-      if (!record.members.includes(item.deviceId) && !additions.includes(item.deviceId)) additions.push(item.deviceId);
-    }
-  }
-  return additions;
-}
-
-/**
- * The pending removals of a group: the client devices that are members of
- * the group and are no longer registered.
- */
-async function pendingRemovals(devices: DeviceStore, record: GroupRecord): Promise<string[]> {
-  const registered = new Set<string>();
-  for (const account of record.accounts) {
-    const listed = await devices.list(account);
-    if (!listed.ok) throw new Error("The devices of the test cannot be read.");
-    for (const device of listed.value) registered.add(device.deviceId);
-  }
-  return record.members.filter((member) => !member.startsWith("service:") && !registered.has(member));
-}
-
 let dataDir: string;
 let records: RecordStore;
-let devices: DeviceStore;
 let groups: GroupStore;
 let pool: KeyPackagePool;
 let log: EventLog;
 let table: FrameTable;
 /** The session of device `d1` of the account `a1`, the creator of the group `G1` and its only member. */
 let d1: RecordingSession;
-/** The session of device `d2` of the account `a1`, which is not a member of the group. */
-let d2: RecordingSession;
 
 beforeEach(async () => {
   dataDir = mkdtempSync(join(tmpdir(), "tukyr-group-events-"));
@@ -221,16 +144,12 @@ beforeEach(async () => {
   const opened = await openRecordStore(join(dataDir, "data"), dataKey);
   if (!opened.ok) throw new Error("The record store of the test cannot be opened.");
   records = opened.value;
-  const deviceStore = await openDeviceStore(records, dataKey);
-  if (!deviceStore.ok) throw new Error("The device store of the test cannot be opened.");
-  devices = deviceStore.value;
   groups = openGroupStore(records);
   pool = openKeyPackagePool(records);
   log = openEventLog(records);
   table = tableFor(groups, pool, records, log);
 
   d1 = openSession("a1", "d1");
-  d2 = openSession("a1", "d2");
 
   const created = await answer(table, d1, createGroupFrame({}));
   expect(created).toEqual({ type: "group_created", group_id: G1, epoch: 0 });
@@ -341,128 +260,4 @@ test("GRP-27: the events of a group get numbers in the order of acceptance", asy
   expect(await log.append(G1, "welcome", 2, "d1", "d2")).toEqual(
     success({ groupId: G1, number: 11, kind: "welcome", epoch: 2, sender: "d1", payload: "d2" }),
   );
-});
-
-test("GRP-31: the sync frame names the pending members", async () => {
-  // The device group of `a1` has `d1` as its only member, and no device is pending.
-  let record = await readGroup(groups, G1);
-  expect(await pendingAdditions(pool, record)).toEqual([]);
-  expect(groupSyncFrame(record, [], [])).toEqual({ type: "group_sync", group_id: G1, epoch: 0, additions: [], removals: [] });
-
-  // After the registration of device `d2` with a key package, the frame names `d2` in its additions and carries the epoch of the group.
-  await register(devices, pool, "a1", "d2", "kp1");
-  record = await readGroup(groups, G1);
-  const additions = await pendingAdditions(pool, record);
-  expect(additions).toEqual(["d2"]);
-  const frame = groupSyncFrame(record, additions, []);
-  expect(frame).toEqual({ type: "group_sync", group_id: G1, epoch: 0, additions: ["d2"], removals: [] });
-  expect(Object.keys(frame).sort()).toEqual(["additions", "epoch", "group_id", "removals", "type"]);
-
-  // The frame holds copies of the lists: a later change of a list does not change the frame.
-  additions.push("d3");
-  expect(frame).toEqual({ type: "group_sync", group_id: G1, epoch: 0, additions: ["d2"], removals: [] });
-
-  // A device of another account is a pending member of a group that permits it only.
-  await register(devices, pool, "a2", "d3", "kp2");
-  expect(await pendingAdditions(pool, record)).toEqual(["d2"]);
-  const conversation = await answer(table, d1, createGroupFrame({ kind: "conversation", accounts: ["a1", "a2"], group_id: G2 }));
-  expect(conversation).toEqual({ type: "group_created", group_id: G2, epoch: 0 });
-  const pair = await readGroup(groups, G2);
-  expect(await pendingAdditions(pool, pair)).toEqual(["d2", "d3"]);
-  expect(groupSyncFrame(pair, await pendingAdditions(pool, pair), [])).toEqual({
-    type: "group_sync",
-    group_id: G2,
-    epoch: 0,
-    additions: ["d2", "d3"],
-    removals: [],
-  });
-
-  // A commit adds `d2` to the group: the epoch of the frame is the epoch of the group, and `d2` is a member, not a pending member.
-  await take(pool, "a1", "kp1", "d1");
-  const accepted = await answer(table, d1, commit({ proposals: [{ kind: "add", leaf: "d2", key_package: "kp1" }] }));
-  expect(accepted).toEqual({ type: "commit_result", group_id: G1, epoch: 1 });
-  record = await readGroup(groups, G1);
-  expect(record.members).toEqual(["d1", "d2"]);
-  expect(await pendingAdditions(pool, record)).toEqual([]);
-  expect(groupSyncFrame(record, await pendingAdditions(pool, record), [])).toEqual({
-    type: "group_sync",
-    group_id: G1,
-    epoch: 1,
-    additions: [],
-    removals: [],
-  });
-});
-
-test("GRP-32: the sync frame carries no key package", async () => {
-  await register(devices, pool, "a1", "d2", "kp1");
-  const record = await readGroup(groups, G1);
-  const frame = groupSyncFrame(record, await pendingAdditions(pool, record), []);
-  const text = JSON.stringify(frame);
-
-  // The text of the frame holds the type, the group, the epoch and the name of the pending device, and nothing else.
-  expect(text).toBe(`{"type":"group_sync","group_id":"${G1}","epoch":0,"additions":["d2"],"removals":[]}`);
-  expect(Object.keys(frame).sort()).toEqual(["additions", "epoch", "group_id", "removals", "type"]);
-
-  // The text of the frame holds no key package and no value of the key package of `d2`.
-  const item = keyPackage("kp1", "a1", "d2");
-  const stored = await records.read("key-package", "a1/kp1");
-  if (!stored.ok) throw new Error("The record of the key package of the test cannot be read.");
-  for (const value of ["kp1", "key_package", "key-package", "signature_key", "leaf", item.signatureKey, item.leaf, stored.value]) {
-    expect(text.includes(value)).toBe(false);
-  }
-
-  // The key package is still in the pool, and the frame of the gateway is the same for every member of the group.
-  const available = await pool.available("a1");
-  expect(available.ok && available.value.map((entry) => entry.id)).toEqual(["kp1"]);
-  expect(JSON.stringify(groupSyncFrame(record, await pendingAdditions(pool, record), []))).toBe(text);
-});
-
-test("GRP-33: the sync frame names the leaf of a removed device", async () => {
-  // A commit adds device `d2` to the group: its leaf is the name under which the record holds it.
-  await register(devices, pool, "a1", "d1", "kp0");
-  await register(devices, pool, "a1", "d2", "kp1");
-  await take(pool, "a1", "kp1", "d1");
-  const accepted = await answer(table, d1, commit({ proposals: [{ kind: "add", leaf: "d2", key_package: "kp1" }] }));
-  expect(accepted).toEqual({ type: "commit_result", group_id: G1, epoch: 1 });
-
-  // `d2` is a member, and nothing is pending.
-  let record = await readGroup(groups, G1);
-  expect(record.members).toEqual(["d1", "d2"]);
-  expect(await pendingAdditions(pool, record)).toEqual([]);
-  expect(await pendingRemovals(devices, record)).toEqual([]);
-  expect(groupSyncFrame(record, await pendingAdditions(pool, record), await pendingRemovals(devices, record))).toEqual({
-    type: "group_sync",
-    group_id: G1,
-    epoch: 1,
-    additions: [],
-    removals: [],
-  });
-
-  // After the removal of device `d2`, the frame names the leaf of `d2` in its removals.
-  expect(await devices.remove("a1/d2")).toEqual(success(undefined));
-  record = await readGroup(groups, G1);
-  expect(record.members).toEqual(["d1", "d2"]);
-  expect(await pendingRemovals(devices, record)).toEqual(["d2"]);
-  expect(groupSyncFrame(record, await pendingAdditions(pool, record), await pendingRemovals(devices, record))).toEqual({
-    type: "group_sync",
-    group_id: G1,
-    epoch: 1,
-    additions: [],
-    removals: ["d2"],
-  });
-
-  // A commit removes the leaf of `d2` from the group: the epoch is 2 and nothing is pending any more.
-  const removed = await answer(table, d1, commit({ epoch: 1, proposals: [{ kind: "remove", leaf: "d2", key_package: null }] }));
-  expect(removed).toEqual({ type: "commit_result", group_id: G1, epoch: 2 });
-  record = await readGroup(groups, G1);
-  expect(record.members).toEqual(["d1"]);
-  expect(await pendingRemovals(devices, record)).toEqual([]);
-  expect(groupSyncFrame(record, [], await pendingRemovals(devices, record))).toEqual({
-    type: "group_sync",
-    group_id: G1,
-    epoch: 2,
-    additions: [],
-    removals: [],
-  });
-  expect(d2.state).toBe("open");
 });

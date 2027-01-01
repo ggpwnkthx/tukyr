@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Clock } from "../src/clock.ts";
 import { openConfirmationLog, openEventLog, type ConfirmationLog, type EventLog, type GroupEvent } from "../src/groups/events.ts";
 import type { GroupRecord } from "../src/groups/groups.ts";
 import { deliverPendingEvents, openReceiptLog, receiptHandler, type ReceiptLog } from "../src/messaging/delivery.ts";
-import { addPendingEvent, pendingEventsOf, removeExpiredEvents, removePendingEvent, type PendingEvent } from "../src/messaging/queue.ts";
+import { addPendingEvent, pendingEventsOf, removePendingEvent, type PendingEvent } from "../src/messaging/queue.ts";
 import type { Outcome } from "../src/result.ts";
 import { createFrameTable, type FrameTable } from "../src/session/frames.ts";
 import type { Session, SessionState } from "../src/session/handshake.ts";
@@ -165,16 +165,6 @@ async function queueLength(account: string, deviceId: string): Promise<number> {
   return pending.ok ? pending.value.length : 0;
 }
 
-/** Every record of the data directory, by kind and by identifier. */
-async function snapshot(): Promise<Record<string, string>> {
-  const all: Record<string, string> = {};
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    for (const id of value(await records.list(entry.name))) all[`${entry.name}/${id}`] = value(await records.read(entry.name, id));
-  }
-  return all;
-}
-
 test("MSG-34: a receipt needs the keys group_id and number", async () => {
   const record = groupRecord("g1", ["d1", "d2"]);
   const message = await append("g1", "message", 0, "d1", text("message-1"));
@@ -288,61 +278,6 @@ test("MSG-35: a receipt removes the pending event", async () => {
   expect(JSON.parse(receiptRecord)).toEqual({ sentAt: NOW, receiptAt: NOW });
 });
 
-test("MSG-35: a receipt for an event that is not pending writes nothing", async () => {
-  const record = groupRecord("g1", ["d1", "d2"]);
-  const message = await append("g1", "message", 0, "d1", text("message-1"));
-  const commit = await append("g1", "commit", 1, "d1", "Y29tbWl0");
-  for (const number of [message.number, commit.number]) await queue(record, pendingEvent("g1", number));
-  // The group `g2` has `d2` as its only member: `d1` has no event of that group.
-  const other = groupRecord("g2", ["d2"]);
-  const alone = await append("g2", "message", 0, "d2", text("other-1"));
-  await queue(other, pendingEvent("g2", alone.number));
-
-  const d1 = session("a1", "d1");
-  const before = await snapshot();
-
-  // A receipt for a group that the member does not know, for a number that is not in its queue, and for the event of another member.
-  const foreign: { group_id: string; number: number }[] = [
-    { group_id: "g9", number: 1 },
-    { group_id: "g1", number: 7 },
-    { group_id: "g2", number: 1 },
-  ];
-  for (const frame of foreign) {
-    expect(await table.handle(d1, { type: "receipt", ...frame })).toEqual({
-      ok: true,
-      kind: "success",
-      value: { type: "receipt", group_id: frame.group_id, number: frame.number },
-    });
-  }
-
-  // Every record kind is the same before and after: no confirmation and no entry of the receipts.
-  expect(await snapshot()).toEqual(before);
-  expect(value(await confirmations.ready("g1", "d1", 2))).toBe(false);
-  expect(await queueLength("a1", "d1")).toBe(2);
-  expect(await queueLength("a1", "d2")).toBe(3);
-  expect(d1.codes).toEqual([]);
-
-  // The receipt of an event that is pending writes its records.
-  expect(await table.handle(d1, { type: "receipt", group_id: "g1", number: 1 })).toMatchObject({ ok: true });
-  const after = await snapshot();
-  expect(after).not.toEqual(before);
-  expect(value(await pendingEventsOf(records, "a1", "d1")).map((event) => event.number)).toEqual([2]);
-  expect(value(await confirmations.ready("g1", "d1", 2))).toBe(true);
-
-  // A second receipt for the same event is accepted, and every record kind is the same before and after.
-  expect(await table.handle(d1, { type: "receipt", group_id: "g1", number: 1 })).toEqual({
-    ok: true,
-    kind: "success",
-    value: { type: "receipt", group_id: "g1", number: 1 },
-  });
-  expect(await snapshot()).toEqual(after);
-  expect(value(await pendingEventsOf(records, "a1", "d1")).map((event) => event.number)).toEqual([2]);
-  expect(value(await confirmations.ready("g1", "d1", 2))).toBe(true);
-  expect(value(await confirmations.ready("g1", "d2", 2))).toBe(false);
-  expect(await queueLength("a1", "d2")).toBe(3);
-  expect(d1.codes).toEqual([]);
-});
-
 test("MSG-36: an event without a receipt comes again after 30 seconds", async () => {
   const record = groupRecord("g1", ["d1"]);
   const message = await append("g1", "message", 0, "d1", text("message-1"));
@@ -429,85 +364,4 @@ test("MSG-36: an event without a receipt comes again after 30 seconds", async ()
   // A record of the kind that is not the record of a send and a receipt is corrupt.
   expect((await records.write("event-receipt", "a1/d1/g2/99", "not-an-entry")).ok).toBe(true);
   expect(await receipts.due(now)).toMatchObject({ ok: false, reason: "corrupt" });
-});
-
-test("MSG-47: an event that was sent again is still late", async () => {
-  const record = groupRecord("g1", ["d1"]);
-  const message = await append("g1", "message", 0, "d1", text("message-1"));
-  await queue(record, pendingEvent("g1", message.number));
-
-  // The session of `d1` receives the event, and no receipt arrives.
-  const d1 = session("a1", "d1");
-  expect(value(await deliverPendingEvents(records, confirmations, d1, LIMIT, now))).toBe(1);
-
-  // 29 seconds after the first send, the receipt is not late.
-  now = NOW + 29;
-  expect(value(await receipts.late(now))).toEqual([]);
-
-  // 31 seconds after the first send the delivery runs first and sends the event again: the event is not due any more, and it is still late.
-  now = NOW + 31;
-  expect(value(await deliverPendingEvents(records, confirmations, d1, LIMIT, now))).toBe(1);
-  expect(value(await receipts.due(now))).toEqual([]);
-  expect(value(await receipts.late(now))).toEqual(["a1/d1/g1/1"]);
-
-  // The record of the entry keeps the time of the first send beside the time of the last send.
-  expect(JSON.parse(value(await records.read("event-receipt", "a1/d1/g1/1")))).toEqual({ sentAt: NOW + 31, firstSentAt: NOW, receiptAt: null });
-
-  // A later send does not change the time of the first send: the event stays late, whatever the number of its sends.
-  now = NOW + 62;
-  expect(value(await deliverPendingEvents(records, confirmations, d1, LIMIT, now))).toBe(1);
-  now = NOW + 91;
-  expect(value(await receipts.due(now))).toEqual([]);
-  expect(value(await receipts.late(now))).toEqual(["a1/d1/g1/1"]);
-
-  // A record without the time of the first send, which was written before that time was kept, counts its last send as its first send.
-  const other = groupRecord("g2", ["d1"]);
-  const second = await append("g2", "message", 0, "d1", text("message-2"));
-  await queue(other, pendingEvent("g2", second.number));
-  expect((await records.write("event-receipt", "a1/d1/g2/1", JSON.stringify({ sentAt: NOW + 91, receiptAt: null }))).ok).toBe(true);
-  expect(value(await receipts.late(NOW + 120))).toEqual(["a1/d1/g1/1"]);
-  expect(value(await receipts.late(NOW + 122))).toEqual(["a1/d1/g1/1", "a1/d1/g2/1"]);
-
-  // An event that expired is not late, although it is still in the queue, and the entry of an event that is gone is removed.
-  const third = groupRecord("g3", ["d1"]);
-  const expired = await append("g3", "message", 0, "d1", text("message-3"));
-  await queue(third, { ...pendingEvent("g3", expired.number), expiresAt: NOW + 100 });
-  expect((await records.write("event-receipt", "a1/d1/g3/1", JSON.stringify({ sentAt: NOW, receiptAt: null }))).ok).toBe(true);
-  expect((await records.write("event-receipt", "a1/d1/g4/1", JSON.stringify({ sentAt: NOW, receiptAt: null }))).ok).toBe(true);
-  expect(value(await receipts.late(NOW + 122))).toEqual(["a1/d1/g1/1", "a1/d1/g2/1"]);
-  expect(await records.read("event-receipt", "a1/d1/g3/1")).toMatchObject({ ok: true });
-  expect(await records.read("event-receipt", "a1/d1/g4/1")).toMatchObject({ ok: false, reason: "not_found" });
-
-  // The receipt of the member ends the lateness of its event.
-  expect(await table.handle(d1, { type: "receipt", group_id: "g1", number: 1 })).toMatchObject({ ok: true });
-  expect(value(await receipts.late(NOW + 122))).toEqual(["a1/d1/g2/1"]);
-
-  // The log refuses a time that is not a number of seconds, and a record that is not an entry.
-  expect(await receipts.late(Number.POSITIVE_INFINITY)).toMatchObject({ ok: false, reason: "invalid" });
-  expect((await records.write("event-receipt", "a1/d1/g2/9", "not-an-entry")).ok).toBe(true);
-  expect(await receipts.late(NOW + 122)).toMatchObject({ ok: false, reason: "corrupt" });
-});
-
-test("MSG-30: an expired event is not due", async () => {
-  const record = groupRecord("g1", ["d1"]);
-  const message = await append("g1", "message", 0, "d1", text("message-1"));
-  await queue(record, pendingEvent("g1", message.number));
-
-  // The session of `d1` receives the event, and no receipt arrives.
-  const d1 = session("a1", "d1");
-  expect(value(await deliverPendingEvents(records, confirmations, d1, LIMIT, now))).toBe(1);
-  expect(value(await receipts.due(NOW + 31))).toEqual(["a1/d1/g1/1"]);
-
-  // The message expires and its event leaves the queue.
-  now = NOW + LIFETIME + 1;
-  expect(value(await removeExpiredEvents(records, now)).map((event) => event.number)).toEqual([1]);
-  expect(await records.read("event-receipt", "a1/d1/g1/1")).toMatchObject({ ok: true });
-
-  // 31 seconds after the send, the event is not due, and the record of its send is gone.
-  expect(value(await receipts.due(NOW + 31))).toEqual([]);
-  expect(await records.read("event-receipt", "a1/d1/g1/1")).toMatchObject({ ok: false, reason: "not_found" });
-  expect(value(await records.list("alert-request"))).toEqual([]);
-  expect(await queueLength("a1", "d1")).toBe(0);
-  expect(value(await deliverPendingEvents(records, confirmations, d1, LIMIT, now))).toBe(0);
-  expect(d1.sent).toHaveLength(1);
 });

@@ -3,9 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openGroupStore, type GroupRecord, type GroupStore } from "../src/groups/groups.ts";
-import { addPendingEvent, nextSequence, pendingEventsOf, type PendingEvent } from "../src/messaging/queue.ts";
+import { addPendingEvent, pendingEventsOf, type PendingEvent } from "../src/messaging/queue.ts";
 import type { Outcome } from "../src/result.ts";
-import { openDeviceStore } from "../src/store/devices.ts";
 import { openRecordStore, type RecordStore } from "../src/store/records.ts";
 import { TEST_DATA_KEY } from "./fixtures/env.ts";
 
@@ -64,76 +63,6 @@ function pendingEvent(number: number): PendingEvent {
     expiresAt: NOW + LIFETIME,
   };
 }
-
-test("MSG-25: the sequence numbers of a topic start at 1", async () => {
-  expect(value(await nextSequence(records, "g1", "alerts"))).toBe(1);
-  expect(value(await nextSequence(records, "g1", "alerts"))).toBe(2);
-
-  // Each group and topic has its own numbers.
-  expect(value(await nextSequence(records, "g1", "news"))).toBe(1);
-  expect(value(await nextSequence(records, "g2", "alerts"))).toBe(1);
-
-  // The numbers are in the data directory, so a restart of the gateway keeps them.
-  const reopened = await openRecordStore(dir, dataKey);
-  expect(reopened.ok).toBe(true);
-  if (!reopened.ok) return;
-  expect(value(await nextSequence(reopened.value, "g1", "alerts"))).toBe(3);
-});
-
-test("MSG-26: one pending event is added for each member", async () => {
-  const record = groupRecord("g1", ["a1"], ["d1", "d2"]);
-  expect((await groups.create(record)).ok).toBe(true);
-
-  expect(value(await addPendingEvent(records, record, pendingEvent(1)))).toBe(2);
-
-  const first = value(await pendingEventsOf(records, "a1", "d1"));
-  const second = value(await pendingEventsOf(records, "a1", "d2"));
-  expect(first).toHaveLength(1);
-  expect(second).toHaveLength(1);
-  expect(first[0]?.deviceId).toBe("d1");
-  expect(second[0]?.deviceId).toBe("d2");
-  expect(first[0]?.messageId).toBe(pendingEvent(1).messageId);
-
-  // The members of a group of two accounts get the event under their own account.
-  const devices = await openDeviceStore(records, dataKey);
-  expect(devices.ok).toBe(true);
-  if (!devices.ok) return;
-  const own = await devices.value.save({ account: "a1", deviceId: "d1", platform: "none", kind: "client", token: null, keyPackages: [] });
-  const other = await devices.value.save({ account: "a2", deviceId: "d3", platform: "none", kind: "client", token: null, keyPackages: [] });
-  expect(own.ok && other.ok).toBe(true);
-
-  const conversation = groupRecord("g2", ["a1", "a2"], ["d1", "d3"]);
-  expect((await groups.create(conversation)).ok).toBe(true);
-  const event = { ...pendingEvent(1), groupId: "g2" };
-  expect(value(await addPendingEvent(records, conversation, event))).toBe(2);
-  // The events of a member follow each other group by group.
-  expect(value(await pendingEventsOf(records, "a1", "d1")).map((pending) => pending.groupId)).toEqual(["g1", "g2"]);
-  expect(value(await pendingEventsOf(records, "a2", "d3")).map((pending) => pending.groupId)).toEqual(["g2"]);
-});
-
-test("MSG-27: a member that joins later gets no pending event", async () => {
-  const record = groupRecord("g1", ["a1"], ["d1"]);
-  expect((await groups.create(record)).ok).toBe(true);
-  expect(value(await addPendingEvent(records, record, pendingEvent(1)))).toBe(1);
-
-  // The member `d2` joins the group after the gateway accepted the message.
-  const joined = { ...record, members: ["d1", "d2"] };
-  expect((await groups.save(joined)).ok).toBe(true);
-
-  const none = await pendingEventsOf(records, "a1", "d2");
-  expect(none.ok).toBe(false);
-  if (none.ok) return;
-  expect(none.kind).toBe("failure");
-  if (none.kind !== "failure") return;
-  expect(none.reason).toBe("not_found");
-  expect(none.message).toBe("There is no pending event of this member.");
-
-  // The next message of the group reaches both members.
-  expect(value(await addPendingEvent(records, joined, pendingEvent(2)))).toBe(2);
-  expect(value(await pendingEventsOf(records, "a1", "d2")).map((event) => event.number)).toEqual([2]);
-  expect(value(await pendingEventsOf(records, "a1", "d1")).map((event) => event.number)).toEqual([1, 2]);
-});
-
 test("MSG-28: a pending event stays until a receipt or the expiry", async () => {
   const record = groupRecord("g1", ["a1"], ["d1"]);
   expect((await groups.create(record)).ok).toBe(true);

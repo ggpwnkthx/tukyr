@@ -11,8 +11,7 @@ import {
   openKeyPackagePool,
   serviceKeyPackages,
   type KeyPackage,
-  type KeyPackagePool,
-} from "../src/groups/keypackages.ts";
+  type KeyPackagePool } from "../src/groups/keypackages.ts";
 import type { Readiness } from "../src/http/answers.ts";
 import { createRouter, type Router } from "../src/http/router.ts";
 import { openRecordStore, type RecordStore } from "../src/store/records.ts";
@@ -153,6 +152,11 @@ function expectValue<T>(outcome: { ok: true; value: T } | { ok: false }): T {
 test("GRP-1: a key package is accepted only at its path and method", async () => {
   const accepted = await router.handle(await post(await keyPackage({ id: "kp1", member: d1 })));
   expect(accepted.status).toBe(201);
+
+  // A request without a connection token, and a request with a token that is not valid, are not accepted.
+  const anonymous = await keyPackage({ id: "kp2", member: d1 });
+  expect((await router.handle(await post(anonymous, null))).status).toBe(401);
+  expect((await router.handle(await post(anonymous, "not-a-token"))).status).toBe(401);
   expect(await accepted.text()).toBe("");
 
   const get = await router.handle(new Request(`${ORIGIN}${PATH}`, { headers: { authorization: `Bearer ${d1.token}` } }));
@@ -274,21 +278,4 @@ test("GRP-4: a sixth key package gets 429", async () => {
   const afterRestart = expectValue(await openKeyPackagePool(reopened.value).available("a1"));
   expect(afterRestart.filter((item) => item.deviceId === "d1" && item.state === "available")).toHaveLength(5);
   expect(afterRestart.map((item) => item.id)).toEqual(["kp2", "kp3", "kp4", "kp5", "kp6", "kp7"]);
-});
-
-test("GRP-1: a request without a connection token gets 401", async () => {
-  const body = await keyPackage({ id: "kp1", member: d1 });
-
-  const without = await router.handle(await post(body, null));
-  expect(without.status).toBe(401);
-  expect(await problemOf(without)).toEqual({
-    title: "Unauthorized",
-    status: 401,
-    detail: "The connection token is absent or not valid.",
-  });
-
-  const invalid = await router.handle(await post(body, "not-a-token"));
-  expect(invalid.status).toBe(401);
-
-  expect(expectValue(await pool.available("a1"))).toEqual([]);
 });

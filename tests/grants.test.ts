@@ -17,8 +17,7 @@ import {
   TEST_DATA_KEY,
   TEST_OPERATOR_KEY_ID,
   TEST_OPERATOR_PRIVATE_KEY,
-  type TestEnv,
-} from "./fixtures/env.ts";
+  type TestEnv } from "./fixtures/env.ts";
 import { createTestIssuer, type TestIssuer } from "./fixtures/issuer.ts";
 import { createMemberKey, type MemberKey } from "./fixtures/member.ts";
 

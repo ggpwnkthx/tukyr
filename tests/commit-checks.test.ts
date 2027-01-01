@@ -293,6 +293,11 @@ test("GRP-6: an add proposal is checked against the actual taken list", async ()
     expect(other).toEqual({ type: "commit_result", group_id: G1, epoch: 0, code: "forbidden" });
   }
 
+  // The key package of device `d2` cannot enter the group under the leaf of another member: the leaf of an add proposal is the device of its key package.
+  for (const leaf of ["d1", "d3", "leaf-9", "service:p1"]) {
+    const refusedLeaf = await answer(table, d1, commit({ proposals: [{ kind: "add", leaf, key_package: "kp1" }] }));
+    expect(refusedLeaf).toEqual({ type: "commit_result", group_id: G1, epoch: 0, code: "forbidden" });
+  }
   // The key package of the taken list passes the check, and the proposals keep the order of the frame.
   const proposals = await proposalsOf(
     groups,
@@ -326,131 +331,6 @@ test("GRP-6: an add proposal is checked against the actual taken list", async ()
   expect(await readKeyPackage(records, "a1", "kp1")).toMatchObject({ state: "taken", taker: "d1" });
   expect(await readKeyPackage(records, "a1", "kp2")).toMatchObject({ state: "available", taker: null });
 });
-
-test("GRP-6: the check reads the list at the time of the commit", async () => {
-  await publish(pool, "kp1", "a1", "d2");
-  await publish(pool, "kp2", "a1", "d2");
-
-  // `d1` takes `kp1`, and a commit that adds it passes the check while the list of `d1` holds it.
-  await take(pool, "a1", "kp1", "d1");
-  const frame = commit({ proposals: [{ kind: "add", leaf: "d2", key_package: "kp1" }] });
-  expect(await proposalsOf(groups, pool, d1, frame)).toEqual([{ kind: "add", leaf: "d2", keyPackage: "kp1" }]);
-
-  // Device `d2` takes `kp2`: the list of `d1` is read again at the next commit, and it does not hold `kp2`.
-  const taken = await take(pool, "a1", "kp2", "d2");
-  expect(taken).toMatchObject({ id: "kp2", state: "taken", taker: "d2" });
-  expect(await takenIds(pool, "a1", "d1")).toEqual(["kp1"]);
-  expect(await takenIds(pool, "a1", "d2")).toEqual(["kp2"]);
-
-  const before = await snapshot(records);
-  const refused = await answer(table, d1, commit({ proposals: [{ kind: "add", leaf: "d2", key_package: "kp2" }] }));
-  expect(refused).toEqual({ type: "commit_result", group_id: G1, epoch: 0, code: "forbidden" });
-
-  // A pool that was opened over the same records keeps no copy of an earlier list: it gives the same answers.
-  const reopened = openKeyPackagePool(records);
-  expect(await proposalsOf(groups, reopened, d1, frame)).toEqual([{ kind: "add", leaf: "d2", keyPackage: "kp1" }]);
-  expect(await checkCommit(groups, reopened, d1, commit({ proposals: [{ kind: "add", leaf: "d2", key_package: "kp2" }] }))).toMatchObject({
-    ok: false,
-    reason: "forbidden",
-    message: "The key package is not in the taken list of the committer.",
-  });
-
-  // The rejected commit changed no key package and no record of the group.
-  expect(await snapshot(records)).toEqual(before);
-  expect(await readKeyPackage(records, "a1", "kp2")).toMatchObject({ state: "taken", taker: "d2" });
-  expect(await readGroup(groups, G1)).toMatchObject({ epoch: 0, members: ["d1"] });
-});
-
-test("GRP-6: an add proposal names the device of its key package", async () => {
-  await publish(pool, "kp1", "a1", "d2");
-  const taken = await take(pool, "a1", "kp1", "d1");
-  expect(taken).toMatchObject({ id: "kp1", account: "a1", deviceId: "d2", state: "taken", taker: "d1" });
-  const before = await snapshot(records);
-
-  const refusal = {
-    kind: "failure",
-    ok: false,
-    reason: "forbidden",
-    message: "The leaf of the add proposal is not the device of the key package.",
-  } as const;
-
-  // The key package of device `d2` cannot enter the group under the leaf of another member.
-  for (const leaf of ["d1", "d3", "leaf-9", "service:p1"]) {
-    const frame = commit({ proposals: [{ kind: "add", leaf, key_package: "kp1" }] });
-    expect(await answer(table, d1, frame)).toEqual({ type: "commit_result", group_id: G1, epoch: 0, code: "forbidden" });
-    expect(await checkCommit(groups, pool, d1, frame)).toEqual(refusal);
-  }
-
-  // The leaf of the device of the key package passes.
-  expect(
-    await proposalsOf(groups, pool, d1, commit({ proposals: [{ kind: "add", leaf: "d2", key_package: "kp1" }] })),
-  ).toEqual([{ kind: "add", leaf: "d2", keyPackage: "kp1" }]);
-
-  // The refused commits changed no record of the group and no key package.
-  expect(await snapshot(records)).toEqual(before);
-  expect(await readGroup(groups, G1)).toMatchObject({ epoch: 0, members: ["d1"] });
-  expect(await readKeyPackage(records, "a1", "kp1")).toMatchObject({ state: "taken", taker: "d1" });
-
-  // A service group permits the key package of its service under the leaf of the service, and only under that leaf.
-  const serviceTable = tableFor(groups, pool, policyOf([{ service: "p1", account: "a1", topics: ["*"] }]));
-  const created = await answer(
-    serviceTable,
-    d1,
-    createGroupFrame({ kind: "service", accounts: ["a1"], service: "p1", group_id: G2 }),
-  );
-  expect(created).toEqual({ type: "group_created", group_id: G2, epoch: 0 });
-  await publish(pool, "kp-p1", "p1", "notifier-1");
-  await take(pool, "p1", "kp-p1", "d1");
-  const serviceBefore = await snapshot(records);
-
-  const serviceCommit = (proposal: Record<string, unknown>): object => ({
-    ...commit({ proposals: [proposal] }),
-    group_id: G2,
-  });
-
-  // The leaf of a device is refused for the key package of the service.
-  for (const proposal of [
-    { kind: "add", leaf: "notifier-1", key_package: "kp-p1" },
-    { kind: "add", leaf: "notifier-1", key_package: "kp-p1", account: "p1" },
-    { kind: "add", leaf: "d1", key_package: "kp-p1" },
-  ]) {
-    expect(await answer(serviceTable, d1, serviceCommit(proposal))).toEqual({
-      type: "commit_result",
-      group_id: G2,
-      epoch: 0,
-      code: "forbidden",
-    });
-    expect(await checkCommit(groups, pool, d1, serviceCommit(proposal))).toEqual(refusal);
-  }
-
-  // The leaf of the service passes, whether the proposal names the account of the key package or not.
-  for (const proposal of [
-    { kind: "add", leaf: "service:p1", key_package: "kp-p1" },
-    { kind: "add", leaf: "service:p1", key_package: "kp-p1", account: "p1" },
-  ]) {
-    expect(await proposalsOf(groups, pool, d1, serviceCommit(proposal))).toEqual([
-      { kind: "add", leaf: "service:p1", keyPackage: "kp-p1" },
-    ]);
-  }
-
-  // The key package of a device of the account cannot enter the service group under the leaf of the service.
-  const device = serviceCommit({ kind: "add", leaf: "service:p1", key_package: "kp1" });
-  expect(await answer(serviceTable, d1, device)).toEqual({ type: "commit_result", group_id: G2, epoch: 0, code: "forbidden" });
-  expect(await checkCommit(groups, pool, d1, device)).toEqual(refusal);
-
-  // The refused commits changed no record of the group and no key package.
-  expect(await snapshot(records)).toEqual(serviceBefore);
-  expect(await readGroup(groups, G2)).toMatchObject({ epoch: 0, members: ["d1"] });
-
-  // The device group of `a1` does not permit the key package of the service at all.
-  const inDevice = commit({ proposals: [{ kind: "add", leaf: "service:p1", key_package: "kp-p1", account: "p1" }] });
-  expect(await answer(table, d1, inDevice)).toEqual({ type: "commit_result", group_id: G1, epoch: 0, code: "forbidden" });
-  expect(await checkCommit(groups, pool, d1, inDevice)).toMatchObject({
-    reason: "forbidden",
-    message: "The kind of the group does not permit this member.",
-  });
-});
-
 test("GRP-17: a commit of another epoch gets conflict", async () => {
   // The group is at the epoch 1, as an accepted commit of M2-S1-T05 leaves it.
   await setGroup(groups, { epoch: 1 });

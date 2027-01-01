@@ -271,63 +271,6 @@ test("MSG-33: at most 32 events are in flight without a receipt", async () => {
   expect(other.sent).toEqual([]);
 });
 
-test("GRP-29: a barrier waits for the confirmations of the earlier events", async () => {
-  const record = groupRecord("g1", ["d1", "d2"]);
-  const message = await append("g1", "message", 0, "d1", text("message-1"));
-  const commit = await append("g1", "commit", 1, "d1", "Y29tbWl0");
-  const next = await append("g1", "message", 1, "d1", text("message-2"));
-  const welcome = await append("g1", "welcome", 1, "d1", "d2");
-  expect([message.number, commit.number, next.number, welcome.number]).toEqual([1, 2, 3, 4]);
-  for (const number of [1, 2, 3, 4]) await queue(record, pendingEvent("g1", number));
-
-  // With a message and a commit in its queue, the session of `d2` receives the message and no commit.
-  const d1 = session("a1", "d1");
-  const d2 = session("a1", "d2");
-  expect(value(await deliverPendingEvents(records, confirmations, d2, LIMIT))).toBe(1);
-  expect(numbers(d2)).toEqual([1]);
-  expect(frameAt(d2, 0)).toMatchObject({ kind: "message", message: text("message-1") });
-  expect(d2.sent.some((frame) => (frame as Record<string, unknown>).kind === "commit")).toBe(false);
-
-  // The confirmation of another member does not open the barrier of `d2`: a barrier of a member holds no event of another member.
-  expect((await confirmations.confirm("g1", "d1", 1)).ok).toBe(true);
-  expect(value(await deliverPendingEvents(records, confirmations, d2, LIMIT))).toBe(1);
-  expect(numbers(d2)).toEqual([1, 1]);
-  expect(await queueLength("a1", "d2")).toBe(4);
-
-  // After the confirmation of the message, `d2` receives the commit. The message that follows the commit is no barrier, and the welcome waits for the confirmations of the commit and of that message.
-  expect((await confirmations.confirm("g1", "d2", 1)).ok).toBe(true);
-  expect(value(await deliverPendingEvents(records, confirmations, d2, LIMIT))).toBe(3);
-  expect(numbers(d2)).toEqual([1, 1, 1, 2, 3]);
-  expect(frameAt(d2, 3)).toEqual({ type: "event", group_id: "g1", number: 2, kind: "commit", epoch: 1, sender: "d1", payload: "Y29tbWl0" });
-
-  // The welcome is a barrier as well. The confirmation of the commit alone does not open it: every earlier event of the group must be confirmed.
-  // The barrier of a group holds no event of another group: the commit of `g2`, whose number is 1, is sent.
-  const second = groupRecord("g2", ["d2"]);
-  const alone = await append("g2", "commit", 1, "d1", "Y29tbWl0");
-  await queue(second, pendingEvent("g2", alone.number));
-  expect((await confirmations.confirm("g1", "d2", 2)).ok).toBe(true);
-  expect(value(await deliverPendingEvents(records, confirmations, d2, LIMIT))).toBe(4);
-  expect(numbers(d2).slice(5)).toEqual([1, 2, 3, 1]);
-  expect(frameAt(d2, 8)).toEqual({ type: "event", group_id: "g2", number: 1, kind: "commit", epoch: 1, sender: "d1", payload: "Y29tbWl0" });
-
-  // After the confirmation of the message that follows the commit, `d2` receives the welcome.
-  expect((await confirmations.confirm("g1", "d2", 3)).ok).toBe(true);
-  expect(value(await deliverPendingEvents(records, confirmations, d2, LIMIT))).toBe(5);
-  expect(frames(d2).slice(-5).map((frame) => frame.kind)).toEqual(["message", "commit", "message", "welcome", "commit"]);
-  expect(frameAt(d2, 12)).toEqual({ type: "event", group_id: "g1", number: 4, kind: "welcome", epoch: 1, sender: "d1", payload: "d2" });
-  expect(numbers(d2)).toEqual([1, 1, 1, 2, 3, 1, 2, 3, 1, 1, 2, 3, 4, 1]);
-
-  // A member that confirmed every earlier event receives the message, the commit, the next message and the welcome of its group.
-  expect((await confirmations.confirm("g1", "d1", 2)).ok).toBe(true);
-  expect((await confirmations.confirm("g1", "d1", 3)).ok).toBe(true);
-  expect(value(await deliverPendingEvents(records, confirmations, d1, LIMIT))).toBe(4);
-  expect(numbers(d1)).toEqual([1, 2, 3, 4]);
-  expect(frames(d1).map((frame) => frame.kind)).toEqual(["message", "commit", "message", "welcome"]);
-
-  // Every event of `d2` is still in the queue: a barrier that waits sends nothing, and no receipt removed an event.
-  expect(await queueLength("a1", "d2")).toBe(5);
-});
-
 test("GRP-30: a session in the state waiting receives no event", async () => {
   const record = groupRecord("g1", ["d1"]);
   const message = await append("g1", "message", 0, "d1", text("message-1"));

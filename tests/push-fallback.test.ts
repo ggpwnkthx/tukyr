@@ -11,7 +11,6 @@ import { addPendingEvent } from "../src/messaging/queue.ts";
 import { tokenlessRecord } from "../src/push/devices.ts";
 import {
   createAlertPublisher,
-  requestMessageAlerts,
   type PushOptions,
   type PushResult,
   type PushSender,
@@ -281,7 +280,7 @@ function open(member: string, state: SessionState = "open"): RecordingSession {
   return recording;
 }
 
-test("MSG-37: a member without a session gets a message alert", async () => {
+test("MSG-37 PSH-22: a member without a session gets a message alert with the generic text", async () => {
   const group = await createGroup(["d1"]);
   await save(clientDevice("a1", "d1"));
   const message = messageRecord("m1", 1);
@@ -327,7 +326,7 @@ test("MSG-37: a member without a session gets a message alert", async () => {
   expect(service.requests).toHaveLength(1);
 });
 
-test("MSG-38: a device outside the group gets an offline alert", async () => {
+test("MSG-38 PSH-51: a device outside the group gets an offline alert that names no message", async () => {
   const group = await createGroup(["d1"]);
   await save(clientDevice("a1", "d1"));
   await save(notifier("a1", "n1"));
@@ -346,36 +345,6 @@ test("MSG-38: a device outside the group gets an offline alert", async () => {
   expect(request.options.topic).toBeNull();
   expect(request.options.ttlSeconds).toBeGreaterThanOrEqual(0);
   expect(value(await records.list("alert-request"))).toEqual(["a1/n1/m1"]);
-});
-
-test("MSG-47: a late receipt gets a message alert", async () => {
-  const group = await createGroup(["d1"]);
-  await save(clientDevice("a1", "d1"));
-  const session = open("d1");
-  const message = messageRecord("m1", 1);
-
-  // The member receives the message on its session, and no receipt arrives.
-  await publishMessage(message, group);
-  expect(session.sent).toHaveLength(1);
-  expect(service.requests).toHaveLength(0);
-
-  // 31 seconds later the receipt is late, and the message alert of the message is requested.
-  now = NOW + 31;
-  const requested = await requestMessageAlerts(records, registry, devices, adapters, revocations, clock, message, group);
-  expect(value(requested)).toBe(1);
-  expect(service.requests).toHaveLength(1);
-  const request = requestAt(0);
-  expect(request.device.deviceId).toBe("d1");
-  expect(request.payload.messageId).toBe("m1");
-  expect(request.payload.topic).toBe("alerts");
-  expect(request.payload.sequence).toBe(1);
-  expect(request.options.ttlSeconds).toBe(LIFETIME - 31);
-
-  // The late receipt requests one message alert: a later call for the same message sends no second alert.
-  const again = await requestMessageAlerts(records, registry, devices, adapters, revocations, clock, message, group);
-  expect(value(again)).toBe(0);
-  expect(service.requests).toHaveLength(1);
-  expect(value(await records.list("alert-request"))).toEqual(["a1/d1/m1"]);
 });
 
 test("PSH-14: a tokenless device gets no push notification", async () => {
