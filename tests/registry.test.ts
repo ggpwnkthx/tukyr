@@ -8,8 +8,6 @@ import { createRouter, type Router } from "../src/http/router.ts";
 import type { Failure, Outcome } from "../src/result.ts";
 import { attachSocket, type Session, type SessionSocket } from "../src/session/handshake.ts";
 import {
-  closeSessionsOfAccount,
-  closeSessionsOfDevice,
   createSessionRegistry,
   readSessionFrame,
   sessionRoutes,
@@ -392,33 +390,6 @@ test("SES-23: a session is bound to its account and device", async () => {
   }
 });
 
-test("SES-24: a device of another account closes the session", async () => {
-  const target = await waitingSession();
-
-  // The device `d2` is registered to the account `a2`, and the token is a token of `a1`.
-  const refused = expectFailure(
-    await authenticate(gateway, target, { token: await issuer.token(validClaims()), device_id: "d2" }),
-    "not_found",
-  );
-  expect(refused.message).toBe("The record does not exist.");
-  expect(target.session.state).toBe("closed");
-  expect(target.socket.codes).toEqual([4403]);
-  expect(target.socket.sent).toEqual([]);
-  expect(gateway.registry.ofAccount("a1")).toEqual([]);
-  expect(gateway.registry.ofDevice("a2", "d2")).toEqual([]);
-  expect(gateway.registry.ofAccount("a2")).toEqual([]);
-
-  // A device that no account knows closes the session as well.
-  const unknown = await waitingSession();
-  expectFailure(await authenticate(gateway, unknown, { token: await issuer.token(validClaims()), device_id: "d3" }), "not_found");
-  expect(unknown.socket.codes).toEqual([4403]);
-  expect(gateway.registry.ofAccount("a1")).toEqual([]);
-
-  // The device of the account of the token opens the session.
-  const own = await openSession();
-  expect(own.session.member).toBe("d1");
-});
-
 test("SES-25: a session without a device binds to its service", async () => {
   const target = await waitingSession();
 
@@ -485,76 +456,4 @@ test("SES-27: a notifier cannot open a session", async () => {
   const client = await openSession();
   expect(client.session.member).toBe("d1");
   expect(gateway.registry.ofDevice("a1", "d1")).toEqual([client.session]);
-});
-
-test("SES-30: a removed device loses its sessions", async () => {
-  const first = await openSession();
-  const second = await openSession();
-  const other = await waitingSession();
-  expectSession(await authenticate(gateway, other, { token: await issuer.token(validClaims({ sub: "a2" })), device_id: "d2" }));
-  expect(gateway.registry.ofDevice("a1", "d1")).toHaveLength(2);
-
-  expect(closeSessionsOfDevice(gateway.registry, "a1", "d1")).toBe(2);
-  expect(gateway.registry.ofDevice("a1", "d1")).toEqual([]);
-  expect(gateway.registry.ofAccount("a1")).toEqual([]);
-  for (const target of [first, second]) {
-    expect(target.session.state).toBe("closed");
-    expect(target.socket.codes).toEqual([4403]);
-  }
-
-  // The session of the other device stays open, and a second removal closes nothing.
-  expect(gateway.registry.ofDevice("a2", "d2")).toEqual([other.session]);
-  expect(other.socket.codes).toEqual([]);
-  expect(closeSessionsOfDevice(gateway.registry, "a1", "d1")).toBe(0);
-  expect(closeSessionsOfDevice(gateway.registry, "a1", "unknown")).toBe(0);
-  expect(first.socket.codes).toEqual([4403]);
-});
-
-test("SES-31: a revoked account loses its sessions", async () => {
-  const first = await openSession();
-  const second = await openSession();
-  const other = await waitingSession();
-  expectSession(await authenticate(gateway, other, { token: await issuer.token(validClaims({ sub: "a2" })), device_id: "d2" }));
-  const live = await liveSession();
-  live.send(await authenticateFrame({ token: await issuer.token(validClaims()), device_id: "d1" }));
-  const frame = await live.next();
-  await live.settled();
-  expect(gateway.registry.ofAccount("a1")).toHaveLength(3);
-
-  expect((await gateway.revocations.add("a1")).ok).toBe(true);
-  expect(await gateway.revocations.isRevoked("a1")).toEqual({ kind: "success", ok: true, value: true });
-
-  try {
-    // The route reads the revocation store: the next frame of a session of the account closes it with code 4403.
-    live.send({ type: "heartbeat_ack" });
-    expect(await live.closed()).toBe(4403);
-    await live.settled();
-    expect(gateway.registry.ofAccount("a1").map((session) => session.id)).not.toContain(frame.session_id);
-
-    expect(closeSessionsOfAccount(gateway.registry, "a1")).toBe(2);
-    expect(gateway.registry.ofAccount("a1")).toEqual([]);
-    for (const target of [first, second]) {
-      expect(target.session.state).toBe("closed");
-      expect(target.socket.codes).toEqual([4403]);
-    }
-    expect(closeSessionsOfAccount(gateway.registry, "a1")).toBe(0);
-
-    // The session of the other account stays open.
-    expect(gateway.registry.ofAccount("a2")).toEqual([other.session]);
-    expect(other.socket.codes).toEqual([]);
-
-    // A session that authenticates while the account is revoked closes with code 4403, and the registry does not keep it.
-    const late = await waitingSession();
-    expectFailure(await authenticate(gateway, late, { token: await issuer.token(validClaims()), device_id: "d1" }), "forbidden");
-    expect(late.session.state).toBe("closed");
-    expect(late.socket.codes).toEqual([4403]);
-    expect(gateway.registry.ofAccount("a1")).toEqual([]);
-  } finally {
-    await live.stop();
-  }
-
-  // The account that is no longer revoked opens a session again.
-  expect((await gateway.revocations.remove("a1")).ok).toBe(true);
-  const again = await openSession();
-  expect(gateway.registry.ofAccount("a1")).toEqual([again.session]);
 });

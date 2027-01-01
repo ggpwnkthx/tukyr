@@ -166,7 +166,7 @@ afterEach(() => {
   rmSync(dataDir, { recursive: true, force: true });
 });
 
-test("GTW-18: a restart keeps the epoch and the members", async () => {
+test("GTW-17 GTW-18: a restart keeps the epoch and the members", async () => {
   // A commit adds a member, and one message follows it.
   const added = await pool.add(keyPackage("kp1", "a1", "d2"));
   if (!added.ok) throw new Error("The key package of the test cannot be stored.");
