@@ -28,8 +28,8 @@ How to read a sprint entry:
 | M4-S1 | Token exchange and bound sign-in | 64 |
 | M5-S1 | Identity keys and invite links | 41 |
 | M5-S2 | Private conversations | 44 |
-| M6-S1 | Group chats | 34 |
-| Total | 10 sprints | 429 |
+| M6-S1 | Group chats | 41 |
+| Total | 10 sprints | 436 |
 
 ## M1 gateway
 
@@ -215,7 +215,7 @@ Expected result: `chat created by a1`, `a2 and a3 joined the chat`, `message of 
 ### M6-S1 Group chats
 
 - Goal: Up to 100 accounts exchange messages in a chat whose admins control the members.
-- Requirements: LIB 25, 42; CHT 1-28; MSG 48-51
+- Requirements: LIB 25, 42; CHT 1-35; MSG 48-51
 - Specifications: docs/specs/chats/group-chats.md, docs/specs/client/client-library.md, docs/specs/messaging/messaging.md
 - Depends on: M5-S2
 - Deliveries:

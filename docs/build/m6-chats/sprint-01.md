@@ -3,9 +3,9 @@
 Milestone: M6 group chats
 Sprint: M6-S1
 Depends on: M5-S2
-Requirements: LIB 25, 42; CHT 1-28; MSG 48-51
+Requirements: LIB 25, 42; CHT 1-35; MSG 48-51
 Specifications: docs/specs/chats/group-chats.md, docs/specs/client/client-library.md, docs/specs/messaging/messaging.md
-Tasks: 10
+Tasks: 12
 New dependencies: none
 
 ## Goal
@@ -476,6 +476,83 @@ Expected: `0 fail`; exit code 0.
 **Done when**
 - [ ] A conversation that the blocked account starts again works after `unblock`.
 
+### M6-S1-T11 Leave and join a chat with encrypted content
+
+- Size: medium
+- Depends on: M6-S1-T07
+- Implements: CHT-29, CHT-30, CHT-31, CHT-32, CHT-33
+- Read: docs/specs/chats/group-chats.md section 4.3 "Two checks of each rule"
+- Files: change `src/chats/roles.ts`; change `src/client/chats.ts`; change `src/client/mls.ts`; change `src/client/inbox.ts`; change `tests/client-chats.test.ts`
+- Gives: none
+- Uses: none
+
+**Goal.** A member that was not connected accepts each correct commit. A replaced device comes back without an action of the person.
+
+**Steps**
+1. A `chat_leave` frame has the optional fields `epoch` and `message`. In the lock of the group, queue the message for the accounts that stay, then apply the leave.
+2. `decide` with `false` encrypts the content `chat_leave` for that frame. After a wrong epoch, process the next events and try again at most 5 times.
+3. Put an account into `left` only for the content `chat_leave` of that account. A commit that adds the account again takes it out.
+4. Put the chat state into the extension of the group info. A new member stores it with the chat, and no state is `null`.
+5. If a `group_sync` frame names a new device and the old leaf of one account, an admin commits the replacement. If the leaf is gone already, do nothing.
+6. `send` commits only leaves of accounts in `left`. Each call ends with a result.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `CHT-29 CHT-30 CHT-31: a member that was not connected follows a leave` | `tests/client-chats.test.ts` | `a4` receives the message, and the number of `commit_invalid` frames is `0`. |
+| `CHT-32: a new member knows the chat state at once` | same | `a5` applies the commit of the second admin and has the chat name. |
+| `CHT-33: an admin replaces the leaf of a replaced device` | same | `a2` sends a message before and after the replacement, and the new device of `a3` receives `1` message. |
+
+**Acceptance**
+
+```sh
+bun test tests/client-chats.test.ts
+bun run check
+```
+
+Expected: `9 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] No claim of the gateway changes `left`.
+
+### M6-S1-T12 Keep a chat when one device fails
+
+- Size: medium
+- Depends on: M6-S1-T11
+- Implements: CHT-34, CHT-35
+- Read: docs/specs/chats/group-chats.md section 4.3 "Two checks of each rule"
+- Files: change `src/groups/sync.ts`; change `src/gateway.ts`; change `src/client/inbox.ts`; change `src/client/chats.ts`; create `tests/chat-recovery.test.ts`
+- Gives: none
+- Uses: none
+
+**Goal.** One device that fails, or a member with bad intentions, cannot stop a chat of 100 accounts.
+
+**Steps**
+1. For the kind `chat`, a `commit_invalid` frame does not mark the group as broken. Store the leaf of the sender as a leaf to replace, and remove it with the next commit that removes it.
+2. Name the leaf in the removals and its key package in the additions of the `group_sync` frame.
+3. An admin replaces the leaf with the step of M6-S1-T11.
+4. A device whose chat is stalled accepts a new welcome of that chat and keeps its decision, its stored messages and its timer.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `CHT-34: a report of one device does not stop a chat` | `tests/chat-recovery.test.ts` | After the frame of `a2`, `a1` and `a3` exchange `2` messages. |
+| `CHT-35: a stalled device joins again` | same | `a2` receives the message after the commit of the admin, and its request is not asked again. |
+
+**Acceptance**
+
+```sh
+bun test tests/chat-recovery.test.ts
+bun run check
+```
+
+Expected: `2 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] The rules of the other three kinds have no change.
+
 ## Carried
 
 None.
@@ -491,7 +568,7 @@ bun run check
 bun test tests/chats.test.ts tests/chat-members.test.ts tests/chat-roles.test.ts tests/chat-publish.test.ts tests/chat-tree.test.ts tests/client-chatstate.test.ts tests/client-chats.test.ts tests/demo-m6-s1.test.ts tests/blocks.test.ts
 ```
 
-Expected: exit code 0; `32 pass`, `0 fail`.
+Expected: exit code 0; `37 pass`, `0 fail`.
 
 ## Demonstration
 
@@ -520,3 +597,5 @@ Sprint list: none
 | M6-S1-T08 | none | The project has no catalog of skills. |
 | M6-S1-T09 | none | The project has no catalog of skills. |
 | M6-S1-T10 | none | The project has no catalog of skills. |
+| M6-S1-T11 | none | The project has no catalog of skills. |
+| M6-S1-T12 | none | The project has no catalog of skills. |

@@ -77,6 +77,11 @@ The chat state holds the roles, the post policy and the chat name.
 An admin sends the chat state as encrypted content.
 Thus the gateway sees the accounts, the roles and the post policy, and it never sees the chat name.
 
+The gateway cannot prove that an account left, and a member that was not connected does not learn it from the gateway.
+Thus the account that leaves tells it with encrypted content, which reaches each member before the commit that removes the leaf.
+A welcome message carries the chat state, so that a new member can check the next commit.
+One device that cannot process a commit does not stop the chat: an admin adds that device again.
+
 ### 4.4 The introduction of a member
 
 The members of a chat do not all trade invite links with each other.
@@ -109,6 +114,8 @@ The welcome message carries the hash of the tree, thus the gateway cannot replac
 - **CHT-8** When an account sends a `chat_leave` frame, the gateway must send it no later event of the chat.
 - **CHT-9** After an account leaves, the gateway must name its leaves in the removals of a `group_sync` frame.
 - **CHT-10** The gateway must accept a commit of each member that removes the leaf of an account that left.
+- **CHT-30** The gateway must give the message of a `chat_leave` frame to each account that stays, under each post policy.
+- **CHT-34** After a `commit_invalid` frame for a chat, the gateway must keep the chat and name the sender as a removal.
 
 ### Roles and post policy
 
@@ -139,6 +146,11 @@ The welcome message carries the hash of the tree, thus the gateway cannot replac
 - **CHT-25** If the person declines the message request of a chat, the client library must send a `chat_leave` frame.
 - **CHT-26** The client library must pin an unknown member as `introduced` only if a pinned admin added that member.
 - **CHT-27** Before the client library sends a message, it must commit each pending removal that its role permits.
+- **CHT-29** When the person leaves a chat, the client library must put encrypted content that says so into the `chat_leave` frame.
+- **CHT-31** The client library must take an account as left only from encrypted content of that account.
+- **CHT-32** The client library must put the chat state into the encrypted part of each welcome message of a chat.
+- **CHT-33** When an account of a chat replaces its device, the client library of an admin must replace its leaf.
+- **CHT-35** If a device cannot process a commit of a chat, its client library must join again with a new welcome message.
 
 ## 6. Verification
 
@@ -172,3 +184,7 @@ The welcome message carries the hash of the tree, thus the gateway cannot replac
 | CHT-25 | Decline the message request of a chat. Make sure that the gateway receives a `chat_leave` frame and the storage holds no message of the chat. |
 | CHT-26 | Add `a3` as the admin `a1`, whom `a2` knows. Make sure that `a2` holds `a3` in the state `introduced`. Let an unknown account add `a4`. Make sure that `a2` refuses the commit. |
 | CHT-27 | Leave the chat as `a3` and send a message as `a2`. Make sure that the commit that removes `a3` comes before the message. |
+| CHT-29, CHT-30, CHT-31 | Set the post policy to `admins` and close the session of `a4`. Leave as `a3`, send a message as the admin and open the session of `a4`. Make sure that `a4` receives the message. |
+| CHT-32 | Add `a5` as `a1` and remove `a3` as the second admin before `a1` sends the next frame. Make sure that `a5` knows the chat name and applies the commit. |
+| CHT-33 | Replace the device of `a3`. Make sure that an admin adds the new device without a call of the application, and that `a2` can send messages at each time. |
+| CHT-34, CHT-35 | Send a `commit_invalid` frame as `a2`. Make sure that `a1` and `a3` exchange messages, and that `a2` receives messages again after the commit of an admin. |

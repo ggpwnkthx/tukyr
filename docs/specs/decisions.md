@@ -165,6 +165,7 @@ A `cnf` claim that holds a key which the gateway does not accept is refused as `
 | D-42 | The library removes a device of a contact only together with its replacement. A device that is lost and not replaced stays a member. | Decision of the orchestrator, because a false removal by the gateway would end the conversation for the contact. | LIB-40 of Client library. | Decided 2027-01-01 |
 | D-43 | A text whose answer is not known moves into the new conversation when a conversation breaks, and it can arrive two times. | Decision of the orchestrator, because the other choice loses the text without a report. | LIB-15 and LIB-23 of Client library. | Decided 2027-01-01 |
 | D-44 | A block is invisible to the blocked account. The gateway learns the block and only stops the push notifications. | Statement of the project owner. The block at the gateway is a decision of the orchestrator, because a push notification of a blocked sender would still disturb the person. | LIB-24, LIB-26 and LIB-42 of Client library and MSG-48 to MSG-51 of Messaging. | Decided 2027-01-02 |
+| D-45 | Leaving a chat is encrypted content of the account that leaves, and no device can stop a chat for the others. | Decision of the orchestrator after the review of the client library: a member that was not connected refused the commit for an account that left, and the gateway marked the chat as broken for all. | CHT-29 to CHT-35 of Group chats. | Decided 2027-01-02 |
 
 ## 10. Group chats
 
