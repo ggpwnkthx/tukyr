@@ -165,6 +165,7 @@ import { inviteRoutes, openInviteStore, type InviteStore } from "./invites/invit
 import { redemptionRoutes } from "./invites/redemptions.ts";
 import { logEvent } from "./logger.ts";
 import { stopGateway, trackOpenSessions } from "./main.ts";
+import { blockRoutes, openBlockStore, type BlockStore } from "./messaging/blocks.ts";
 import { deliverPendingEvents, receiptHandler, type DeliveryLimits } from "./messaging/delivery.ts";
 import { grantRoutes, openGrantStore, type GrantStore } from "./messaging/grants.ts";
 import { openIdempotencyStore, type IdempotencyStore } from "./messaging/idempotency.ts";
@@ -306,6 +307,8 @@ interface Stores {
   eventLog: EventLog;
   confirmations: ConfirmationLog;
   grants: GrantStore;
+  /** The blocks of the accounts, which stop the push notifications for the events of a blocked sender. */
+  blocks: BlockStore;
   invites: InviteStore;
   topics: TopicStore;
   idempotency: IdempotencyStore;
@@ -516,6 +519,7 @@ export async function startGateway(
     clock,
     readGroup,
     alertLimits,
+    stores.blocks,
   );
   const publishStores: PublishStores = {
     policy: config.publishPolicy,
@@ -592,7 +596,7 @@ export async function startGateway(
       name: "late_alerts",
       seconds: LATE_ALERTS_SECONDS,
       run: () =>
-        requestLateAlerts(stores.records, stores.devices, adapters, revocations, clock, readGroup, alertLimits),
+        requestLateAlerts(stores.records, stores.devices, adapters, revocations, clock, readGroup, alertLimits, stores.blocks),
     },
     {
       name: "expired_events",
@@ -668,6 +672,7 @@ async function openStores(config: Config, dataKey: CryptoKey, clock: Clock): Pro
     eventLog: openEventLog(records),
     confirmations: openConfirmationLog(records),
     grants: openGrantStore(records),
+    blocks: openBlockStore(records),
     invites: openInviteStore(records, clock),
     topics: openTopicStore(records, config.messageMaxTtlSeconds),
     idempotency: openIdempotencyStore(records, config.idempotencyKeyLifetimeSeconds),
@@ -910,6 +915,7 @@ function registerRoutes(router: Router, parts: RouteParts): void {
   serviceKeyPackages(router, stores.pool, checks.bound, checks.plain, config.maxAvailableKeyPackages);
   keyPackageRoutes(router, stores.pool, checks.bound);
   grantRoutes(router, stores.grants, checks.bound, checks.operator);
+  blockRoutes(router, stores.blocks, checks.bound, checks.operator);
   inviteRoutes(router, stores.invites, checks.bound, clock);
   redemptionRoutes(router, stores.invites, stores.grants, checks.bound, clock);
   topicRoutes(router, stores.topics, checks.bound, checks.operator, config.messageMaxTtlSeconds);
