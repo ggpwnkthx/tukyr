@@ -79,6 +79,8 @@ interface ExchangeInput {
   member: MemberKey;
   /** The device of the request. A device that is absent or `null` asks for the token of a service. */
   deviceId?: string | null;
+  /** The purpose of the request, if the test gives one. */
+  purpose?: string;
   /** The binding proof, if the test makes its own. */
   bindingProof?: string;
   /** The signature proof, if the test makes its own. `null` sends no `DPoP` header. */
@@ -332,6 +334,7 @@ async function harness(
         id_token: pair.idToken,
         binding_proof: bindingProof,
         ...(deviceId === undefined ? {} : { device_id: deviceId }),
+        ...(input.purpose === undefined ? {} : { purpose: input.purpose }),
       });
     const headers = new Headers({ "content-type": "application/json" });
     const authorization = input.authorization === undefined ? `DPoP ${pair.accessToken}` : input.authorization;
@@ -996,7 +999,13 @@ describe("the token exchange", () => {
     const h = await harness();
     await devices(h);
     const { bound, member, pair } = await memberOf(h);
+    const registration = await minted(await h.exchange({ pair, bound, member, deviceId: "d1", purpose: "device_registration" }));
+    // The gateway accepts the registration token and refuses the empty body.
+    expect((await h.call("POST", "/v1/devices", registration.token, member)).status).toBe(400);
     expect((await h.operator("POST", "/v1/accounts/a1/revocation")).status).toBe(204);
+
+    // A registration token that the gateway minted before the revocation is refused as well.
+    expect((await h.call("POST", "/v1/devices", registration.token, member)).status).toBe(401);
 
     const detail = await expectProblem(await h.exchange({ pair, bound, member, deviceId: "d1" }), 403, "Account revoked");
     expect(detail).toBe("The account of the token pair is revoked.");

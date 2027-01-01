@@ -478,7 +478,7 @@ function loadFrom(overrides: Record<string, string | undefined>): Outcome<Config
   }
 }
 
-test("GTW-77 GTW-78 GTW-79 GTW-81: a registration token registers the device of its claim, with a valid proof of possession", async () => {
+test("GTW-77 GTW-78 GTW-79 GTW-81 PSH-53: a registration token registers the device of its claim, with a valid proof of possession", async () => {
   const h = await harness();
   const { bound, member: key, pair } = await memberOf(h);
 
@@ -507,6 +507,21 @@ test("GTW-77 GTW-78 GTW-79 GTW-81: a registration token registers the device of 
   // Without a proof of possession the token registers nothing (GTW-81).
   await expectProblem(await h.register(token, null, clientDevice("d1")), 401, "Unauthorized");
   expect(h.deviceRecords()).toEqual(["a1%2Fd1"]);
+
+  // The proof of another key, a proof for another request or another token, and a used proof are refused (GTW-81).
+  const other = await createMemberKey();
+  const used = await key.proof({ method: "POST", url: DEVICES_URL, token }, h.clock);
+  expect((await h.register(token, key, clientDevice("d1"), used)).status).toBe(200);
+  const proofs = [
+    await other.proof({ method: "POST", url: DEVICES_URL, token }, h.clock),
+    await key.proof({ method: "GET", url: DEVICES_URL, token }, h.clock),
+    await key.proof({ method: "POST", url: `${ORIGIN}/v1/other`, token }, h.clock),
+    await key.proof({ method: "POST", url: DEVICES_URL, token: pair.accessToken }, h.clock),
+    used,
+  ];
+  for (const proof of proofs) {
+    await expectProblem(await h.register(token, key, clientDevice("d1"), proof), 401, "Unauthorized");
+  }
 
   // A token of the token issuer with the scope device_registration is no registration token (GTW-81).
   const issuerKey = await createMemberKey();
