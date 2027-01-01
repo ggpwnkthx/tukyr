@@ -430,7 +430,7 @@ Expected: `8 pass`, `0 fail`; exit code 0.
 - Read: docs/specs/client/client-library.md section 4.5 "Disappearing messages"
 - Files: create `src/client/timers.ts`; create `tests/client-timers.test.ts`
 - Gives:
-  - `Timers` in `src/client/timers.ts`: `interface Timers { set(groupId: string, seconds: number | null): Promise<Outcome<void>>; started(messageId: string, seconds: number): Promise<Outcome<void>>; sweep(): Promise<Outcome<string[]>> }`
+  - `Timers` in `src/client/timers.ts`: `interface Timers { set(groupId: string, seconds: number | null): Promise<Outcome<void>>; started(messageId: string, seconds: number): Promise<Outcome<void>>; sweep(): Promise<Outcome<string[]>>; close(): void }`
   - `openTimers` in `src/client/timers.ts`: `openTimers(outbox: Outbox, groups: GroupBook, store: SealedStore, clock: Clock, deleted: (messageId: string) => void): Timers`
 - Uses:
   - `GroupEntry` in `src/client/groups.ts`: `interface GroupEntry { kind: string; accounts: string[]; state: GroupState | null; number: number; sequence: number | null; pending: PendingCommit | null; outgoing: OutgoingMessage[]; undelivered: ClientEvent[]; timer: number | null; stalled: boolean }` (M5-S2-T05)
@@ -501,8 +501,8 @@ Expected: `5 pass`, `0 fail`; exit code 0.
 **Steps**
 1. Create `src/client/client.ts`. `createClient` opens the storage, the identity, the contacts and the tokens. Then it calls `ensureDevice`, and it opens each other part after the parts that it needs.
 2. If one step gives no success, close each part that is open and give the result of that step.
-3. `invite` and `redeem` of `Client` call the functions of `Invitations`.
-4. Register each handler before the connection opens, so that no event of the first session is lost.
+3. `invite` and `redeem` of `Client` call the functions of `Invitations`. `send` puts the `timer` of the `GroupEntry` into the content of each message. `close` ends the timers and the connection.
+4. Register each handler and wait for the first `sweep` before the connection opens, so that no event of the first session is lost and no ended message is shown.
 5. Create `scripts/demo-m5-s2.ts` with `runConversationDemo`. Two clients trade a link, exchange two texts and set a timer.
 6. Read the data directory of the gateway during the run and search for the two texts.
 7. Write the five lines of the section Demonstration and stop each process.
