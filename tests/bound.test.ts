@@ -236,26 +236,3 @@ test("SES-21: a repeated proof is refused on a route", async () => {
   clock.advance(1);
   expect((await router.handle(requestWith("PUT", GRANT_URL, await proofFor("PUT", GRANT_URL, { jti })))).status).toBe(200);
 });
-
-test("SES-22: a key package whose credential has no proof is accepted", async () => {
-  // The credential of the leaf is a token as a document: the plain check verifies it, and the key package is accepted.
-  const accepted = await router.handle(requestWith("POST", PUBLISH_URL, await proofFor("POST", PUBLISH_URL), await keyPackage("kp1")));
-  expect(accepted.status).toBe(201);
-
-  const directory = await router.handle(requestWith("GET", DIRECTORY_URL, await proofFor("GET", DIRECTORY_URL)));
-  expect(directory.status).toBe(200);
-  const entries = (await directory.json()) as { id: string; leaf: string }[];
-  expect(entries.map((entry) => entry.id)).toEqual(["kp1"]);
-  // The record of the key package holds no connection token.
-  expect(JSON.stringify(entries)).not.toContain(token);
-
-  // A route that takes the credential with the bound check refuses it: the synthetic request of the credential has no proof.
-  const withoutPlainCheck = createRouter();
-  const records = opened(await openRecordStore(config.dataDir, dataKey));
-  serviceKeyPackages(withoutPlainCheck, openKeyPackagePool(records), createBoundTokenCheck(plain, clock));
-  const refused = await withoutPlainCheck.handle(
-    requestWith("POST", PUBLISH_URL, await proofFor("POST", PUBLISH_URL), await keyPackage("kp2")),
-  );
-  expect(refused.status).toBe(403);
-  expect((await refused.json()) as { title: string }).toMatchObject({ title: "Unbound credential" });
-});

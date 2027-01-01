@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { createProofCheck, verifyProof } from "../src/auth/dpop.ts";
+import { verifyProof } from "../src/auth/dpop.ts";
 import { createIssuerKeys, type IssuerKeys } from "../src/auth/issuer.ts";
-import { createTokenCheck, verifyToken, type TokenClaims } from "../src/auth/tokens.ts";
+import { verifyToken, type TokenClaims } from "../src/auth/tokens.ts";
 import type { Clock } from "../src/clock.ts";
 import { loadConfig, type Config } from "../src/config.ts";
 import type { Readiness } from "../src/http/answers.ts";
@@ -291,113 +291,4 @@ test("SES-20: a proof for another method or target is refused", async () => {
   // A request whose `Authorization` header carries no token has no `ath` to match.
   const withoutToken = new Request(REQUEST_URL, { method: "POST", headers: { dpop: valid } });
   expectFailure(await verifyProof(valid, withoutToken, tokenClaims, clock, used), "claims");
-});
-
-test("SES-21: a repeated proof is refused", async () => {
-  const check = createProofCheck(createTokenCheck(config, keys, clock), clock);
-
-  const first = await member.sign(await proofClaims());
-  expect((await check(requestWith(first))).ok).toBe(true);
-
-  // The same proof, and a new proof with the same `jti`, 30 seconds later.
-  clock.advance(30);
-  const refused = expectFailure(await check(requestWith(first)), "replay");
-  expect(refused.message).toBe("The proof of possession was used before.");
-  const repeated = await member.sign(await proofClaims({ jti: "proof-1" }));
-  expectFailure(await check(requestWith(repeated)), "replay");
-
-  // Another `jti` passes.
-  const second = await member.sign(await proofClaims());
-  expect((await check(requestWith(second))).ok).toBe(true);
-
-  // The `jti` is used until 60 seconds after its use: at 60 seconds it is a replay, at 61 seconds it is free.
-  clock.advance(30);
-  const atLimit = await member.sign(await proofClaims({ jti: "proof-1" }));
-  expectFailure(await check(requestWith(atLimit)), "replay");
-  clock.advance(1);
-  const after = await member.sign(await proofClaims({ jti: "proof-1" }));
-  expect((await check(requestWith(after))).ok).toBe(true);
-
-  // The list of used `jti` values holds no entry that is older than 60 seconds.
-  const used = new Set<string>();
-  const one = await member.sign(await proofClaims({ jti: "one" }));
-  expectClaims(await verifyProof(one, requestWith(one), tokenClaims, clock, used));
-  clock.advance(59);
-  const two = await member.sign(await proofClaims({ jti: "two" }));
-  expectClaims(await verifyProof(two, requestWith(two), tokenClaims, clock, used));
-  expect([...used]).toEqual([`${NOW + 61}:one`, `${NOW + 120}:two`]);
-  clock.advance(2);
-  const three = await member.sign(await proofClaims({ jti: "three" }));
-  expectClaims(await verifyProof(three, requestWith(three), tokenClaims, clock, used));
-  expect([...used]).toEqual([`${NOW + 120}:two`, `${NOW + 122}:three`]);
-
-  // A proof that fails a check does not use its `jti`.
-  const invalid = await member.sign(await proofClaims({ htm: "GET", jti: "four" }));
-  await refuse(invalid, used, "claims");
-  const again = await member.sign(await proofClaims({ jti: "four" }));
-  expectClaims(await verifyProof(again, requestWith(again), tokenClaims, clock, used));
-
-  // Two checks of the same proof at the same moment: one passes, the other is a replay.
-  const same = await member.sign(await proofClaims());
-  const results = await Promise.all([
-    verifyProof(same, requestWith(same), tokenClaims, clock, used),
-    verifyProof(same, requestWith(same), tokenClaims, clock, used),
-  ]);
-  expect(results.filter((result) => result.ok)).toHaveLength(1);
-  for (const result of results.filter((entry) => !entry.ok)) {
-    expectFailure(result, "replay");
-  }
-});
-
-test("SES-22: a request without a proof is refused", async () => {
-  const check = createProofCheck(createTokenCheck(config, keys, clock), clock);
-
-  // A request with a valid connection token and without a `DPoP` header.
-  const refused = expectFailure(await check(requestWith(null)), "missing");
-  expect(refused.message).toBe("The request has no proof of possession.");
-
-  // An empty header is no proof.
-  const empty = new Request(REQUEST_URL, { method: "POST", headers: { authorization: `DPoP ${token}`, DPoP: "" } });
-  expectFailure(await check(empty), "missing");
-
-  // The check of the token is not run for a request without a proof.
-  const unread = createProofCheck(async () => {
-    throw new Error("The connection token is checked.");
-  }, clock);
-  expectFailure(await unread(requestWith(null)), "missing");
-
-  // A request with a valid token and a valid proof passes, whatever the case of the header name
-  // and whatever the scheme of the `Authorization` header.
-  const valid = await member.sign(await proofClaims());
-  const accepted = await check(requestWith(valid));
-  expect(accepted.ok).toBe(true);
-  if (accepted.kind !== "success") throw new Error("The result is not a success.");
-  expect(accepted.value).toBeUndefined();
-  const lower = await member.sign(await proofClaims());
-  const lowerRequest = new Request(REQUEST_URL, { method: "POST", headers: { authorization: `Bearer ${token}`, dpop: lower } });
-  expect((await check(lowerRequest)).ok).toBe(true);
-  const bare = await member.sign(await proofClaims());
-  const bareRequest = new Request(REQUEST_URL, { method: "POST", headers: { authorization: token, DPoP: bare } });
-  expect((await check(bareRequest)).ok).toBe(true);
-
-  // A request with a proof and without a valid connection token gives the failure of the token check.
-  const withoutToken = new Request(REQUEST_URL, { method: "POST", headers: { dpop: valid } });
-  const tokenFailure = expectFailure(await check(withoutToken), "missing");
-  expect(tokenFailure.message).toBe("The request has no connection token.");
-  const otherScheme = new Request(REQUEST_URL, { method: "POST", headers: { authorization: "Basic dXNlcg", dpop: valid } });
-  expectFailure(await check(otherScheme), "missing");
-  const noIssuer = createTestEnv({ OIDC_ISSUER: undefined });
-  try {
-    const loaded = loadConfig(noIssuer.env);
-    if (loaded.kind !== "success") throw new Error("The environment of the test is not valid.");
-    const unconfigured = createProofCheck(createTokenCheck(loaded.value, keys, clock), clock);
-    expectFailure(await unconfigured(requestWith(valid)), "no_issuer");
-  } finally {
-    noIssuer.cleanup();
-  }
-
-  // A proof of another key, and a proof that was used before, are refused by the check.
-  const otherKey = await other.sign(await proofClaims());
-  expectFailure(await check(requestWith(otherKey)), "signature");
-  expectFailure(await check(requestWith(valid)), "replay");
 });

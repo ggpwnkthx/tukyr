@@ -17,25 +17,28 @@ function expectFailure(outcome: Outcome<Config>): Failure {
 }
 
 describe("loadConfig", () => {
-  test("GTW-1 GTW-2 GTW-3: a missing setting stops the start and names it", () => {
-    const { env, cleanup } = createTestEnv({ DATA_DIR: undefined });
-    try {
-      const result = expectFailure(loadConfig(env));
-      expect(result.reason).toBe("invalid");
-      expect(result.message).toBe("Missing or invalid settings: DATA_DIR.");
-    } finally {
-      cleanup();
-    }
-  });
-
-  test("GTW-2 GTW-3: every setting that is missing or not valid is named", () => {
-    const { env, cleanup } = createTestEnv({ DATA_DIR: undefined, ORIGIN_ALLOWLIST: "not a url" });
-    try {
-      const result = expectFailure(loadConfig(env));
-      expect(result.reason).toBe("invalid");
-      expect(result.message).toBe("Missing or invalid settings: DATA_DIR, ORIGIN_ALLOWLIST.");
-    } finally {
-      cleanup();
+  test("GTW-1 GTW-2 GTW-3: a setting that is missing or not valid stops the start and is named", () => {
+    // A necessary setting that is missing, a setting that is not valid, and
+    // several settings, of which each one is named.
+    const cases: { settings: Record<string, string | undefined>; names: string[] }[] = [
+      { settings: { DATA_DIR: undefined }, names: ["DATA_DIR"] },
+      { settings: { ORIGIN_ALLOWLIST: "not a url" }, names: ["ORIGIN_ALLOWLIST"] },
+      { settings: { HTTP_BODY_LIMIT_BYTES: "0" }, names: ["HTTP_BODY_LIMIT_BYTES"] },
+      { settings: { TOKEN_EXCHANGE_REQUESTS_PER_MINUTE: "0" }, names: ["TOKEN_EXCHANGE_REQUESTS_PER_MINUTE"] },
+      { settings: { OIDC_SIGNIN_SCOPES: 'tukyr open"id' }, names: ["OIDC_SIGNIN_SCOPES"] },
+      { settings: { OIDC_SIGNIN_SCOPES: "tukyr bound_key" }, names: ["TOKEN_EXCHANGE_ISSUERS"] },
+      { settings: { OIDC_SIGNIN_CODE_HASH_CLAIM: "c_hash" }, names: ["OIDC_SIGNIN_CODE_HASH_CLAIM"] },
+      { settings: { DATA_DIR: undefined, ORIGIN_ALLOWLIST: "not a url" }, names: ["DATA_DIR", "ORIGIN_ALLOWLIST"] },
+    ];
+    for (const item of cases) {
+      const { env, cleanup } = createTestEnv(item.settings);
+      try {
+        const result = expectFailure(loadConfig(env));
+        expect(result.reason).toBe("invalid");
+        expect(result.message).toBe(`Missing or invalid settings: ${item.names.join(", ")}.`);
+      } finally {
+        cleanup();
+      }
     }
   });
 
