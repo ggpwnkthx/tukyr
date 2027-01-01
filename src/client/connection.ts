@@ -12,9 +12,10 @@
  *
  * The module reads the time only from the `Clock` of its caller. A timer of
  * the runtime calls a tick several times a second, and the tick decides with
- * the time of the clock what is due: a new session, or a new `authenticate`
+ * the time of the clock what is due: a new session, a new `authenticate`
  * frame on the open session when 60 seconds or less remain before the expiry
- * of its token. A test moves its clock and waits for a tick.
+ * of its token, or the end of a session that died without a close event. A
+ * test moves its clock and waits for a tick.
  *
  * ## The connection again
  *
@@ -23,6 +24,27 @@
  * open for 60 seconds sets the delay back to 1 second. The close code 4403
  * ends the connection: the library does not connect again, and each `send`
  * gives `failure("forbidden", "The gateway refused the device or the account.")`.
+ *
+ * ## The session that dies without a close event
+ *
+ * A laptop that sleeps or a phone that changes its network leaves a socket
+ * that looks open and gets no close event. Two limits end such a session at
+ * once:
+ *
+ * - an open session that got no frame of the gateway for 90 seconds, which
+ *   are three heartbeats of 30 seconds,
+ * - a socket that got no `authenticated` frame for 30 seconds, counted from
+ *   the moment the socket opened, or from the call of `connect` for a socket
+ *   that never opens.
+ *
+ * The setting `HEARTBEAT_INTERVAL_SECONDS` of the gateway must stay below
+ * 90 seconds: a gateway that sends its heartbeats less often would end
+ * sessions that work. A session that ends this way counts like any closed
+ * session for the delay. The library gives the open requests
+ * `unknown("The session closed before the answer.")`, closes the socket
+ * without waiting for its close event, which can take minutes on a dead
+ * network, and connects again after the delay. A frame or a close event of
+ * that socket that arrives later changes nothing.
  *
  * ## The frames
  *
@@ -83,6 +105,12 @@ const MAX_DELAY_SECONDS = 60;
 
 /** The seconds after which an open session sets the delay back to 1 second. */
 const STABLE_SECONDS = 60;
+
+/** The seconds without a frame of the gateway after which an open session is treated as ended. */
+const SILENT_SECONDS = 90;
+
+/** The seconds after which a socket that got no `authenticated` frame is treated as ended. */
+const UNANSWERED_SECONDS = 30;
 
 /** The milliseconds between two ticks of the timer of the runtime. */
 const TICK_MILLISECONDS = 100;
@@ -155,6 +183,10 @@ export function openConnection(
   let acceptedAt: number | null = null;
   /** The time of the last `authenticate` frame of the session of `socket`, or of the last attempt to renew its token. */
   let presentedAt = 0;
+  /** The time of the last frame that the gateway sent on the session of `socket`. */
+  let lastFrameAt = 0;
+  /** The time from which the socket of `socket` waits for its `authenticated` frame. */
+  let awaitingSince = 0;
   /** The renewal of the token that is under way, or `null` when none is. */
   let renewing: Promise<void> | null = null;
   /** The number of closed sessions since a session stayed open for 60 seconds. */
@@ -222,12 +254,18 @@ export function openConnection(
     },
   };
 
-  /** Does what is due: it opens a session, or it renews the token of the open session. */
+  /** Does what is due: it opens a session, renews the token of the open session, or ends a session that died without a close event. */
   function tick(): void {
     if (stopped || forbidden || address === null) return;
     const now = clock.now();
-    if (socket === null) {
+    const current = socket;
+    if (current === null) {
       if (now >= connectAt) startSession();
+      return;
+    }
+    // A session that died without a close event ends here, at once.
+    if (open ? now - lastFrameAt >= SILENT_SECONDS : now - awaitingSince >= UNANSWERED_SECONDS) {
+      ended(current, null);
       return;
     }
     if (
@@ -257,9 +295,12 @@ export function openConnection(
       return;
     }
     socket = current;
+    awaitingSince = clock.now();
     current.onopen = () => {
+      if (current !== socket) return;
+      awaitingSince = clock.now();
       void present(current).then((presented) => {
-        if (!presented) leave(current);
+        if (!presented && current === socket) leave(current);
       });
     };
     current.onmessage = (event: MessageEvent) => {
@@ -311,6 +352,7 @@ export function openConnection(
   /** Reads a frame of the gateway. */
   function receive(current: WebSocket, data: unknown): void {
     if (current !== socket) return;
+    lastFrameAt = clock.now();
     const frame = parseFrame(data);
     if (frame === null) return;
     const type = typeOf(frame);
@@ -364,8 +406,16 @@ export function openConnection(
     chains.set(type, next);
   }
 
-  /** The session of `current` ended: its requests get no answer, and the library connects again after a delay. */
-  function ended(current: WebSocket, code: number): void {
+  /**
+   * The session of `current` ended: its requests get no answer, and the
+   * library connects again after a delay.
+   *
+   * `code` is the code of the close event of the socket, or `null` when the
+   * session is treated as ended because it died without a close event. The
+   * socket of such a session is closed here: its close event can take
+   * minutes on a dead network, and it changes nothing when it arrives.
+   */
+  function ended(current: WebSocket, code: number | null): void {
     if (current !== socket) return;
     socket = null;
     open = false;
@@ -377,6 +427,7 @@ export function openConnection(
     if (code === CLOSE_FORBIDDEN) forbidden = true;
     // The token in memory may be a token of a gateway that restarted with a new key.
     if (code === CLOSE_TOKEN) forgetConnectionToken(tokens);
+    if (code === null) leave(current);
     const outcome = forbidden ? refused() : unknown(MESSAGES.closed);
     for (const request of requests.splice(0)) request.resolve(outcome);
   }
