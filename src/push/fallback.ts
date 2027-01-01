@@ -421,6 +421,8 @@ export async function requestMessageAlerts(
  * revoked account get none. A store of the revocations that cannot tell whether
  * the recipient is revoked gives its failure.
  *
+ * A message of a chat has no recipient and gets no offline alert.
+ *
  * A device outside the group cannot receive the message on a session, so an
  * open session does not keep the offline alert from it (MSG-38). The registry
  * of the sessions is a parameter of this function for the symmetry with
@@ -459,6 +461,8 @@ export async function requestOfflineAlerts(
   blocks?: BlockStore,
 ): Promise<Outcome<number>> {
   if (message.groupId !== group.id) return mismatch();
+  // A message of a chat has no recipient: no device of a recipient is outside the group of the message.
+  if (message.recipient === "") return success(0);
 
   const recipientRevoked = await revocations.isRevoked(message.recipient);
   if (!recipientRevoked.ok) return recipientRevoked;
