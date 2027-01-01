@@ -240,8 +240,8 @@ Expected: `4 pass`, `0 fail`; exit code 0.
 - Read: docs/specs/client/client-library.md section 4.1 "The role of the client library"
 - Files: create `src/client/groups.ts`; create `src/client/inbox.ts`; create `tests/client-inbox.test.ts`
 - Gives:
-  - `GroupEntry` in `src/client/groups.ts`: `interface GroupEntry { kind: string; accounts: string[]; state: GroupState | null; number: number; sequence: number | null; pending: PendingCommit | null; outgoing: OutgoingMessage[]; undelivered: ClientEvent[]; timer: number | null }`
-  - `PendingCommit` in `src/client/groups.ts`: `interface PendingCommit { commit: string; state: GroupState }`
+  - `GroupEntry` in `src/client/groups.ts`: `interface GroupEntry { kind: string; accounts: string[]; state: GroupState | null; number: number; sequence: number | null; pending: PendingCommit | null; outgoing: OutgoingMessage[]; undelivered: ClientEvent[]; timer: number | null; stalled: boolean }`
+  - `PendingCommit` in `src/client/groups.ts`: `interface PendingCommit { commit: string; state: GroupState; epoch: number; proposals: object[] }`
   - `OutgoingMessage` in `src/client/groups.ts`: `interface OutgoingMessage { messageId: string; key: string; epoch: number; message: string; content: Content }`
   - `GroupBook` in `src/client/groups.ts`: `interface GroupBook { read(groupId: string): Promise<Outcome<GroupEntry | null>>; list(): Promise<Outcome<string[]>>; update<T>(groupId: string, change: GroupChange<T>): Promise<Outcome<T>> }`
   - `GroupChange` in `src/client/groups.ts`: `type GroupChange<T> = (entry: GroupEntry | null) => Promise<Outcome<{ entry: GroupEntry | null; result: T }>>`
@@ -305,10 +305,11 @@ Expected: `5 pass`, `0 fail`; exit code 0.
 - Files: create `src/client/outbox.ts`; create `tests/client-outbox.test.ts`
 - Gives:
   - `Outbox` in `src/client/outbox.ts`: `interface Outbox { onAccepted(handler: (messageId: string, at: number) => void): void; send(groupId: string, content: Content): Promise<Outcome<string>>; commit(groupId: string, add: string[], remove: string[]): Promise<Outcome<GroupState>>; resume(): Promise<void> }`
+  - `onFailed` in `src/client/outbox.ts`: `onFailed(handler: (messageId: string) => void): void`
   - `openOutbox` in `src/client/outbox.ts`: `openOutbox(connection: Connection, tokens: ConnectionTokens, identity: Identity, engine: GroupEngine & GroupCrypto, groups: GroupBook, book: ContactBook, store: SealedStore, clock: Clock): Outbox`
 - Uses:
   - `OutgoingMessage` in `src/client/groups.ts`: `interface OutgoingMessage { messageId: string; key: string; epoch: number; message: string; content: Content }` (M5-S2-T05)
-  - `PendingCommit` in `src/client/groups.ts`: `interface PendingCommit { commit: string; state: GroupState }` (M5-S2-T05)
+  - `PendingCommit` in `src/client/groups.ts`: `interface PendingCommit { commit: string; state: GroupState; epoch: number; proposals: object[] }` (M5-S2-T05)
   - `GroupBook` in `src/client/groups.ts`: `interface GroupBook { read(groupId: string): Promise<Outcome<GroupEntry | null>>; list(): Promise<Outcome<string[]>>; update<T>(groupId: string, change: GroupChange<T>): Promise<Outcome<T>> }` (M5-S2-T05)
   - `ConnectionTokens` in `src/client/token.ts`: `interface ConnectionTokens { current(): Promise<Outcome<{ token: string; expiresAt: number }>>; proof(method: string, url: string, token: string): Promise<string> }` (M5-S2-T01)
   - `Connection` in `src/client/connection.ts`: `interface Connection { send(frame: object): Promise<Outcome<object>>; onFrame(type: string, handler: (frame: object) => Promise<void>): void; onOpen(handler: () => Promise<void>): void; close(): void }` (M5-S2-T02)
@@ -327,9 +328,9 @@ Expected: `5 pass`, `0 fail`; exit code 0.
 2. Send the `publish` frame with the topic `chat` and without a display text.
 3. If a member of the group is a contact in the state `changed`, give `failure("changed_key", "The identity key of the contact changed.")` and send nothing.
 4. For an `unknown` result keep the state `sending` and send the same bytes and the same key after the next connection. For the code `conflict` encrypt again on the new epoch with the same key.
-5. For the code `rate_limited` keep the state `sending` and try again after 60 seconds. Call the handler of `onAccepted` with the time of the acceptance. For another code set the state `failed` and give `failure("refused", "The gateway refused the message.")`.
+5. For the code `rate_limited` keep the state `sending` and try again after 60 seconds. Call the handler of `onAccepted` with the time of the acceptance. For another code set the state `failed`, call the handler of `onFailed`, a member of `Outbox`, and give `failure("refused", "The gateway refused the message.")`.
 6. Each entry of `add` is an account, and each entry of `remove` is a device identifier. `commit` takes a key package of each new device and leaves out a refused device.
-7. `commit` stores `pending` and then sends the frame outside of `update`. It takes `pending.state` only after an accepted `commit_result` or its own event. For `conflict` wait for the newer commit and try again. After 5 more attempts give `failure("conflict", "The group changes too often.")`.
+7. `commit` stores `pending` and then sends the frame outside of `update`. Only the inbox takes `pending.state`, at the own event. A commit without an answer is sent again. For `conflict` wait for the newer commit and try again. After 5 more attempts give `failure("conflict", "The group changes too often.")`.
 8. After each connection and each taken key package, publish key packages of `GroupEngine` until the gateway holds 5, if it holds fewer than 3.
 
 **Tests**
@@ -387,7 +388,7 @@ Expected: `7 pass`, `0 fail`; exit code 0.
 
 1. Create `src/client/conversations.ts`. `invite` creates an invite, stores its link and gives it. `requests` reads the invites, calls `openAcceptance` for each invite in the state `waiting` and gives the valid ones.
 2. `decide` with `true` pins the identity key, sends the decision `accepted` and creates the conversation. With `false` it sends `declined`.
-3. `open` gives the identifier of the unbroken conversation or creates one. For an account that is no accepted contact give `failure("not_accepted", "The contact did not accept a message request.")`. If `create_group` answers `conflict`, the other side created the conversation. Wait for its welcome, at most 30 seconds.
+3. `open` gives the identifier of the unbroken conversation or creates one. If the entry is `stalled`, try `create_group`. For an account that is no accepted contact give `failure("not_accepted", "The contact did not accept a message request.")`. If `create_group` answers `conflict`, the other side created the conversation. Wait for its welcome, at most 30 seconds.
 4. Handle a `group_sync` frame: add a pending member only if `checkMember` succeeds for its key package, and commit each pending removal.
 5. `block` stores the account, removes the grant at the gateway and creates no message. If the removal gives no success, keep the block and try again after the next connection. Decline a redemption of a blocked account without a message request.
 6. `redeem` stores the link and sends the acceptance. If the answer names another account than the link, remove the link and give `failure("link", "The invite link is not valid.")`.
@@ -432,7 +433,7 @@ Expected: `8 pass`, `0 fail`; exit code 0.
   - `Timers` in `src/client/timers.ts`: `interface Timers { set(groupId: string, seconds: number | null): Promise<Outcome<void>>; started(messageId: string, seconds: number): Promise<Outcome<void>>; sweep(): Promise<Outcome<string[]>> }`
   - `openTimers` in `src/client/timers.ts`: `openTimers(outbox: Outbox, groups: GroupBook, store: SealedStore, clock: Clock, deleted: (messageId: string) => void): Timers`
 - Uses:
-  - `GroupEntry` in `src/client/groups.ts`: `interface GroupEntry { kind: string; accounts: string[]; state: GroupState | null; number: number; sequence: number | null; pending: PendingCommit | null; outgoing: OutgoingMessage[]; undelivered: ClientEvent[]; timer: number | null }` (M5-S2-T05)
+  - `GroupEntry` in `src/client/groups.ts`: `interface GroupEntry { kind: string; accounts: string[]; state: GroupState | null; number: number; sequence: number | null; pending: PendingCommit | null; outgoing: OutgoingMessage[]; undelivered: ClientEvent[]; timer: number | null; stalled: boolean }` (M5-S2-T05)
   - `GroupBook` in `src/client/groups.ts`: `interface GroupBook { read(groupId: string): Promise<Outcome<GroupEntry | null>>; list(): Promise<Outcome<string[]>>; update<T>(groupId: string, change: GroupChange<T>): Promise<Outcome<T>> }` (M5-S2-T05)
   - `Outbox` in `src/client/outbox.ts`: `interface Outbox { onAccepted(handler: (messageId: string, at: number) => void): void; send(groupId: string, content: Content): Promise<Outcome<string>>; commit(groupId: string, add: string[], remove: string[]): Promise<Outcome<GroupState>>; resume(): Promise<void> }` (M5-S2-T06)
   - `SealedStore` in `src/client/store.ts`: `interface SealedStore { read(key: string): Promise<Outcome<string | null>>; write(key: string, value: string): Promise<Outcome<void>>; remove(key: string): Promise<Outcome<void>>; list(prefix: string): Promise<Outcome<string[]>> }` (M5-S1-T02)
