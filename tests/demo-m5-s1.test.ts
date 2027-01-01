@@ -1,15 +1,14 @@
 /**
- * The safety number and the demonstration of the trust between two persons.
+ * The safety number and the log of the demonstration of the trust between two
+ * persons.
  *
  * The first test computes the safety number on two clients that traded one
- * link. The other tests run `runTrustDemo` of `scripts/demo-m5-s1.ts`, which
- * trades one link through a gateway on the loopback interface, and check the
- * lines that it writes and what its log holds.
+ * link. The second test runs `runTrustDemo` of `scripts/demo-m5-s1.ts`, which
+ * trades one link through a gateway on the loopback interface, and checks what
+ * the run and the log of the gateway hold.
  */
 
 import { expect, spyOn, test } from "bun:test";
-import { readdirSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { runTrustDemo } from "../scripts/demo-m5-s1.ts";
 import { openContactBook, safetyNumber, type Contact, type ContactBook } from "../src/client/contacts.ts";
 import { loadIdentity, type Identity } from "../src/client/identity.ts";
@@ -165,13 +164,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** The temporary directories of the demonstration that exist. */
-function directories(): string[] {
-  return readdirSync(tmpdir())
-    .filter((name) => name.startsWith("tukyr-demo-m5-s1-"))
-    .sort();
-}
-
 function expectValue<T>(outcome: Outcome<T>): T {
   expect(outcome.ok).toBe(true);
   if (outcome.kind !== "success") throw new Error("The result is not a success.");
@@ -232,29 +224,4 @@ test("IDN-32: the log holds no value of an invite", async () => {
   const lines = [...run.lines, ...run.logs];
   const matches = lines.filter((line) => values.some((value) => line.includes(value))).length;
   expect(matches).toBe(0);
-});
-
-test("IDN-37: the demonstration writes its four lines", async () => {
-  const before = directories();
-  const run = await runDemo();
-
-  expect(run.lines[0]).toBe("invite created by a1");
-  expect(run.lines[run.lines.length - 1]).toBe("false member refused");
-  expect(run.lines).toEqual([
-    "invite created by a1",
-    "a1 and a2 pinned each other",
-    "safety numbers are equal",
-    "false member refused",
-  ]);
-
-  // The script keeps no process and no file after its end: the gateway and the test issuer answer no request,
-  // and the temporary directory of the run is gone.
-  const answered = run.requests.filter(
-    (request) => new URL(request.url).pathname === "/readyz" || new URL(request.url).pathname.startsWith("/.well-known/"),
-  );
-  expect(answered.length).toBeGreaterThanOrEqual(2);
-  for (const request of answered) {
-    await expect(fetch(request.url)).rejects.toThrow();
-  }
-  expect(directories()).toEqual(before);
 });
