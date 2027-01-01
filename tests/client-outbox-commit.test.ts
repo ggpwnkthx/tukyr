@@ -637,3 +637,177 @@ test("LIB-14: a message that was sent already is refused", async () => {
     await h.stop();
   }
 });
+
+test("M5-S2-T09: close settles each open call with unknown and starts nothing after it", async () => {
+  const clock = manualClock();
+  const client = await localClient("a1", "d1");
+  const group = await localGroup(client, "device", ["a1"]);
+  const connection = stubConnection((frame) => {
+    const type = textOf(frame, "type");
+    if (type === "publish") return published(frame);
+    if (type === "commit") return success({ type: "commit_result", group_id: group, epoch: 0 });
+    return failure("unexpected", "The stub session answers no such frame.");
+  });
+  const outbox = openOutbox(connection, stubTokens(clock), client.identity, client.engine, client.groups, client.book, client.store, clock);
+  const accepted: string[] = [];
+  const failed: string[] = [];
+  outbox.onAccepted((messageId) => {
+    accepted.push(messageId);
+  });
+  outbox.onFailed((messageId) => {
+    failed.push(messageId);
+  });
+
+  // A message whose answer is on its way, a commit that the gateway accepted and whose event does not come, and
+  // a probe that waits for the turn of that commit.
+  const gate = deferred();
+  connection.holdAnswer("publish", gate.promise);
+  const sending = outbox.send(group, content(clock));
+  const committing = outbox.commit(group, [], []);
+  const probing = outbox.probe(group);
+  await waitFor(() => connection.count("publish") === 1 && connection.count("commit") === 1, "the frames of the message and of the commit");
+
+  // Each open call settles with unknown at once.
+  outbox.close();
+  const closed = unknown("The outbox is closed.");
+  expect(await within(sending, "the message")).toEqual(closed);
+  expect(await within(committing, "the commit")).toEqual(closed);
+  expect(await within(probing, "the probe")).toEqual(closed);
+
+  // The answer of the message comes after the close: no handler is called, and the message and the pending
+  // commit stay stored as they are.
+  gate.resolve();
+  await tick();
+  expect(accepted).toEqual([]);
+  expect(failed).toEqual([]);
+  const stored = value(await client.groups.read(group));
+  expect(stored?.outgoing.map((item) => item.messageId)).toEqual([`${group}/a1/m1`]);
+  expect(stored?.pending).not.toBeNull();
+  expect(client.raw.keys().filter(isOutgoingKey)).toEqual([`outgoing/${group}/a1/m1`]);
+
+  // A later call gives unknown, sends no frame, writes nothing and calls no handler; the clock moves and a
+  // second close does nothing.
+  const frames = connection.frames.length;
+  outbox.close();
+  expect(await outbox.send(group, { ...content(clock), id: "m2" })).toEqual(closed);
+  expect(await outbox.commit(group, [], [])).toEqual(closed);
+  expect(await outbox.probe(group)).toEqual(closed);
+  await outbox.resume();
+  clock.advance(120);
+  await tick();
+  expect(connection.frames.length).toBe(frames);
+  expect(accepted).toEqual([]);
+  expect(failed).toEqual([]);
+  expect(value(await client.groups.read(group))?.outgoing).toHaveLength(1);
+
+  // The next start sends the message that waited, one time, and the frame of the pending commit again.
+  const next = stubConnection((frame) =>
+    textOf(frame, "type") === "publish" ? published(frame) : success({ type: "commit_result", group_id: group, epoch: 0 }),
+  );
+  const again = openOutbox(next, stubTokens(clock), client.identity, client.engine, client.groups, client.book, client.store, clock);
+  const acceptedAgain: string[] = [];
+  again.onAccepted((messageId) => {
+    acceptedAgain.push(messageId);
+  });
+  await again.resume();
+  expect(next.count("publish")).toBe(1);
+  expect(next.count("commit")).toBe(1);
+  expect(framesOf(next, "commit")[0]?.payload).toBe(framesOf(connection, "commit")[0]?.payload);
+  expect(acceptedAgain).toEqual([`${group}/a1/m1`]);
+  again.close();
+});
+
+test("M5-S2-T09: a message that waited for its retry at close is sent once by the next start", async () => {
+  const clock = manualClock();
+  let limited = true;
+  const client = await localClient("a1", "d1");
+  const group = await localGroup(client, "device", ["a1"]);
+  const answer = (frame: object): Outcome<object> =>
+    textOf(frame, "type") !== "publish"
+      ? failure("unexpected", "The stub session answers no such frame.")
+      : limited
+        ? refused(frame, "rate_limited")
+        : published(frame);
+  const connection = stubConnection(answer);
+  const outbox = openOutbox(connection, stubTokens(clock), client.identity, client.engine, client.groups, client.book, client.store, clock);
+  const accepted: string[] = [];
+  outbox.onAccepted((messageId) => {
+    accepted.push(messageId);
+  });
+
+  expect(await outbox.send(group, content(clock))).toEqual({
+    kind: "unknown",
+    ok: false,
+    cause: "The gateway did not accept the message yet.",
+  });
+  expect(connection.count("publish")).toBe(1);
+
+  // The outbox is closed while the retry is open: the retry is gone, and the message stays stored with its record.
+  outbox.close();
+  clock.advance(60);
+  await tick();
+  expect(connection.count("publish")).toBe(1);
+  expect(accepted).toEqual([]);
+  expect(value(await client.groups.read(group))?.outgoing).toHaveLength(1);
+  expect(client.raw.keys().filter(isOutgoingKey)).toEqual([`outgoing/${group}/a1/m1`]);
+
+  // The next start sends it with the same bytes and the same key, one time.
+  limited = false;
+  const next = stubConnection(answer);
+  const again = openOutbox(next, stubTokens(clock), client.identity, client.engine, client.groups, client.book, client.store, clock);
+  const acceptedAgain: string[] = [];
+  again.onAccepted((messageId) => {
+    acceptedAgain.push(messageId);
+  });
+  await again.resume();
+  expect(next.count("publish")).toBe(1);
+  expect(framesOf(next, "publish")[0]?.idempotency_key).toBe(framesOf(connection, "publish")[0]?.idempotency_key);
+  expect(framesOf(next, "publish")[0]?.message).toBe(framesOf(connection, "publish")[0]?.message);
+  expect(acceptedAgain).toEqual([`${group}/a1/m1`]);
+  await again.resume();
+  expect(next.count("publish")).toBe(1);
+  again.close();
+});
+
+test("M5-S2-T09: a refusal that comes after close fails no message", async () => {
+  const clock = manualClock();
+  const client = await localClient("a1", "d1");
+  const group = await localGroup(client, "device", ["a1"]);
+  const connection = stubConnection((frame) =>
+    textOf(frame, "type") !== "publish" ? failure("unexpected", "The stub session answers no such frame.") : refused(frame, "forbidden"),
+  );
+  const outbox = openOutbox(connection, stubTokens(clock), client.identity, client.engine, client.groups, client.book, client.store, clock);
+  const failed: string[] = [];
+  outbox.onFailed((messageId) => {
+    failed.push(messageId);
+  });
+
+  // The gateway refuses the message after the outbox is closed: the refusal is not known, the message stays
+  // stored, and no handler is called.
+  const gate = deferred();
+  connection.holdAnswer("publish", gate.promise);
+  const sending = outbox.send(group, content(clock));
+  await waitFor(() => connection.count("publish") === 1, "the frame of the message");
+  outbox.close();
+  gate.resolve();
+  expect(await within(sending, "the message")).toEqual(unknown("The outbox is closed."));
+  await tick();
+  expect(failed).toEqual([]);
+  expect(value(await client.groups.read(group))?.outgoing).toHaveLength(1);
+  expect(client.raw.keys().filter(isOutgoingKey)).toEqual([`outgoing/${group}/a1/m1`]);
+
+  // The next start sends it again, and the gateway refuses it again: then it fails, one time.
+  const next = stubConnection((frame) =>
+    textOf(frame, "type") !== "publish" ? failure("unexpected", "The stub session answers no such frame.") : refused(frame, "forbidden"),
+  );
+  const again = openOutbox(next, stubTokens(clock), client.identity, client.engine, client.groups, client.book, client.store, clock);
+  const failedAgain: string[] = [];
+  again.onFailed((messageId) => {
+    failedAgain.push(messageId);
+  });
+  await again.resume();
+  expect(next.count("publish")).toBe(1);
+  expect(failedAgain).toEqual([`${group}/a1/m1`]);
+  expect(value(await client.groups.read(group))?.outgoing).toEqual([]);
+  again.close();
+});

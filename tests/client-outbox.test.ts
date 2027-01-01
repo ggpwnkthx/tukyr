@@ -15,7 +15,7 @@
 
 import { afterEach, expect, test } from "bun:test";
 import { openOutbox } from "../src/client/outbox.ts";
-import { failure, success } from "../src/result.ts";
+import { failure, success, unknown } from "../src/result.ts";
 import {
   entryOf,
   framesOf,
@@ -23,6 +23,7 @@ import {
   isGroupKey,
   localClient,
   localGroup,
+  ORIGIN,
   otherIdentityKey,
   startHarness,
   stubConnection,
@@ -250,4 +251,50 @@ test("LIB-9: the key packages are filled again", async () => {
   await a1.start();
   expect(h.requests("POST", path) - published).toBe(3);
   expect(await h.available(a1, "a1")).toHaveLength(5);
+});
+
+test("M5-S2-T09: close ends the request of a key package and settles the commit", async () => {
+  const h = await startHarness();
+  running.push(h);
+  const a1 = await h.client("a1", "d1");
+  const a2 = await h.client("a2", "d2");
+  const group = await h.group(a1, a2);
+
+  // The directory of the key packages of the second account does not answer.
+  const real = globalThis.fetch;
+  const path = `${ORIGIN}/v1/accounts/a2/key-packages`;
+  let reached = false;
+  let ended = false;
+  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url !== path) return real(input, init);
+    reached = true;
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => {
+        ended = true;
+        reject(new Error("The request of the test is ended."));
+      });
+    });
+  }) as typeof fetch;
+  try {
+    const adding = a1.outbox.commit(group, ["a2"], []);
+    await waitFor(() => reached, "the directory of the key packages of the second account");
+
+    // The outbox is closed while the request is under way: the request is ended and the commit settles at once.
+    a1.outbox.close();
+    expect(await within(adding, "the commit")).toEqual(unknown("The outbox is closed."));
+    expect(ended).toBe(true);
+
+    // No commit was planned, and a later call sends no request and no frame.
+    expect((await entryOf(a1, group))?.pending).toBeNull();
+    const requests = h.requests("GET", "/v1/accounts/a2/key-packages");
+    const frames = a1.connection.frames.length;
+    expect(await a1.outbox.commit(group, ["a2"], [])).toEqual(unknown("The outbox is closed."));
+    expect(await a1.outbox.probe(group)).toEqual(unknown("The outbox is closed."));
+    await a1.outbox.resume();
+    expect(h.requests("GET", "/v1/accounts/a2/key-packages")).toBe(requests);
+    expect(a1.connection.frames.length).toBe(frames);
+  } finally {
+    globalThis.fetch = real;
+  }
 });

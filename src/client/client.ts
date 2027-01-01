@@ -73,9 +73,19 @@
  *
  * ## The end
  *
- * `close` ends the timers and the inbox, ends the registration that runs in
- * the background and closes the connection: their timers of the runtime run
- * no more and the socket is closed. No event reaches `emit` after `close`.
+ * `close` ends the client. It ends the registration that runs in the
+ * background, the timers and the inbox, then the conversations and the
+ * outbox, and at last the connection and the connection tokens. No timer of
+ * the runtime runs any more, no request of the library and no exchange of a
+ * token is under way, and the socket is closed. The order lets no part start
+ * a message, a request or a commit after the part that carries it is closed.
+ *
+ * Each call of `send`, of `open` and of the outbox that is open settles with
+ * `unknown` at once, a later call gives `unknown` or a failure and starts
+ * nothing, and no event reaches `emit` and no handler of the outbox is called
+ * after `close`. What is stored stays stored as it is: the next start sends
+ * a message that was waiting again, one time. A second `close` does nothing.
+ *
  * The library tells the application about a message that the timers deleted
  * with an event of the kind `deleted` through `emit`, which names the group
  * and the message.
@@ -103,7 +113,7 @@ import { openGroupEngine } from "./mls.ts";
 import { openOutbox } from "./outbox.ts";
 import { openSealedStore, type ClientStore } from "./store.ts";
 import { openTimers, readTimerBody, type Timers } from "./timers.ts";
-import { ensureDevice, openConnectionTokens, type PushDestination, type TokenSource } from "./token.ts";
+import { closeConnectionTokens, ensureDevice, openConnectionTokens, type PushDestination, type TokenSource } from "./token.ts";
 
 // The types of the signatures of `Client` and `createClient`, so that an application imports this module alone.
 export type { Clock } from "../clock.ts";
@@ -128,7 +138,7 @@ export interface Client {
   timers: Timers;
   /** The contacts of the device. */
   contacts: ContactBook;
-  /** Ends the timers and the inbox, ends the registration that runs in the background and closes the session. */
+  /** Ends every part of the client: no timer of the runtime runs, no request is under way, the session is closed and nothing reaches the application any more. */
   close(): void;
 }
 
@@ -236,10 +246,15 @@ export async function createClient(options: {
   const close = (): void => {
     if (closed) return;
     closed = true;
+    // Nothing reaches the application from here on: no part below starts a message, a request or a commit after
+    // the part that carries it is closed, and the last two leave no frame and no exchange of a token behind.
     registration?.stop();
     timers.close();
     inbox.close();
+    conversations.close();
+    outbox.close();
     connection.close();
+    closeConnectionTokens(tokens);
   };
 
   // No event of the first session reaches the application before the messages that ended while it was stopped are gone.
@@ -328,6 +343,9 @@ function registeredKey(account: string, deviceId: string): string {
  * the gateway are tried again with the delays of the session. The registration
  * is over when it succeeded, or when the gateway refused it for good: the
  * application is told with an event of the kind `registration_refused`.
+ *
+ * `stop` ends the registration: no attempt leaves after it, and the requests
+ * of the attempt that is under way are ended with its signal.
  */
 function registerAgain(
   source: TokenSource,
@@ -340,11 +358,13 @@ function registerAgain(
   let running = false;
   let failures = 0;
   let nextAt = 0;
+  const ending = new AbortController();
   const timer = setInterval(tick, TICK_MILLISECONDS);
 
   function finish(): void {
     over = true;
     clearInterval(timer);
+    ending.abort();
   }
 
   function wait(): void {
@@ -355,7 +375,7 @@ function registerAgain(
   function tick(): void {
     if (over || running || clock.now() < nextAt) return;
     running = true;
-    void ensureDevice(source, identity, push, clock).then(
+    void ensureDevice(source, identity, push, clock, ending.signal).then(
       (outcome) => {
         running = false;
         if (over) return;

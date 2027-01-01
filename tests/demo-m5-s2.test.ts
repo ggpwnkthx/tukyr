@@ -690,8 +690,18 @@ function textOfBody(body: string, member: string): string {
   return text;
 }
 
-/** Runs a child process and gives its exit code and its output; a child that does not end by itself is stopped. */
-async function child(source: string, environment: Record<string, string>): Promise<{ code: number | null; output: string; ended: boolean }> {
+/** The milliseconds after which a child process that closed its clients must have ended by itself. */
+const CLOSE_MS = 2000;
+
+/**
+ * Runs a child process and gives its exit code, its output and whether it ended by itself.
+ *
+ * A child that prints `closing` must end within `CLOSE_MS` after that line, and a child that prints no such line must end within `CHILD_MS`. A child that is still running is stopped, and `closedAfter` tells how long it ran after it printed `closing`.
+ */
+async function child(
+  source: string,
+  environment: Record<string, string>,
+): Promise<{ code: number | null; output: string; ended: boolean; closedAfter: number | null }> {
   const directory = mkdtempSync(join(tmpdir(), "tukyr-client-child-"));
   const file = join(directory, "child.ts");
   writeFileSync(file, source);
@@ -701,18 +711,209 @@ async function child(source: string, environment: Record<string, string>): Promi
     stdout: "pipe",
     stderr: "pipe",
   });
-  const output = Promise.all([new Response(spawned.stdout).text(), new Response(spawned.stderr).text()]).then(
-    ([out, err]) => `${out}${err}`,
-  );
-  const ended = await Promise.race([
-    spawned.exited.then(() => true),
-    Bun.sleep(CHILD_MS).then(() => false),
-  ]);
+  const errors = new Response(spawned.stderr).text();
+  let output = "";
+  let closedAt = 0;
+  const reading = (async () => {
+    const decoder = new TextDecoder();
+    for await (const chunk of spawned.stdout) {
+      output += decoder.decode(chunk);
+      if (closedAt === 0 && output.includes("closing")) closedAt = Date.now();
+    }
+  })();
+  const startedAt = Date.now();
+  let ended = false;
+  for (;;) {
+    if (await Promise.race([spawned.exited.then(() => true), Bun.sleep(LOOK_MS).then(() => false)])) {
+      ended = true;
+      break;
+    }
+    const now = Date.now();
+    if (closedAt !== 0 && now - closedAt >= CLOSE_MS) break;
+    if (now - startedAt >= CHILD_MS) break;
+  }
+  const at = Date.now();
   if (!ended) spawned.kill();
   const code = ended ? await spawned.exited : null;
-  const text = await output;
+  await reading;
+  output += await errors;
   rmSync(directory, { recursive: true, force: true });
-  return { code, output: text, ended };
+  return { code, output, ended, closedAfter: closedAt === 0 ? null : at - closedAt };
+}
+
+/**
+ * The source of a child process that starts clients of the library over the
+ * gateway of the test, with what every child needs to close them in one state.
+ */
+function childSource(body: string): string {
+  return `
+import { createClient } from ${JSON.stringify(join(ROOT, "src/client/client.ts"))};
+
+const ORIGIN = "https://gateway.test";
+const PAGE_ORIGIN = "https://app.example";
+const base = process.env.TUKYR_TEST_BASE ?? "";
+const pairs = JSON.parse(process.env.TUKYR_TEST_PAIRS ?? "[]");
+const jwk = JSON.parse(process.env.TUKYR_TEST_KEY ?? "{}");
+
+// The intervals and the timeouts that the client library started and did not clear: only a timer whose stack names src/client is one of the library.
+const live = new Set();
+const track = (name, clear) => {
+  const realSet = globalThis[name];
+  const realClear = globalThis[clear];
+  globalThis[name] = (handler, milliseconds, ...args) => {
+    const timer = realSet(handler, milliseconds, ...args);
+    if (new Error().stack.includes("src/client")) live.add(timer);
+    return timer;
+  };
+  globalThis[clear] = (timer) => {
+    live.delete(timer);
+    realClear(timer);
+  };
+};
+track("setInterval", "clearInterval");
+track("setTimeout", "clearTimeout");
+
+// The stand-in for the proxy that ends TLS. A request for a path that is held goes to a server that never
+// answers, so that it is a request under way: it ends when its signal ends it. The server holds no process
+// open by itself.
+const hole = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Promise(() => {}) });
+hole.unref();
+const realFetch = globalThis.fetch;
+const RealSocket = globalThis.WebSocket;
+const held = new Set();
+globalThis.fetch = (input, init) => {
+  const url = input instanceof Request ? input.url : String(input);
+  if (!url.startsWith(ORIGIN + "/")) return realFetch(input, init);
+  if (held.has(new URL(url).pathname)) return realFetch("http://127.0.0.1:" + hole.port + new URL(url).pathname, init);
+  const target = base + url.slice(ORIGIN.length);
+  return input instanceof Request ? realFetch(new Request(target, input)) : realFetch(target, init);
+};
+
+// The socket of a client: it records the frames of each device, and it keeps the event frames of a kind from the device.
+const dropped = new Set();
+const sent = [];
+const frameOf = (data) => {
+  if (typeof data !== "string") return null;
+  try {
+    const frame = JSON.parse(data);
+    return typeof frame === "object" && frame !== null ? frame : null;
+  } catch {
+    return null;
+  }
+};
+globalThis.WebSocket = class extends RealSocket {
+  constructor(url) {
+    super(base.replace(/^http/, "ws") + new URL(url).pathname, { headers: { origin: PAGE_ORIGIN } });
+    const setter = Object.getOwnPropertyDescriptor(RealSocket.prototype, "onmessage")?.set;
+    Object.defineProperty(this, "onmessage", {
+      configurable: true,
+      get: () => this.handler,
+      set: (value) => {
+        this.handler = value;
+        setter?.call(this, (event) => {
+          const frame = frameOf(event.data);
+          if (frame?.type === "event" && dropped.has(this.device + ":" + frame.kind)) return;
+          value?.(event);
+        });
+      },
+    });
+  }
+  send(data) {
+    const frame = frameOf(data);
+    if (frame !== null) {
+      if (frame.type === "authenticate") this.device = frame.device_id;
+      sent.push(this.device + ":" + frame.type);
+    }
+    super.send(data);
+  }
+};
+
+function ok(outcome) {
+  if (!outcome.ok) throw new Error(outcome.kind === "failure" ? outcome.message : outcome.cause);
+  return outcome.value;
+}
+
+const describe = (outcome) => (outcome.kind === "failure" ? outcome.reason : outcome.kind === "unknown" ? outcome.cause : "success");
+
+const privateKey = await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
+const publicKey = await crypto.subtle.importKey(
+  "jwk",
+  { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y },
+  { name: "ECDSA", namedCurve: "P-256" },
+  true,
+  ["verify"],
+);
+const clock = { now: () => Number(process.env.TUKYR_TEST_NOW ?? "0") };
+const memoryStore = () => {
+  const values = new Map();
+  return {
+    read: async (key) => values.get(key) ?? null,
+    write: async (key, value) => void values.set(key, value),
+    remove: async (key) => void values.delete(key),
+    list: async (prefix) => [...values.keys()].filter((key) => key.startsWith(prefix)),
+  };
+};
+// A storage keeps its storage key, as the storage of a device does.
+const storageKeys = new WeakMap();
+const client = async (account, deviceId, emit, store = memoryStore()) => {
+  const pair = pairs.find((entry) => entry.account === account);
+  if (!storageKeys.has(store)) storageKeys.set(store, await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]));
+  return createClient({
+    source: { origin: ORIGIN, pair: async () => ({ accessToken: pair.accessToken, idToken: pair.idToken, boundKeys: { privateKey, publicKey } }) },
+    store,
+    storageKey: storageKeys.get(store),
+    account,
+    deviceId,
+    push: null,
+    clock,
+    emit,
+  });
+};
+
+// The two persons of a child: the first invites, the second redeems, and the first accepts the message request.
+const connect = async () => {
+  const a1 = ok(await client("a1", "d1", () => undefined));
+  const a2 = ok(await client("a2", "d2", () => undefined));
+  const link = ok(await a1.invite());
+  ok(await a2.redeem(link));
+  const requests = ok(await a1.conversations.requests());
+  ok(await a1.conversations.decide(requests[0].inviteId, true));
+  return { a1, a2 };
+};
+
+// Closes the clients and tells how many timers of the library are left.
+const closeAll = async (...clients) => {
+  console.log("closing");
+  for (const client of clients) client.close();
+  await Bun.sleep(50);
+  console.log("left " + live.size);
+};
+
+const until = async (condition) => {
+  while (!condition()) await Bun.sleep(5);
+};
+${body}
+`;
+}
+
+/** Runs a child process that closes its clients in one state over the gateway of a run. */
+async function closingChild(run: Run, body: string): Promise<{ code: number | null; output: string; ended: boolean; closedAfter: number | null }> {
+  const { pairs, key } = await pairsOf(run, ["a1", "a2"]);
+  return child(childSource(body), {
+    TUKYR_TEST_BASE: run.base,
+    TUKYR_TEST_PAIRS: JSON.stringify(pairs),
+    TUKYR_TEST_KEY: key,
+    TUKYR_TEST_NOW: String(run.clock.now()),
+  });
+}
+
+/** What a child that closed its clients must have done: it ends by itself within two real seconds, with no timer of the library left. */
+function expectEnded(result: { code: number | null; output: string; ended: boolean; closedAfter: number | null }): void {
+  expect(result.ended).toBe(true);
+  expect(result.code).toBe(0);
+  expect(result.output).toContain("left 0");
+  expect(result.closedAfter).not.toBeNull();
+  expect(result.closedAfter ?? CLOSE_MS).toBeLessThan(CLOSE_MS);
 }
 
 /** The token pairs and the key of the clients of a child process. */
@@ -1049,82 +1250,9 @@ test("M5-S2-T09: a step that gives no success closes the parts and gives its res
 
 test("M5-S2-T09: a closed client leaves no interval and its process ends by itself", async () => {
   const run = await startRun();
-  const { pairs, key } = await pairsOf(run, ["a1", "a2"]);
-  const source = `
-import { createClient } from ${JSON.stringify(join(ROOT, "src/client/client.ts"))};
-
-const ORIGIN = "https://gateway.test";
-const PAGE_ORIGIN = "https://app.example";
-const base = process.env.TUKYR_TEST_BASE ?? "";
-const pairs = JSON.parse(process.env.TUKYR_TEST_PAIRS ?? "[]");
-const jwk = JSON.parse(process.env.TUKYR_TEST_KEY ?? "{}");
-
-// The intervals that the process started and did not clear.
-const live = new Set();
-const realSet = globalThis.setInterval;
-const realClear = globalThis.clearInterval;
-globalThis.setInterval = (handler, milliseconds, ...args) => {
-  const timer = realSet(handler, milliseconds, ...args);
-  live.add(timer);
-  return timer;
-};
-globalThis.clearInterval = (timer) => {
-  live.delete(timer);
-  realClear(timer);
-};
-
-// The stand-in for the proxy that ends TLS.
-const realFetch = globalThis.fetch;
-const RealSocket = globalThis.WebSocket;
-globalThis.fetch = (input, init) => {
-  const url = input instanceof Request ? input.url : String(input);
-  if (!url.startsWith(ORIGIN + "/")) return realFetch(input, init);
-  const target = base + url.slice(ORIGIN.length);
-  return input instanceof Request ? realFetch(new Request(target, input)) : realFetch(target, init);
-};
-globalThis.WebSocket = class extends RealSocket {
-  constructor(url) {
-    super(base.replace(/^http/, "ws") + new URL(url).pathname, { headers: { origin: PAGE_ORIGIN } });
-  }
-};
-
-function ok(outcome) {
-  if (!outcome.ok) throw new Error(outcome.kind === "failure" ? outcome.message : outcome.cause);
-  return outcome.value;
-}
-
-const privateKey = await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
-const publicKey = await crypto.subtle.importKey(
-  "jwk",
-  { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y },
-  { name: "ECDSA", namedCurve: "P-256" },
-  true,
-  ["verify"],
-);
-const clock = { now: () => Number(process.env.TUKYR_TEST_NOW ?? "0") };
-const store = () => {
-  const values = new Map();
-  return {
-    read: async (key) => values.get(key) ?? null,
-    write: async (key, value) => void values.set(key, value),
-    remove: async (key) => void values.delete(key),
-    list: async (prefix) => [...values.keys()].filter((key) => key.startsWith(prefix)),
-  };
-};
-const client = async (account, deviceId, emit) => {
-  const pair = pairs.find((entry) => entry.account === account);
-  return createClient({
-    source: { origin: ORIGIN, pair: async () => ({ accessToken: pair.accessToken, idToken: pair.idToken, boundKeys: { privateKey, publicKey } }) },
-    store: store(),
-    storageKey: await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]),
-    account,
-    deviceId,
-    push: null,
-    clock,
-    emit,
-  });
-};
-
+  const result = await closingChild(
+    run,
+    `
 let received;
 const got = new Promise((resolve) => {
   received = resolve;
@@ -1142,21 +1270,14 @@ ok(await a1.timers.set(group, 60));
 ok(await a1.send("a2", "hello from a1"));
 await got;
 const before = live.size;
-a1.close();
-a2.close();
-console.log("intervals " + before + " " + live.size);
-`;
-  const result = await child(source, {
-    TUKYR_TEST_BASE: run.base,
-    TUKYR_TEST_PAIRS: JSON.stringify(pairs),
-    TUKYR_TEST_KEY: key,
-    TUKYR_TEST_NOW: String(run.clock.now()),
-  });
+await closeAll(a1, a2);
+console.log("timers " + before + " " + live.size);
+`,
+  );
 
-  // The child ends by itself after `close`, with no interval of the library left.
-  expect(result.ended).toBe(true);
-  expect(result.output).toContain("intervals 3 0");
-  expect(result.code).toBe(0);
+  // The child ends by itself after `close`, with no timer of the library left.
+  expectEnded(result);
+  expect(result.output).toMatch(/timers [1-9]\d* 0/);
 });
 
 test("M5-S2-T09: the demonstration ends by itself and writes its five lines", async () => {
@@ -1230,7 +1351,7 @@ test("M5-S2-T09: a failure of the client names no text of a message", async () =
   const group = groupOf(allowed);
   expect(await first.timers.set(group, 4)).toEqual(failure("timer", "The timer is not valid."));
   first.close();
-  expect(await first.send("a2", secret)).toEqual(unknown("The session is not open."));
+  expect(await first.send("a2", secret)).toEqual(unknown("The conversations are closed."));
   expect(await first.timers.set(group, 60)).toEqual(failure("closed", "The timers are closed."));
   expect(await first.timers.sweep()).toEqual(success([]));
 }, TEST_MS);
@@ -1353,8 +1474,208 @@ test("M5-S2-T09: a refusal of the registration in the background reaches the app
   }
 }, TEST_MS);
 
-// The outbox and the conversations have no close of their own: the interval of a message that the gateway limited or that waits for a newer commit, and the 30 seconds of the runtime that `open` waits for a welcome, stay after `close` of the client.
-test.todo("M5-S2-T09: a closed client leaves no interval of the outbox and no timeout of the conversations");
+test("M5-S2-T09: a client that is closed while a message waits for its retry ends by itself", async () => {
+  // The gateway lets one message of a sender through in a minute.
+  const run = await startRun({ PUBLISH_REQUESTS_PER_MINUTE: "1" });
+  const result = await closingChild(
+    run,
+    `
+const { a1, a2 } = await connect();
+ok(await a1.send("a2", "first text"));
+const limited = await a1.send("a2", "second text");
+console.log("limited " + describe(limited));
+console.log("timers " + live.size);
+await closeAll(a1, a2);
+`,
+  );
+
+  // The gateway limits the second text: it waits in the outbox for a retry, and the child ends by itself after the close.
+  expect(result.output).toContain("limited The gateway did not accept the message yet.");
+  expect(result.output).toMatch(/timers [1-9]\d*/);
+  expectEnded(result);
+});
+
+test("M5-S2-T09: a client that is closed while a commit waits for its event ends by itself", async () => {
+  const run = await startRun();
+  const result = await closingChild(
+    run,
+    `
+dropped.add("d1:commit");
+const a1 = ok(await client("a1", "d1", () => undefined));
+const a2 = ok(await client("a2", "d2", () => undefined));
+const link = ok(await a1.invite());
+ok(await a2.redeem(link));
+const requests = ok(await a1.conversations.requests());
+const deciding = a1.conversations.decide(requests[0].inviteId, true);
+await until(() => sent.includes("d1:commit"));
+console.log("committing " + live.size);
+await closeAll(a1, a2);
+console.log("decided " + describe(await deciding));
+`,
+  );
+
+  // The gateway accepts the commit of the first person, whose own event is kept from its inbox: the outbox waits for that event, and the child ends by itself after the close.
+  expect(result.output).toMatch(/committing [1-9]\d*/);
+  expect(result.output).toContain("decided The conversations are closed.");
+  expectEnded(result);
+});
+
+test("M5-S2-T09: a client that is closed while open waits for a welcome ends by itself", async () => {
+  const run = await startRun();
+  const result = await closingChild(
+    run,
+    `
+dropped.add("d2:welcome");
+const { a1, a2 } = await connect();
+const opening = a2.conversations.open("a1");
+await until(() => sent.includes("d2:create_group"));
+await Bun.sleep(100);
+console.log("waiting " + live.size);
+await closeAll(a1, a2);
+console.log("opened " + describe(await opening));
+`,
+  );
+
+  // The gateway refuses the group of the second person, whose welcome is kept from its inbox: `open` waits for that welcome, and the child ends by itself after the close.
+  expect(result.output).toMatch(/waiting [1-9]\d*/);
+  expect(result.output).toContain("opened The conversations are closed.");
+  expectEnded(result);
+});
+
+test("M5-S2-T09: a client that is closed while a request is under way ends by itself", async () => {
+  const run = await startRun();
+  const result = await closingChild(
+    run,
+    `
+const { a1, a2 } = await connect();
+held.add("/v1/accounts/a1/grants/a2");
+const blocking = a1.conversations.block("a2");
+await Bun.sleep(100);
+console.log("requesting " + live.size);
+await closeAll(a1, a2);
+console.log("blocked " + describe(await blocking));
+`,
+  );
+
+  // The removal of the grant of the second person gets no answer: the request is under way, and the child ends by itself after the close.
+  expect(result.output).toMatch(/requesting [1-9]\d*/);
+  expect(result.output).toContain("blocked The gateway did not answer the request.");
+  expectEnded(result);
+});
+
+test("M5-S2-T09: a client that is closed while an exchange of a token is under way ends by itself", async () => {
+  const run = await startRun();
+  const result = await closingChild(
+    run,
+    `
+const store = memoryStore();
+const first = ok(await client("a1", "d1", () => undefined, store));
+first.close();
+held.add("/v1/token");
+const second = ok(await client("a1", "d1", () => undefined, store));
+await Bun.sleep(100);
+console.log("exchanging " + live.size);
+await closeAll(second);
+`,
+  );
+
+  // The device was registered before: its registration and its session ask for a token that never comes, and the child ends by itself after the close.
+  expect(result.output).toMatch(/exchanging [1-9]\d*/);
+  expectEnded(result);
+});
+
+test("M5-S2-T09: a message that was waiting at close arrives one time after the next start", async () => {
+  // The gateway lets one message of a sender through in a minute.
+  const run = await startRun({ PUBLISH_REQUESTS_PER_MINUTE: "1" });
+  const a1 = await person(run, "a1", "d1");
+  const a2 = await person(run, "a2", "d2");
+  const intervals = trackIntervals();
+  try {
+    const { a1: first, group } = await connect(a1, a2);
+
+    // The first text arrives, and the gateway limits the second: it waits in the outbox for its retry.
+    value(await first.send("a2", "first text"));
+    await a2.received("first text");
+    await a1.sent("first text");
+    expect(await first.send("a2", "waiting text")).toEqual(unknown("The gateway did not accept the message yet."));
+    const waiting = (await entryOf(a1, group))?.outgoing[0]?.messageId;
+    if (waiting === undefined) throw new Error("The text that the gateway limited is not in the outgoing messages of the conversation.");
+
+    // The client is closed while the retry is open: the interval of the outbox is gone with the interval of the session, and the message stays stored.
+    const before = intervals.live();
+    expect(before).toBeGreaterThan(1);
+    first.close();
+    expect(intervals.live()).toBe(before - 2);
+    expect((await entryOf(a1, group))?.outgoing.map((item) => item.messageId)).toEqual([waiting]);
+
+    // The clock moves past the retry of the message: nothing is sent while the client is closed.
+    run.clock.advance(61);
+    await Bun.sleep(300);
+    expect(run.sockets.count("d1", "publish")).toBe(2);
+
+    // The next start sends the message that waited, one time.
+    const again = await open(a1);
+    await a2.received("waiting text");
+    await a1.sent("waiting text");
+    expect(textsOf(a2)).toEqual(["first text", "waiting text"]);
+    expect(run.sockets.count("d1", "publish")).toBe(3);
+    expect(await outgoingOf(a1, group, waiting)).toEqual(null);
+    again.close();
+  } finally {
+    intervals.restore();
+  }
+}, TEST_MS);
+
+test("M5-S2-T09: close settles an open call, a second close does nothing and no call starts after it", async () => {
+  const run = await startRun();
+  const a1 = await person(run, "a1", "d1");
+  const a2 = await person(run, "a2", "d2");
+  const { a1: first, a2: second, group } = await connect(a1, a2);
+  const link = value(await first.invite());
+  second.close();
+
+  // The gateway does not answer the next message of the first person.
+  const realSend = TestSocket.prototype.send;
+  let held = false;
+  TestSocket.prototype.send = function (this: TestSocket, data: Parameters<WebSocket["send"]>[0]): void {
+    const frame = typeof data === "string" ? frameOf(data) : null;
+    if (!held && frame?.type === "publish") {
+      held = true;
+      return;
+    }
+    realSend.call(this, data);
+  };
+  const intervals = trackIntervals();
+  try {
+    const sending = first.send("a2", "held text");
+    await waitFor(() => held, "the message that the gateway does not answer");
+
+    // The client is closed while the message waits for its answer: the call settles with unknown at once, and nothing is left running.
+    first.close();
+    expect(await sending).toEqual(unknown("The outbox is closed."));
+    expect(intervals.live()).toBe(0);
+
+    // A second close does nothing, and no call starts a frame, a request or a timer after the close.
+    const frames = run.sockets.frames.length;
+    first.close();
+    expect(await first.send("a2", "after the close")).toEqual(unknown("The conversations are closed."));
+    expect(await first.conversations.open("a2")).toEqual(unknown("The conversations are closed."));
+    expect(await first.invite()).toEqual(unknown("The conversations are closed."));
+    expect(await first.redeem(link)).toEqual(unknown("The conversations are closed."));
+    expect(await first.timers.set(group, 60)).toEqual(failure("closed", "The timers are closed."));
+    await Bun.sleep(300);
+    expect(run.sockets.frames.length).toBe(frames);
+    expect(intervals.live()).toBe(0);
+    expect(a1.events).toEqual([]);
+
+    // The message that waited stays stored, and no request of the close is under way.
+    expect((await entryOf(a1, group))?.outgoing).toHaveLength(1);
+    expect(run.sockets.open("d1")).toBe(0);
+  } finally {
+    intervals.restore();
+    TestSocket.prototype.send = realSend;
+  }
+}, TEST_MS);
 
 test("M5-S2-T09: nothing reaches the application after close", async () => {
   const run = await startRun();

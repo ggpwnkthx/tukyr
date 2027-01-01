@@ -152,17 +152,34 @@
  * available key packages of the device, it publishes key packages of
  * `GroupEngine` until the gateway holds 5.
  *
+ * ## The end
+ *
+ * `close` ends the outbox. Its timer of the runtime stops, the waits and the
+ * retries are cleared, the request of a key package that is under way is
+ * ended, and each call of `send`, `commit` and `probe` that is open settles
+ * with `unknown("The outbox is closed.")` at once, whatever it waits for. A
+ * later call of `send`, `commit` or `probe` gives that result without a
+ * frame, a request or a write, and `resume` does nothing. No handler of
+ * `onAccepted` or `onFailed` is called after `close`. A second `close` does
+ * nothing.
+ *
+ * A message that is stored stays stored as it is, with its record, and a
+ * pending commit stays: the next start sends the message again with the same
+ * bytes and the same idempotency key, and the frame of the commit again. The
+ * outbox writes nothing after `close`: an answer that came while it is closed
+ * is no failure of a message, which is sent again and answered again.
+ *
  * The outbox uses only interfaces that a browser and the Bun runtime both
  * have. It writes nothing to a log, and no failure names a token, a key or a
  * text of a message.
  */
 
 import type { Clock } from "../clock.ts";
-import { failure, success, unknown, type Failure, type Outcome } from "../result.ts";
+import { failure, success, unknown, type Failure, type Outcome, type Unknown } from "../result.ts";
 import type { Connection } from "./connection.ts";
 import type { ContactBook } from "./contacts.ts";
 import { decodeContent, encodeContent, type Content } from "./content.ts";
-import { messageKey, onGroupChange, outgoingKey, type GroupBook, type GroupEntry, type OutgoingMessage, type PendingCommit } from "./groups.ts";
+import { messageKey, onGroupChange, outgoingKey, type GroupBook, type GroupChange, type GroupEntry, type OutgoingMessage, type PendingCommit } from "./groups.ts";
 import type { Identity } from "./identity.ts";
 import { toBase64Url } from "./keys.ts";
 import type { GroupCrypto, GroupEngine, GroupState } from "./mls.ts";
@@ -187,6 +204,8 @@ export interface Outbox {
   probe(groupId: string): Promise<Outcome<GroupState>>;
   /** Sends each message in the state `sending` again, after a connection. */
   resume(): Promise<void>;
+  /** Ends the outbox: its timer of the runtime stops, each open call settles with `unknown`, and nothing is sent, requested or written any more. */
+  close(): void;
 }
 
 /** A leaf that a commit removes only when the commit adds a device of the same account. */
@@ -297,6 +316,7 @@ const MESSAGES = {
   commit_refused: "The gateway refused the commit.",
   commit_accepted: "The event of the accepted commit did not arrive.",
   commit_conflict: "The event of the commit after the conflict did not arrive.",
+  closed: "The outbox is closed.",
 } as const;
 
 const encoder = new TextEncoder();
@@ -386,9 +406,53 @@ export function openOutbox(
   const commitTurns = new Map<string, Promise<unknown>>();
   let timer: ReturnType<typeof setInterval> | null = null;
   let refilling: Promise<void> | null = null;
+  /** Whether `close` was called. */
+  let closed = false;
+  /** Ends the requests that are under way. */
+  const ending = new AbortController();
+  /** Gives the calls that are open the result that they settle with at `close`. */
+  let settle: (outcome: Unknown) => void = () => undefined;
+  const ended = new Promise<Unknown>((resolve) => {
+    settle = resolve;
+  });
+
+  /**
+   * Runs a call of the application.
+   *
+   * A closed outbox gives `unknown` at once. A call that is open when the
+   * outbox is closed settles with `unknown` at once, whatever it waits for;
+   * the operation that ran for it ends at its next step, which is a step that
+   * a closed outbox does not take.
+   */
+  function call<T>(operation: () => Promise<Outcome<T>>, fault: string): Promise<Outcome<T>> {
+    if (closed) return Promise.resolve(unknown(MESSAGES.closed));
+    return Promise.race([operation().catch(() => unknown(fault)), ended]);
+  }
+
+  /** Sends a frame to the gateway. A closed outbox sends no frame. */
+  function sendFrame(frame: object): Promise<Outcome<object>> {
+    if (closed) return Promise.resolve(unknown(MESSAGES.closed));
+    return connection.send(frame);
+  }
+
+  /**
+   * Changes the entry of a group in its turn.
+   *
+   * A closed outbox writes no entry: the change is not started, and a change
+   * that was closed while it ran writes nothing.
+   */
+  function update<T>(groupId: string, change: GroupChange<T>): Promise<Outcome<T>> {
+    if (closed) return Promise.resolve(unknown(MESSAGES.closed));
+    return groups.update(groupId, async (entry) => {
+      if (closed) return unknown(MESSAGES.closed);
+      const changed = await change(entry);
+      return closed ? unknown(MESSAGES.closed) : changed;
+    });
+  }
 
   // The timer of the runtime runs only while a wait or a retry is due, and it reads the time of the clock alone.
   function startTimer(): void {
+    if (closed) return;
     timer ??= setInterval(tick, TICK_MILLISECONDS);
   }
 
@@ -399,6 +463,7 @@ export function openOutbox(
   }
 
   function tick(): void {
+    if (closed) return;
     const now = clock.now();
     for (const waiter of [...waiters]) {
       if (now >= waiter.deadline) finish(waiter, false);
@@ -435,8 +500,9 @@ export function openOutbox(
     return run;
   }
 
-  /** Waits for a change of a group that makes `due` true, at most `seconds` of the clock. */
+  /** Waits for a change of a group that makes `due` true, at most `seconds` of the clock. A closed outbox waits for nothing. */
   function waitFor(groupId: string, due: () => Promise<boolean>, seconds: number): Promise<boolean> {
+    if (closed) return Promise.resolve(false);
     return new Promise((resolve) => {
       const waiter: Waiter = { groupId, due, deadline: clock.now() + seconds, resolve, running: Promise.resolve() };
       waiters.add(waiter);
@@ -445,15 +511,16 @@ export function openOutbox(
     });
   }
 
-  onGroupChange(groups, (groupId: string) => {
+  const stopListening = onGroupChange(groups, (groupId: string) => {
     for (const waiter of [...waiters]) {
       if (waiter.groupId === groupId) void check(waiter);
     }
   });
 
   /** Sends a request to the gateway with the connection token of the device and a proof of possession. */
-  async function request(method: string, path: string, body?: object): Promise<Outcome<Response>> {
+  async function request(method: string, path: string, body?: object): Promise<Outcome<string>> {
     if (origin === null) return failure("origin", MESSAGES.origin);
+    if (closed) return unknown(MESSAGES.closed);
     const current = await tokens.current();
     if (!current.ok) return current;
     const url = `${origin}${path}`;
@@ -464,9 +531,15 @@ export function openOutbox(
     } catch {
       return failure("proof", MESSAGES.proof);
     }
-    let response: Response;
+    if (closed) return unknown(MESSAGES.closed);
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), REQUEST_MILLISECONDS);
+    const end = (): void => controller.abort();
+    ending.signal.addEventListener("abort", end, { once: true });
+    let status: number;
+    let text: string;
     try {
-      response = await fetch(url, {
+      const response = await fetch(url, {
         method,
         headers: {
           authorization: `Bearer ${token}`,
@@ -474,13 +547,18 @@ export function openOutbox(
           ...(body === undefined ? {} : { "content-type": "application/json" }),
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-        signal: AbortSignal.timeout(REQUEST_MILLISECONDS),
+        signal: controller.signal,
       });
+      status = response.status;
+      text = await response.text();
     } catch {
+      // The request was ended, or it failed: no answer came.
       return unknown(MESSAGES.no_answer);
+    } finally {
+      clearTimeout(deadline);
+      ending.signal.removeEventListener("abort", end);
     }
-    const status = response.status;
-    if (status >= 200 && status < 300) return success(response);
+    if (status >= 200 && status < 300) return success(text);
     if (status === 401 || status === 403) return failure("refused", MESSAGES.http_refused);
     if (status === 404) return failure("not_found", MESSAGES.http_not_found);
     if (status === 409) return failure("conflict", MESSAGES.http_conflict);
@@ -489,10 +567,10 @@ export function openOutbox(
     return unknown(MESSAGES.no_answer);
   }
 
-  /** The JSON of an answer of the gateway. */
-  async function json(response: Response): Promise<Outcome<unknown>> {
+  /** The JSON of the text of an answer of the gateway. */
+  function json(text: string): Outcome<unknown> {
     try {
-      return success(await response.json());
+      return success(JSON.parse(text));
     } catch {
       return unknown(MESSAGES.bad_answer);
     }
@@ -502,7 +580,7 @@ export function openOutbox(
   async function directory(account: string): Promise<Outcome<DirectoryEntry[]>> {
     const response = await request("GET", `/v1/accounts/${encodeURIComponent(account)}/key-packages`);
     if (!response.ok) return response;
-    const value = await json(response.value);
+    const value = json(response.value);
     if (!value.ok) return value;
     if (!Array.isArray(value.value)) return unknown(MESSAGES.bad_answer);
     const entries: DirectoryEntry[] = [];
@@ -518,7 +596,7 @@ export function openOutbox(
     const path = `/v1/accounts/${encodeURIComponent(account)}/key-packages/${encodeURIComponent(id)}/take`;
     const response = await request("POST", path, { device_id: identity.deviceId });
     if (!response.ok) return response;
-    const value = await json(response.value);
+    const value = json(response.value);
     if (!value.ok) return value;
     if (!isRecord(value.value) || typeof value.value.id !== "string" || typeof value.value.device_id !== "string") {
       return unknown(MESSAGES.bad_answer);
@@ -604,8 +682,9 @@ export function openOutbox(
     }
   }
 
-  /** Fills the key packages of the device up. Two calls at one moment share one run. */
+  /** Fills the key packages of the device up. Two calls at one moment share one run, and a closed outbox fills nothing up. */
   function refill(): Promise<void> {
+    if (closed) return Promise.resolve();
     refilling ??= runRefill()
       .catch(() => undefined)
       .then(() => {
@@ -622,12 +701,18 @@ export function openOutbox(
    * gives one call of each handler. The handlers run before the record is
    * written: a stop between the two lets the next connection call them again,
    * and a call that was lost would start no timer of the sender.
+   *
+   * A closed outbox calls no handler and writes no record. A close that comes
+   * after the calls of the handlers lets the write of the record end: the
+   * record then says what the handlers were told.
    */
   async function accept(groupId: string, messageId: string): Promise<Outcome<string>> {
     const marked = await groups.update(groupId, async (entry) => {
+      if (closed) return unknown(MESSAGES.closed);
       const message = entry?.outgoing.find((item) => item.messageId === messageId);
       const stored = await store.read(outgoingKey(messageId));
       if (!stored.ok) return stored;
+      if (closed) return unknown(MESSAGES.closed);
       const record = parseRecord(stored.value);
       const key = message?.key ?? record?.key ?? null;
       if (key === null || (record !== null && record.key === key && record.state === SENT)) {
@@ -649,9 +734,10 @@ export function openOutbox(
 
   /** Sets the state of a message to `failed`: its record goes first, so that a record without a message is never a message that was sent. */
   async function fail(groupId: string, messageId: string): Promise<Outcome<string>> {
+    if (closed) return unknown(MESSAGES.closed);
     const removed = await store.remove(outgoingKey(messageId));
     if (!removed.ok) return removed;
-    const updated = await groups.update(groupId, (entry) =>
+    const updated = await update(groupId, (entry) =>
       Promise.resolve(
         success({
           entry: entry === null ? null : { ...entry, outgoing: entry.outgoing.filter((item) => item.messageId !== messageId) },
@@ -660,8 +746,8 @@ export function openOutbox(
       ),
     );
     if (!updated.ok) return updated;
-    // The message is failed from here on: one call of each handler.
-    if (updated.value) {
+    // The message is failed from here on: one call of each handler. A closed outbox calls none.
+    if (updated.value && !closed) {
       for (const handler of failedHandlers) {
         try {
           handler(messageId);
@@ -676,7 +762,7 @@ export function openOutbox(
   /** Keeps a message `sending` and sends it again after 60 seconds, and marks the group `stalled` when the message waits for a newer commit. */
   async function limit(groupId: string, messageId: string, stalled: boolean): Promise<Outcome<string>> {
     const at = clock.now() + RATE_LIMIT_SECONDS;
-    const limited = await groups.update(groupId, async (entry) => {
+    const limited = await update(groupId, async (entry) => {
       const message = entry?.outgoing.find((item) => item.messageId === messageId);
       if (entry === null || message === undefined) return success({ entry, result: false });
       const written = await store.write(outgoingKey(messageId), JSON.stringify({ key: message.key, state: SENDING, nextAt: at }));
@@ -685,6 +771,7 @@ export function openOutbox(
     });
     if (!limited.ok) return limited;
     if (!limited.value) return accept(groupId, messageId);
+    if (closed) return unknown(MESSAGES.closed);
     retries.set(messageId, { groupId, at });
     startTimer();
     return unknown(stalled ? MESSAGES.epoch : MESSAGES.limited);
@@ -732,7 +819,7 @@ export function openOutbox(
       // The message stays `sending`: the next connection tries it again, when the recipient has a leaf in the state.
       if (!state.accounts.includes(target.recipient)) return failure("group", MESSAGES.recipient);
 
-      const answer = await connection.send({
+      const answer = await sendFrame({
         type: "publish",
         request_id: crypto.randomUUID(),
         group_id: groupId,
@@ -751,7 +838,7 @@ export function openOutbox(
 
       if (code === "conflict") {
         await waitFor(groupId, () => moved(groupId, messageId, message.epoch), CONFLICT_WAIT_SECONDS);
-        const again = await groups.update(groupId, (current) => encryptAgain(current, messageId));
+        const again = await update(groupId, (current) => encryptAgain(current, messageId));
         if (!again.ok) return again;
         if (again.value === "gone") return accept(groupId, messageId);
         // No newer commit came within 30 seconds: the group is marked, and the message is tried again after 60 seconds.
@@ -763,16 +850,15 @@ export function openOutbox(
     }
   }
 
-  /** Starts the delivery of a message, or gives the delivery that runs for it. */
+  /** Starts the delivery of a message, or gives the delivery that runs for it. A closed outbox starts none. */
   function startDelivery(groupId: string, messageId: string): Promise<Outcome<string>> {
     const running = deliveries.get(messageId);
     if (running !== undefined) return running;
-    const done = deliver(groupId, messageId)
-      .catch(() => unknown(MESSAGES.fault))
-      .then((outcome) => {
-        deliveries.delete(messageId);
-        return outcome;
-      });
+    if (closed) return Promise.resolve(unknown(MESSAGES.closed));
+    const done = call(() => deliver(groupId, messageId), MESSAGES.fault).then((outcome) => {
+      deliveries.delete(messageId);
+      return outcome;
+    });
     deliveries.set(messageId, done);
     return done;
   }
@@ -895,7 +981,7 @@ export function openOutbox(
 
   /** Clears the pending commit, when it is still the commit that is named. */
   function clearPending(groupId: string, commit: string): Promise<Outcome<void>> {
-    return groups.update(groupId, (entry) =>
+    return update(groupId, (entry) =>
       Promise.resolve(
         success({
           entry: entry !== null && entry.pending?.commit === commit ? { ...entry, pending: null } : entry,
@@ -907,7 +993,7 @@ export function openOutbox(
 
   /** Marks a group `stalled`: a `conflict` brought no newer commit within 30 seconds. */
   function markStalled(groupId: string): Promise<Outcome<void>> {
-    return groups.update(groupId, (entry) =>
+    return update(groupId, (entry) =>
       Promise.resolve(success({ entry: entry === null ? null : { ...entry, stalled: true }, result: undefined })),
     );
   }
@@ -933,7 +1019,7 @@ export function openOutbox(
 
   /** Sends the frame of a pending commit again, without waiting for the event of that epoch. */
   async function resendPending(groupId: string, pending: PendingCommit): Promise<void> {
-    const answer = await connection.send(frameOf(groupId, pending));
+    const answer = await sendFrame(frameOf(groupId, pending));
     if (!answer.ok) return;
     const type = textOf(answer.value, "type");
     const code = textOf(answer.value, "code");
@@ -953,6 +1039,7 @@ export function openOutbox(
     let held: Held[] | null = null;
     let conflicts = 0;
     for (;;) {
+      if (closed) return unknown(MESSAGES.closed);
       const found = await groups.read(groupId);
       if (!found.ok) return found;
       const entry = found.value;
@@ -962,18 +1049,20 @@ export function openOutbox(
 
       if (pending !== null) {
         // A commit whose answer is not known is sent again as it is, and no new commit is planned.
-        const answer = await connection.send(frameOf(groupId, pending));
+        const answer = await sendFrame(frameOf(groupId, pending));
         if (!answer.ok) return answer;
         const type = textOf(answer.value, "type");
         const code = textOf(answer.value, "code");
         if (type === "commit_result" && code === null) {
           // The gateway accepted this frame: the own event takes the state.
           const verdict = await waitForPending(groupId, pending);
+          if (closed) return unknown(MESSAGES.closed);
           return verdict === null ? unknown(MESSAGES.commit_accepted) : stateOf(groupId);
         }
         if (code === "conflict") {
           // The frame is in doubt until the event of that epoch comes: the own event, or the commit of another member.
           const verdict = await waitForPending(groupId, pending);
+          if (closed) return unknown(MESSAGES.closed);
           if (verdict === "own") return stateOf(groupId);
           if (verdict === null) {
             const marked = await markStalled(groupId);
@@ -996,20 +1085,21 @@ export function openOutbox(
         if (!taken.ok) return taken;
         held = taken.value;
       }
-      const planned = await groups.update(groupId, (current) => plan(current, held ?? [], remove, add.length > 0 || replace.length > 0, replace));
+      const planned = await update(groupId, (current) => plan(current, held ?? [], remove, add.length > 0 || replace.length > 0, replace));
       if (!planned.ok) return planned;
       const next = planned.value;
       if (next.kind === "none") return success(next.state);
       if (next.kind === "refused") return next.failure;
       const made = next.pending;
 
-      const answer = await connection.send(frameOf(groupId, made));
+      const answer = await sendFrame(frameOf(groupId, made));
       if (!answer.ok) return answer;
       const type = textOf(answer.value, "type");
       const code = textOf(answer.value, "code");
       if (type === "commit_result" && code === null) {
         // The gateway accepted the commit: the own event takes the state, after the messages of the epoch before it.
         const verdict = await waitForPending(groupId, made);
+        if (closed) return unknown(MESSAGES.closed);
         return verdict === null ? unknown(MESSAGES.commit_accepted) : stateOf(groupId);
       }
       if (code !== "conflict") {
@@ -1055,12 +1145,14 @@ export function openOutbox(
 
   /** Sends each message in the state `sending` again, with the bytes and the key that are stored for it. */
   async function resume(): Promise<void> {
+    if (closed) return;
     try {
       const ids = await groups.list();
       if (!ids.ok) return;
       const messages = new Map<string, { groupId: string; message: OutgoingMessage }>();
       const commits: Promise<unknown>[] = [];
       for (const id of ids.value) {
+        if (closed) return;
         const found = await groups.read(id);
         if (!found.ok || found.value === null) continue;
         for (const message of found.value.outgoing) messages.set(message.messageId, { groupId: id, message });
@@ -1073,6 +1165,7 @@ export function openOutbox(
       const attempts: Promise<unknown>[] = [];
       const known = new Set<string>();
       for (const name of names.value) {
+        if (closed) return;
         const messageId = name.slice(outgoingKey("").length);
         const stored = await store.read(name);
         if (!stored.ok) continue;
@@ -1097,6 +1190,7 @@ export function openOutbox(
       }
       // A message whose record was not written yet, between the two writes of a new message, is `sending` as well.
       for (const [messageId, held] of messages) {
+        if (closed) return;
         if (!known.has(messageId)) attempts.push(startDelivery(held.groupId, messageId));
       }
       await Promise.all([...attempts, ...commits]);
@@ -1114,25 +1208,45 @@ export function openOutbox(
       failedHandlers.push(handler);
     },
 
-    async send(groupId: string, content: Content): Promise<Outcome<string>> {
-      const prepared = await groups.update(groupId, (entry) => prepare(groupId, entry, content));
-      if (!prepared.ok) return prepared;
-      const { messageId, key } = prepared.value;
-      // The record follows the entry: a record of a message that is in no group is a message that the gateway sent back.
-      const recorded = await store.write(outgoingKey(messageId), JSON.stringify({ key, state: SENDING, nextAt: 0 }));
-      if (!recorded.ok) return recorded;
-      return startDelivery(groupId, messageId);
+    send(groupId: string, content: Content): Promise<Outcome<string>> {
+      return call(async () => {
+        const prepared = await update(groupId, (entry) => prepare(groupId, entry, content));
+        if (!prepared.ok) return prepared;
+        const { messageId, key } = prepared.value;
+        if (closed) return unknown(MESSAGES.closed);
+        // The record follows the entry: a record of a message that is in no group is a message that the gateway sent back.
+        const recorded = await store.write(outgoingKey(messageId), JSON.stringify({ key, state: SENDING, nextAt: 0 }));
+        if (!recorded.ok) return recorded;
+        return startDelivery(groupId, messageId);
+      }, MESSAGES.fault);
     },
 
     commit(groupId: string, add: string[], remove: string[], replace: Replacement[] = []): Promise<Outcome<GroupState>> {
-      return inCommitTurn(groupId, () => commitGroup(groupId, add, remove, replace, MAX_ATTEMPTS));
+      return call(() => inCommitTurn(groupId, () => commitGroup(groupId, add, remove, replace, MAX_ATTEMPTS)), MESSAGES.commit_fault);
     },
 
     probe(groupId: string): Promise<Outcome<GroupState>> {
-      return inCommitTurn(groupId, () => commitGroup(groupId, [], [], [], 0));
+      return call(() => inCommitTurn(groupId, () => commitGroup(groupId, [], [], [], 0)), MESSAGES.commit_fault);
     },
 
-    resume,
+    resume(): Promise<void> {
+      if (closed) return Promise.resolve();
+      return Promise.race([resume(), ended]).then(() => undefined);
+    },
+
+    close(): void {
+      if (closed) return;
+      closed = true;
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+      for (const waiter of [...waiters]) finish(waiter, false);
+      retries.clear();
+      stopListening();
+      ending.abort();
+      settle(unknown(MESSAGES.closed));
+    },
   };
 
   connection.onOpen(async () => {
