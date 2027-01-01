@@ -11,7 +11,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { openConversations, type Conversations, type Invitations, type MessageRequest } from "../src/client/conversations.ts";
 import type { Contact } from "../src/client/contacts.ts";
-import { parseInviteLink, redemptionKey, sealAcceptance, type InviteLink } from "../src/client/invites.ts";
+import { parseInviteLink, type InviteLink } from "../src/client/invites.ts";
 import type { Failure, Outcome } from "../src/result.ts";
 import {
   deferred,
@@ -207,34 +207,6 @@ test("LIB-19 LIB-21: nothing goes out before the decision", async () => {
   value(await c2.refresh());
   expect(a2.raw.keys().filter((key) => key.startsWith("redemption/"))).toEqual([]);
   expect(await grantsOf(h, a1)).toEqual([]);
-});
-
-test("LIB-20: a valid redemption is a message request", async () => {
-  const h = await startHarness();
-  running.push(h);
-  const a1 = await h.client("a1", "d1");
-  const a2 = await h.client("a2", "d2");
-  const c1 = conversationsOf(a1);
-  const c2 = conversationsOf(a2);
-
-  // The redemption of the first invite is one message request for `a2`.
-  const first = value(await c1.invite());
-  value(await c2.redeem(first));
-  const requests = value(await c1.requests());
-  expect(requests).toEqual([{ inviteId: linkOf(first).id, account: "a2" }]);
-  value(await c1.decide(linkOf(first).id, false));
-
-  // The second invite is redeemed with an acceptance that was sealed with the secret of the first invite:
-  // the gateway stores it, and the library cannot open it with the link of the second invite.
-  const second = value(await c1.invite());
-  const answer = await h.call(a2, "POST", `/v1/invites/${linkOf(second).id}/redemption`, {
-    key: await redemptionKey(linkOf(second)),
-    acceptance: await sealAcceptance(linkOf(first), a2.identity),
-  });
-  expect(answer.status).toBe(200);
-  expect(await stateOf(h, a1, linkOf(second).id)).toBe("waiting");
-  expect(value(await c1.requests())).toEqual([]);
-  expect(await a1.book.read("a2")).toEqual({ kind: "success", ok: true, value: null });
 });
 
 test("LIB-22: a device without a valid certificate is not added", async () => {

@@ -570,7 +570,7 @@ function textOfBody(body: string, member: string): string {
   return text;
 }
 
-test("LIB-20 LIB-30: two persons exchange disappearing messages", async () => {
+test("LIB-20: two persons exchange disappearing messages", async () => {
   const run = await runDemo();
 
   expect(run.lines[0]).toBe("message request from a2");

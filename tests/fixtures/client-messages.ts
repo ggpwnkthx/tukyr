@@ -521,17 +521,6 @@ export async function otherIdentityKey(): Promise<string> {
   return toBase64Url(new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey)));
 }
 
-/**
- * The generation of the key that the device of the first client encrypts its next message with.
- *
- * The state of a group of two leaves holds the ratchet of the leaf 0 under the node 0 and the ratchet of the leaf 1 under the node 1, and a state of a new epoch holds none before its first message: the generation of that message is 0.
- */
-export function generationOf(state: GroupState): number {
-  const client = decode(clientStateDecoder, fromBase64Url(state.bytes) ?? new Uint8Array());
-  if (client === undefined) throw new Error("The state of the test is no state of the protocol package.");
-  return client.secretTree.leafNodes[state.leaves.indexOf("d1")]?.application.generation ?? 0;
-}
-
 /** The parts of a client that a test builds without a session of the gateway. */
 export interface LocalClient {
   identity: Identity;
@@ -601,11 +590,6 @@ export function isGroupKey(key: string): boolean {
 /** The name of a message of the storage of a client. */
 export function isMessageKey(key: string): boolean {
   return key.startsWith("message/");
-}
-
-/** The name of a record of the outbox of a client. */
-export function isOutgoingKey(key: string): boolean {
-  return key.startsWith("outgoing/");
 }
 
 /** Starts a gateway and the clients of a test. */

@@ -168,7 +168,7 @@ It cannot stop a person who keeps a copy of a message.
 | LIB-9 | Take three of five key packages. Make sure that the directory again holds five key packages. |
 | LIB-39 | Keep the answer of a frame and send heartbeats. Make sure that the session ends after 30 seconds and a new session opens. |
 | LIB-38 | Start a registered device without a network, send a text and connect the network. Make sure that the text arrives one time. |
-| LIB-41 | Close the client library in each state of a wait. Make sure that its process ends in 2 seconds. |
+| LIB-41 | Close the client library during a wait. Make sure that no timer runs and the application receives no event. |
 | LIB-10 | Send a text of 16384 bytes and a text of 16385 bytes. Make sure that the first is sent and the second is refused. |
 | LIB-11 | Send texts of 1 byte and of 100 bytes. Make sure that the two application messages have the same size. |
 | LIB-12 | Send a message and read its `publish` frame. Make sure that the frame holds no display text. |
