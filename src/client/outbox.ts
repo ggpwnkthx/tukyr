@@ -56,6 +56,13 @@
  * the gateway, whatever the epoch of the group is now. The outbox sends the
  * same bytes first and encrypts again only after a `conflict`.
  *
+ * `fail(groupId)` sets each message of a group that is still in `outgoing` to
+ * `failed`, without a frame: the caller knows that the group takes no message
+ * any more, because the account was removed from the chat. The record goes
+ * and the handlers of `onFailed` are called as for a message that the gateway
+ * refused, so that no message of a chat that is over waits for an answer that
+ * cannot come.
+ *
  * A member of the group that is a contact in the state `changed` stops
  * `send` before it encrypts: `failure("changed_key", "The identity key of the
  * contact changed.")`, and no frame leaves.
@@ -253,6 +260,8 @@ export interface Outbox {
   ): Promise<Outcome<GroupState>>;
   /** Sends one commit without proposals and gives the state after it; the first `conflict` ends it. */
   probe(groupId: string): Promise<Outcome<GroupState>>;
+  /** Sets each message of a group that is still in `outgoing` to `failed`, without a frame: the group takes no message any more. */
+  fail(groupId: string): Promise<void>;
   /** Sends each message in the state `sending` again, after a connection. */
   resume(): Promise<void>;
   /** Ends the outbox: its timer of the runtime stops, each open call settles with `unknown`, and nothing is sent, requested or written any more. */
@@ -1339,6 +1348,14 @@ export function openOutbox(
         () => inCommitTurn(groupId, () => commitGroup(groupId, [], [], [], 0, () => Promise.resolve(success(null)), null)),
         MESSAGES.commit_fault,
       );
+    },
+
+    async fail(groupId: string): Promise<void> {
+      if (closed) return;
+      const found = await groups.read(groupId);
+      if (!found.ok || found.value === null) return;
+      // A delivery that is under way ends with the answer of the gateway, which refuses the message of an account that is no member.
+      for (const message of [...found.value.outgoing]) await fail(groupId, message.messageId);
     },
 
     resume(): Promise<void> {

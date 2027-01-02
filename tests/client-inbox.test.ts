@@ -14,6 +14,7 @@
  */
 
 import { afterEach, expect, test } from "bun:test";
+import { encodeContent } from "../src/client/content.ts";
 import {
   entryOf,
   framesOf,
@@ -146,4 +147,42 @@ test("LIB-17: a gap is counted", async () => {
   expect(entry?.sequence).toBe(4);
   expect(entry?.number).toBe(6);
   expect(value(await a2.inbox.state(group))?.epoch).toBe(1);
+
+  // The member publishes on another topic of the group as well: the sequence numbers are those of each topic. The event 8,
+  // the second message of the topic `alerts`, does not reach the inbox of the second client.
+  await waitFor(async () => (await entryOf(a1, group))?.number === 6, "the events of the first client");
+  const first = value(await a1.inbox.state(group));
+  if (first === null) throw new Error("The first client holds no state of the group.");
+  let state = first;
+  const publish = async (topic: string, text: string): Promise<void> => {
+    const encrypted = value(await a1.engine.encrypt(state, value(encodeContent(h.text(text)))));
+    const sent = value(
+      await a1.connection.send({
+        type: "publish",
+        request_id: crypto.randomUUID(),
+        group_id: group,
+        epoch: state.epoch,
+        recipient: "a2",
+        channel: "conversation",
+        topic,
+        message: encrypted.message,
+        idempotency_key: crypto.randomUUID(),
+      }),
+    );
+    expect(textOf(sent, "type")).toBe("published");
+    state = encrypted.state;
+  };
+  a2.connection.keepEvent(8);
+  await publish("alerts", "other one");
+  await publish("alerts", "other two");
+  await publish("alerts", "other three");
+  await publish("chat", "five");
+  await waitFor(() => a2.events.length === 5, "the messages of both topics");
+
+  // The fifth message of the topic `chat` follows the fourth without a gap, and the third message of the topic `alerts` skips the second.
+  expect(a2.events.map((event) => event.missing)).toEqual([0, 2, 0, 1, 0]);
+  expect(textsOf(a2.events)).toEqual(["one", "four", "other one", "other three", "five"]);
+  const after = await entryOf(a2, group);
+  expect(after?.sequence).toBe(5);
+  expect(after?.number).toBe(10);
 });

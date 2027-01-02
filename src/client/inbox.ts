@@ -61,6 +61,10 @@
  * whatever the rule of the messages says about the sender. The application
  * learns about the leave from the event that the chat rule gives.
  *
+ * A content of the kind `chat_state` that the chat rule refuses is no message
+ * either: the inbox does not store it and does not give it to the application,
+ * so that no event carries a state that the library did not take.
+ *
  * A commit is applied whatever its sender: it carries no text for the
  * application, and a group that skipped a commit could not read its later
  * messages.
@@ -134,6 +138,15 @@
  * message whose identifier is stored already is given to the application one
  * time only.
  *
+ * ## The sequence numbers of a topic
+ *
+ * The gateway numbers the messages of each group and topic apart. The inbox
+ * keeps in the entry of a group the number that the messages of each topic
+ * reached, and `missing` of an event is the number of messages that the
+ * numbers of the topic of that event skipped before it. An entry that was
+ * stored before the numbers were kept for each topic holds one number, which
+ * counts for the topic of the next message.
+ *
  * The gateway delivers a message and a commit to their sender as well. A
  * message whose text is the text of a message in `outgoing` is a message of
  * this device: its content is the content of that message, and it needs no
@@ -176,7 +189,10 @@
  * adds for accounts that are no contacts are given to that rule before the
  * members are checked. A commit of a chat that is refused tells the
  * application with an event of the kind `chat_broken`, which names the reason
- * of the refusal.
+ * of the refusal. The event names the account of the committer when the group
+ * engine called the rule for that commit, which it does only for a commit
+ * whose signature it checked with the key of the leaf of a member. The sender
+ * is `null` for every other refusal: no account is named without that proof.
  *
  * The state of a pending commit is taken here and nowhere else: at the event
  * of that commit, which arrives in order, after the messages of the epoch
@@ -185,6 +201,22 @@
  * clears the mark `stalled`, and a commit of a chat that replaced the leaf of
  * this device sets it: the device is removed from the group, it holds no key
  * of the new epoch and cannot follow the chat until a welcome brings it back.
+ *
+ * ## A removed account
+ *
+ * A commit of a chat that the rule accepted and that leaves the own account
+ * without a leaf removes the account from the chat, whatever the account of
+ * the committer is. The inbox stores the entry with the mark `removed`,
+ * tells the application with an event of the kind `chat_removed` that names
+ * the account of the committer, and asks the chat rule to fail the messages
+ * of the device that are still unsent. The pending commit is cleared. The
+ * texts that the application stored stay as they are, and the events that
+ * wait in `undelivered` still reach the application.
+ *
+ * The chat is over for this device: it sends no message and no commit for
+ * that chat, and a later event of the chat gets its receipt and nothing else.
+ * A commit that only replaced the leaf of the device leaves the account in
+ * the chat and sets the mark `stalled` as before.
  *
  * A commit in an event of the kind `message` is refused: the rule of
  * `process` there accepts no commit.
@@ -226,6 +258,13 @@
  * an earlier epoch changes nothing, so that a gateway cannot put a device
  * back into an old state by repeating a welcome.
  *
+ * A chat whose account was removed is a second exception: a welcome for a
+ * later epoch is a new invitation. The inbox joins it like the welcome of a
+ * new chat, asks the chat rule with `admit`, which stores the state of the
+ * welcome, and writes a new entry. The application gets a message request,
+ * the messages of the chat wait for the decision of the person, and a welcome
+ * for the epoch of the removed state or for an earlier epoch changes nothing.
+ *
  * ## The events of a chat
  *
  * The inbox gives the application these events of a chat, each with the
@@ -235,7 +274,8 @@
  * | --- | --- |
  * | `chat_request` | The device joined a chat that another account added it to. The sender is that account. |
  * | `chat_state` | A state of the chat, a commit or the leave of an account was applied. The content is a content of the kind `chat_state` with the name, the admins, the post policy, the accounts, the accounts that left and whose leaves are still in the chat, and whether the person accepted the chat. |
- * | `chat_broken` | A commit or a welcome of the chat was refused. The `reason` is the reason of the refusal. |
+ * | `chat_broken` | A commit or a welcome of the chat was refused. The `reason` is the reason of the refusal, and the `sender` is the account of the committer of a commit that the group engine authenticated, or `null`. |
+ * | `chat_removed` | A commit that the rule accepted left the own account without a leaf. The sender is the account of the committer. |
  * | `chat_tree` | The ratchet tree of a welcome did not fit it. |
  *
  * The inbox takes the `group_sync` frames of the gateway. It gives each one
@@ -305,6 +345,12 @@ export interface ChatRule {
   changed(groupId: string, committer: string, before: GroupState, after: GroupState, replaced: ReplacedLeaf[]): Promise<Outcome<ClientEvent | null>>;
   /** Takes up the content that says that an account leaves the chat, and gives the event that tells the application. */
   leave(groupId: string, sender: string): Promise<Outcome<ClientEvent | null>>;
+  /**
+   * Takes up a chat that a commit left without the own account: the messages of the device that are still unsent fail.
+   *
+   * The inbox calls this step after it stored the entry of the chat and told the application, outside of the turn of the group.
+   */
+  removed(groupId: string): Promise<void>;
   /** Whether the messages of a chat reach the application. */
   show(groupId: string): Promise<boolean>;
   /** Takes a `group_sync` frame of the gateway. */
@@ -324,7 +370,7 @@ export interface EventRule {
 
 /** An event that the inbox gives to the application. */
 export interface ClientEvent {
-  /** The kind of the event: the kind of the content, `undecryptable` or `invalid_content`. */
+  /** The kind of the event: the kind of the content, `undecryptable`, `invalid_content`, or the kind of an event of a chat. */
   kind: string;
   /** The identifier of the group of the event. */
   groupId: string;
@@ -334,7 +380,7 @@ export interface ClientEvent {
   sender: string | null;
   /** The content of the message, or `null` for an event that is no message. */
   content: Content | null;
-  /** The number of messages of the group that the sequence numbers skipped before this message. */
+  /** The number of messages of the topic of this message that the sequence numbers skipped before it. */
   missing: number;
   /** The reason of the refusal, for an event that reports one. */
   reason?: string;
@@ -399,6 +445,9 @@ const CHAT_BROKEN = "chat_broken";
 /** The kind of the event that tells the application that the ratchet tree of a welcome did not fit it. */
 const CHAT_TREE = "chat_tree";
 
+/** The kind of the event that tells the application that a commit left its account without a leaf in the chat. */
+const CHAT_REMOVED = "chat_removed";
+
 /** The seconds of the clock after which an event that is held back is processed again. */
 const RETRY_SECONDS = 5;
 
@@ -430,6 +479,8 @@ interface EventFrame {
   payload: string | null;
   /** The sequence number of a message event, and `null` for every other event. */
   sequence: number | null;
+  /** The topic of a message event, and `null` for every other event and for a message event whose frame names no topic. */
+  topic: string | null;
 }
 
 /** What the inbox does after it stored the entry of an event. */
@@ -437,12 +488,14 @@ type Action =
   /** The event of a chat that the application is told about, or `null`. */
   | { kind: "receipt"; notice: ClientEvent | null }
   | { kind: "message"; event: ClientEvent; notice: ClientEvent | null }
-  /** `commit_invalid`, and then the number and the mark `stalled` when `keep` is true. The reason of a chat, or `null`. */
-  | { kind: "invalid"; keep: boolean; reason: string | null }
+  /** `commit_invalid`, and then the number and the mark `stalled` when `keep` is true. The reason of a chat, or `null`, and the account of the committer of a commit that the group engine authenticated, or `null`. */
+  | { kind: "invalid"; keep: boolean; reason: string | null; sender: string | null }
   /** The account that the message request of a chat names, or `null` for a group of another kind. */
   | { kind: "joined"; adder: string | null }
   /** A welcome of a chat whose ratchet tree does not fit it. */
-  | { kind: "tree" };
+  | { kind: "tree" }
+  /** The account of the device was removed from a chat by the commit of this account. */
+  | { kind: "removed"; committer: string };
 
 /** An `event` frame as the inbox reads it. */
 type Read = { kind: "event"; event: EventFrame } | { kind: "malformed"; groupId: string | null; number: number | null };
@@ -713,8 +766,9 @@ export function openInbox(
         if (!found.ok) return found;
         const entry = found.value;
         const held = entry?.state ?? null;
-        // A welcome for a group that the device holds is not read again, unless the device cannot follow the chat: a stalled chat reads the welcome of a later epoch.
-        if (held === null || (entry !== null && entry.kind === CHAT && entry.stalled)) {
+        // A welcome for a group that the device holds is not read again, unless the device cannot follow the chat: a stalled chat reads the
+        // welcome of a later epoch, and so does a chat whose account was removed, for which that welcome is a new invitation.
+        if (held === null || (entry !== null && entry.kind === CHAT && (entry.stalled || entry.removed === true))) {
           const read = await engine.readWelcome(event.payload ?? "");
           if (read.ok && read.value.chat && (held === null || read.value.epoch > held.epoch)) {
             const tree = await chats.tree(event.groupId, read.value.epoch);
@@ -768,6 +822,12 @@ export function openInbox(
       if (!marked.ok) return marked;
     }
     if (action.kind === "receipt" && action.notice !== null) announce(action.notice);
+    if (action.kind === "removed") {
+      // The entry is stored: the application is told, and the messages of the device that are still unsent fail.
+      announce({ kind: CHAT_REMOVED, groupId: event.groupId, messageId: null, sender: action.committer, content: null, missing: 0 });
+      const chats = chatRule;
+      if (chats !== null) await chats.removed(event.groupId);
+    }
     if (action.kind === "joined") {
       const joined = await engine.joined(event.payload ?? "");
       if (!joined.ok) return joined;
@@ -778,7 +838,7 @@ export function openInbox(
     }
     if (action.kind === "invalid") {
       if (action.reason !== null) {
-        announce({ kind: CHAT_BROKEN, groupId: event.groupId, messageId: null, sender: null, content: null, missing: 0, reason: action.reason });
+        announce({ kind: CHAT_BROKEN, groupId: event.groupId, messageId: null, sender: action.sender, content: null, missing: 0, reason: action.reason });
       }
       // The entry stays unchanged until the gateway got the report.
       const answer = await connection.send({ type: "commit_invalid", group_id: event.groupId });
@@ -804,7 +864,8 @@ export function openInbox(
 
   /** Processes a message event in the turn of the group. */
   async function applyMessage(event: EventFrame, entry: GroupEntry, state: GroupState): Promise<Outcome<Change>> {
-    const missing = gap(entry.sequence, event.sequence);
+    const topic = event.topic ?? "";
+    const missing = gap(lastSequence(entry, topic), event.sequence);
     const own = entry.outgoing.find((item) => item.message === event.message);
     const chats = chatsOf(entry);
     let next = state;
@@ -821,11 +882,13 @@ export function openInbox(
       client = { kind: own.content.kind, groupId: event.groupId, messageId: own.messageId, sender: identity.account, content: own.content, missing };
       if (chats !== null && own.content.kind === CHAT_STATE) {
         const applied = await chats.state(event.groupId, identity.account, own.content.body);
-        // A state that the chat rule refuses changes nothing, and the message goes on. A storage that cannot tell holds the event back.
-        if (!applied.ok) {
-          if (applied.kind === "unknown") return applied;
-        } else {
+        // A state that the chat rule refuses changes nothing, and it is no message: no application gets it. A storage that cannot tell holds the event back.
+        if (applied.ok) {
           notice = applied.value;
+        } else if (applied.kind === "unknown") {
+          return applied;
+        } else {
+          client = null;
         }
       }
     } else {
@@ -856,16 +919,7 @@ export function openInbox(
         } else {
           if (decoded !== null && decoded.ok) {
             const content = decoded.value;
-            if (chats !== null && content.kind === CHAT_STATE) {
-              const applied = await chats.state(event.groupId, sender, content.body);
-              // A state that the chat rule refuses changes nothing, and the message goes on. A storage that cannot tell holds the event back.
-              if (!applied.ok) {
-                if (applied.kind === "unknown") return applied;
-              } else {
-                notice = applied.value;
-              }
-            }
-            client = {
+            const message: ClientEvent = {
               kind: content.kind,
               groupId: event.groupId,
               messageId: `${event.groupId}/${sender}/${content.id}`,
@@ -873,6 +927,16 @@ export function openInbox(
               content,
               missing,
             };
+            let refused = false;
+            if (chats !== null && content.kind === CHAT_STATE) {
+              const applied = await chats.state(event.groupId, sender, content.body);
+              // A state that the chat rule refuses changes nothing, and it is no message: it is not stored and no application gets it.
+              // A storage that cannot tell holds the event back.
+              if (applied.ok) notice = applied.value;
+              else if (applied.kind === "unknown") return applied;
+              else refused = true;
+            }
+            if (!refused) client = message;
           } else {
             client = { kind: INVALID_CONTENT, groupId: event.groupId, messageId: null, sender, content: null, missing };
           }
@@ -903,7 +967,9 @@ export function openInbox(
     // The timer of the conversation changes with the event that says so, in the same write as the number of the event.
     const timer = client?.content?.kind === TIMER ? readTimerBody(client.content.body) : silent;
     const timed = timer === undefined ? {} : { timer };
-    return changed({ ...entry, state: next, number: event.number, sequence: event.sequence ?? entry.sequence, outgoing, undelivered, ...timed }, result);
+    // The numbers of the topic are kept apart: the next message of this topic follows this one.
+    const sequences = event.sequence === null ? entry.sequences : { ...entry.sequences, [topic]: event.sequence };
+    return changed({ ...entry, state: next, number: event.number, sequence: event.sequence ?? entry.sequence, sequences, outgoing, undelivered, ...timed }, result);
   }
 
   /** Processes a commit event in the turn of the group. */
@@ -936,19 +1002,34 @@ export function openInbox(
       if (!read.ok) return read;
       rule = read.value;
     }
+    // The group engine calls the rule for a commit whose signature it checked with the key of the leaf of a member: the account that the
+    // rule sees is the account of the committer, and the report of a commit that the rule refuses names it.
+    let committer: string | null = null;
+    const watched: CommitRule = (change) => {
+      committer = change.committer;
+      return rule(change);
+    };
     const processed =
       event.payload === null
         ? null
-        : await engine.process(state, event.payload, rule, chats === null ? undefined : (members) => chats.introduce(members));
+        : await engine.process(state, event.payload, watched, chats === null ? undefined : (members) => chats.introduce(members));
     if (processed === null || !processed.ok) {
       if (processed !== null && processed.kind === "unknown") return processed;
       // The entry stays unchanged until the report is sent.
-      return changed(entry, { kind: "invalid", keep: true, reason: chats === null ? null : (processed === null ? "decrypt" : processed.reason) });
+      const reason = chats === null ? null : processed === null ? "decrypt" : processed.reason;
+      return changed(entry, { kind: "invalid", keep: true, reason, sender: committer });
     }
     if (processed.value.content !== null) {
-      return changed(entry, { kind: "invalid", keep: true, reason: chats === null ? null : "commit_refused" });
+      return changed(entry, { kind: "invalid", keep: true, reason: chats === null ? null : "commit_refused", sender: null });
     }
     const next = processed.value.state;
+    // A commit that leaves the own account without a leaf removes the account from the chat: the chat is over for this device, and a welcome
+    // for a later epoch is a new invitation. A commit that removed the leaf of the device and added a leaf of another account with the same
+    // device identifier left the account in the chat.
+    if (chats !== null && !next.accounts.includes(identity.account)) {
+      const over = { ...entry, state: next, accounts: accountsOf(entry, next), number: event.number, pending: rest, stalled: false, removed: true };
+      return changed(over, { kind: "removed", committer: processed.value.sender });
+    }
     let notice: ClientEvent | null = null;
     // A commit that replaced the leaf of this device removes it from the group: the chat is stalled until a welcome brings it back. A commit
     // that removes the leaf and adds a leaf of another account with the same device identifier replaces nothing: the account is removed.
@@ -971,8 +1052,10 @@ export function openInbox(
     const payload = event.payload ?? "";
     const chats = chatRule;
     // A welcome for a group that the device holds never replaces the entry: a second group with the same identifier would take the place of
-    // the conversation. A stalled chat is the exception, and only with the tree of a welcome that was read for it.
-    if (entry !== null && entry.state !== null && !(entry.kind === CHAT && entry.stalled && chat !== null && chats !== null)) {
+    // the conversation. A stalled chat is the exception, and only with the tree of a welcome that was read for it. A chat whose account was
+    // removed is no chat of this device: a welcome for a later epoch is a new invitation.
+    const again = entry !== null && entry.state !== null && entry.kind === CHAT && (entry.stalled || entry.removed === true);
+    if (entry !== null && entry.state !== null && !(again && chat !== null && chats !== null)) {
       return changed(entry, { kind: "joined", adder: null });
     }
 
@@ -982,19 +1065,20 @@ export function openInbox(
         // A storage that cannot tell whether it worked gets no receipt, and a tree that does not fit keeps the event for a later attempt.
         if (joined.kind === "unknown") return joined;
         if (joined.kind === "failure" && joined.reason === "tree") return changed(entry, { kind: "tree" });
-        return changed(entry, { kind: "invalid", keep: false, reason: joined.reason });
+        return changed(entry, { kind: "invalid", keep: false, reason: joined.reason, sender: null });
       }
       const { state, committer, chat: marked } = joined.value;
       if (state.groupId !== event.groupId) return changed(entry, { kind: "receipt", notice: null });
       const before = entry?.state ?? null;
-      if (before !== null && entry !== null) {
-        // The device joins its chat again: only a welcome for a later epoch does that, and the entry keeps what it holds beside its state.
-        if (state.epoch <= before.epoch) return changed(entry, { kind: "joined", adder: null });
+      // Only a welcome for a later epoch joins a chat again, so that a gateway cannot put a device back into an old state by repeating a welcome.
+      if (before !== null && state.epoch <= before.epoch) return changed(entry, { kind: "joined", adder: null });
+      if (before !== null && entry !== null && entry.removed !== true) {
+        // The device joins its chat again, and the entry keeps what it holds beside its state.
         const rejoined = await chats.rejoin({ groupId: event.groupId, committer, accounts: state.accounts, leaves: state.leaves, state: marked });
         // A storage that cannot tell whether it worked gets no receipt, and a welcome that the chat rule refuses is reported.
         if (!rejoined.ok) {
           if (rejoined.kind === "unknown") return rejoined;
-          return changed(entry, { kind: "invalid", keep: false, reason: rejoined.reason });
+          return changed(entry, { kind: "invalid", keep: false, reason: rejoined.reason, sender: null });
         }
         return changed({ ...entry, state, accounts: accountsOf(entry, state), number: event.number, pending: null, stalled: false }, { kind: "joined", adder: null });
       }
@@ -1012,7 +1096,7 @@ export function openInbox(
     if (!joined.ok) {
       // A storage that cannot tell whether it worked gets no receipt; a welcome that is refused gets `commit_invalid` and the receipt, and nothing is stored.
       if (joined.kind === "unknown") return joined;
-      return changed(entry, { kind: "invalid", keep: false, reason: null });
+      return changed(entry, { kind: "invalid", keep: false, reason: null, sender: null });
     }
     const state = joined.value;
     if (state.groupId !== event.groupId) return changed(entry, { kind: "receipt", notice: null });
@@ -1027,6 +1111,8 @@ export function openInbox(
     // An event of a group that the device does not hold is dropped with its receipt.
     if (entry === null || state === null) return Promise.resolve(changed(entry, { kind: "receipt", notice: null }));
     if (event.number <= entry.number) return Promise.resolve(changed(entry, { kind: "receipt", notice: null }));
+    // A chat whose account was removed takes no event after the commit that removed it: the device holds no key of the later epochs.
+    if (entry.removed === true) return Promise.resolve(changed(entry, { kind: "receipt", notice: null }));
     return event.kind === "commit" ? applyCommit(event, entry, state) : applyMessage(event, entry, state);
   }
 
@@ -1125,11 +1211,13 @@ function entryOf(state: GroupState, kind: string, number: number): GroupEntry {
     state,
     number,
     sequence: null,
+    sequences: {},
     pending: null,
     outgoing: [],
     undelivered: [],
     timer: null,
     stalled: false,
+    removed: false,
   };
 }
 
@@ -1160,6 +1248,13 @@ function replacedOf(proposals: readonly object[]): ReplacedLeaf[] {
     if (removed.get(leaf) === account) replaced.push({ leaf, account });
   }
   return replaced;
+}
+
+/** The sequence number that the messages of a topic of a group reached, or `null` when the inbox processed no message of that topic yet. */
+function lastSequence(entry: GroupEntry, topic: string): number | null {
+  // An entry that was stored before the numbers were kept for each topic holds one number, which counts for the topic of the next message.
+  if (entry.sequences === undefined) return entry.sequence;
+  return entry.sequences[topic] ?? null;
 }
 
 /** The number of messages that the sequence numbers skipped before a message. */
@@ -1201,11 +1296,12 @@ function readEvent(frame: object): Read {
     const sequence = own(frame, "sequence");
     if (typeof message !== "string" || message === "") return malformed;
     if (sequence !== null && !isWhole(sequence)) return malformed;
-    return { kind: "event", event: { groupId, number, kind, epoch, message, payload: null, sequence } };
+    const topic = own(frame, "topic");
+    return { kind: "event", event: { groupId, number, kind, epoch, message, payload: null, sequence, topic: typeof topic === "string" ? topic : null } };
   }
   const payload = own(frame, "payload");
   if (typeof payload !== "string" || payload === "") return malformed;
-  return { kind: "event", event: { groupId, number, kind, epoch, message: null, payload, sequence: null } };
+  return { kind: "event", event: { groupId, number, kind, epoch, message: null, payload, sequence: null, topic: null } };
 }
 
 /** The own field of a frame. */

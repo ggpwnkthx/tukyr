@@ -76,7 +76,10 @@
  *   commit, a proposal outside a commit and a proposal of another kind are
  *   refused before `CommitRule` is called.
  * - `CommitRule` is called before a commit is applied, with the accounts of
- *   the committer, of the added leaves and of the removed leaves. A leaf that
+ *   the committer, of the added leaves and of the removed leaves. The package
+ *   checks the signature of the commit with the signature key of the leaf of
+ *   the committer before it calls the rule, so the account of the committer
+ *   that the rule sees is the account of a member of the group. A leaf that
  *   a commit removes and adds again, with the device identifier, the account
  *   and the identity key of the leaf that it removes, is replaced: its
  *   account is in neither list, and the leaf and its account are in
@@ -1518,9 +1521,9 @@ function groupIdText(bytes: Uint8Array): string | null {
  *
  * The package exports no encoder of the tree, so the library has its own text
  * form for the tree that stands beside a welcome. The parent hash of a parent
- * node is the empty text when the node has none, and it is read back as an
- * empty parent hash. `null` is given for a tree with a leaf that is no leaf
- * of this library.
+ * node and of a leaf is the empty text when it has none, and it is read back
+ * as an empty parent hash. `null` is given for a tree with a leaf that is no
+ * leaf of this library.
  */
 function encodeTree(tree: RatchetTree): string | null {
   const nodes: (Record<string, unknown> | null)[] = [];
@@ -1623,7 +1626,8 @@ function readNode(item: unknown): Node | undefined | null {
     return { nodeType: nodeTypes.leaf, leaf: { ...data, leafNodeSource: leafNodeSources.key_package, lifetime, signature } };
   }
   if (leaf.source === leafNodeSources.commit) {
-    const parentHash = typeof leaf.parent_hash === "string" ? fromBase64Url(leaf.parent_hash) : null;
+    // The parent hash of a leaf is optional in the protocol as well: the leaf of the only member of a group has none.
+    const parentHash = leaf.parent_hash === "" ? new Uint8Array(0) : typeof leaf.parent_hash === "string" ? fromBase64Url(leaf.parent_hash) : null;
     if (parentHash === null) return null;
     return { nodeType: nodeTypes.leaf, leaf: { ...data, leafNodeSource: leafNodeSources.commit, parentHash, signature } };
   }
