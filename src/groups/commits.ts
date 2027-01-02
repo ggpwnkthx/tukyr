@@ -147,10 +147,12 @@
  * chat is never broken by a report (CHT-34).
  *
  * A `CommitProposal` names neither the account nor the taker of its key
- * package, so `acceptCommit` looks for the key package in the taken lists of
- * the members of the group, over the accounts of the group and, for a service
- * group, its service. `checkCommit` has checked that the committer, a member
- * of the group, holds it.
+ * package. `acceptCommit` looks for the key package in the taken list of the
+ * account that the add proposal of the frame names for it and of the member
+ * that commits, and then in the taken lists of the members of the group, over
+ * the accounts of the group and, for a service group, its service.
+ * `checkCommit` has checked that the committer, a member of the group, holds
+ * it.
  *
  * ## The handler of the `commit` frame
  *
@@ -272,6 +274,14 @@ export interface CommitProposal {
   keyPackage: string | null;
   /** The base64url text of the welcome message of an add proposal, when the proposal carries one. */
   welcome?: string;
+}
+
+/** The member that commits, and the accounts that its add proposals name for their key packages. */
+export interface CommitTaker {
+  /** The leaf of the member of the session, which took the key packages of the commit. */
+  member: string;
+  /** The account that each add proposal names for its key package, by identifier of the key package. */
+  accounts: ReadonlyMap<string, string>;
 }
 
 /** The member of the session of a service: the word `service:`, a colon and the account of its token. */
@@ -449,6 +459,13 @@ async function checkProposals(
  * record that the check read. Two calls that use the same key package run one
  * after the other, so that a key package enters one group only.
  *
+ * `taker` is the member that commits with the accounts that the add proposals
+ * of the frame name for their key packages, which the check read from the
+ * session and the frame: the key package of such a proposal is looked up in
+ * the taken list of that account for that member first. A call without it
+ * looks for the key package in the taken lists of the members of the record
+ * alone.
+ *
  * The function trusts the record it is given: it reads no record of the
  * store. A caller that accepts a commit of a group holds the turn of the
  * group, so that the record it read is the record it writes back, and the
@@ -460,6 +477,7 @@ export async function acceptCommit(
   pool: KeyPackagePool,
   record: GroupRecord,
   proposals: CommitProposal[],
+  taker?: CommitTaker,
 ): Promise<Outcome<GroupRecord>> {
   if (record.broken) return brokenGroup();
 
@@ -471,7 +489,7 @@ export async function acceptCommit(
   }
   for (const proposal of proposals) {
     if (proposal.kind !== "add") continue;
-    const item = await serialized(markings, proposal.keyPackage ?? "", () => markUsed(pool, record, proposal.keyPackage));
+    const item = await serialized(markings, proposal.keyPackage ?? "", () => markUsed(pool, record, proposal, taker));
     if (!item.ok) {
       await restore(pool, marked);
       return item;
@@ -533,6 +551,7 @@ export function commitHandler(
   return (session: Session, frame: object): Promise<Outcome<object>> => {
     const fields = isRecord(frame) ? frame : {};
     const groupId = typeof fields.group_id === "string" ? fields.group_id : "";
+    const taker: CommitTaker = { member: session.member, accounts: namedAccounts(frame) };
     return withGroupLock(groupId, async () => {
       const known = await groups.read(groupId);
       if (!known.ok) return known;
@@ -551,7 +570,7 @@ export function commitHandler(
       if (known.value.kind === CHAT_KIND) {
         const checkedChat = await checkChat(pool, chats, session, frame, known.value);
         if (!checkedChat.ok) return refused(known.value, checkedChat);
-        const acceptedChat = await acceptChatCommit(groups, pool, chats, checkedChat.value);
+        const acceptedChat = await acceptChatCommit(groups, pool, chats, checkedChat.value, taker);
         if (!acceptedChat.ok) return acceptedChat;
         return finish(acceptedChat.value, checkedChat.value.before, checkedChat.value.proposals);
       }
@@ -559,7 +578,7 @@ export function commitHandler(
       const checked = await checkCommit(groups, pool, session, frame);
       if (!checked.ok) return refused(known.value, checked);
 
-      const accepted = await acceptCommit(groups, pool, known.value, checked.value);
+      const accepted = await acceptCommit(groups, pool, known.value, checked.value, taker);
       if (!accepted.ok) return accepted;
       return finish(accepted.value, known.value, checked.value);
     });
@@ -704,11 +723,12 @@ async function acceptChatCommit(
   pool: KeyPackagePool,
   stores: ChatCommitStores | undefined,
   checked: CheckedChatCommit,
+  taker?: CommitTaker,
 ): Promise<Outcome<GroupRecord>> {
   if (stores === undefined) return failure("not_found", "There is no chat of this identifier.");
   const saved = await stores.chats.save(checked.next);
   if (!saved.ok) return saved;
-  const accepted = await acceptCommit(groups, pool, checked.record, checked.proposals);
+  const accepted = await acceptCommit(groups, pool, checked.record, checked.proposals, taker);
   if (!accepted.ok) {
     const restored = await stores.chats.save(checked.chat);
     if (!restored.ok) logEvent("error", "chat_record_not_restored", { groupId: checked.record.id, reason: reasonOf(restored) });
@@ -917,28 +937,62 @@ function settled(): undefined {
 /**
  * Sets the state of the key package of an add proposal to `used`.
  *
- * The function looks for the key package in the taken lists of the members of
- * the group, over the accounts of the group and, for a service group, of its
- * service, and it reads each list from the pool. It gives the key package as
- * it was in the state `taken`, or the failure of the pool, or
+ * The key package of a proposal that names its account is in the taken list
+ * of that account for the member that commits, and in no other list: the
+ * function reads that list first. It then looks for the key package in the
+ * taken lists of the members of the group, over the accounts of the group and,
+ * for a service group, of its service, and it reads each list from the pool.
+ * It gives the key package as it was in the state `taken`, or the failure of
+ * the pool, or
  * `failure("forbidden", "The key package is not in the taken list of the committer.")`
  * when no member of the group has taken a key package of that identifier.
  */
-async function markUsed(pool: KeyPackagePool, record: GroupRecord, id: string | null): Promise<Outcome<KeyPackage>> {
-  if (id !== null) {
-    for (const account of accountsOf(record)) {
-      for (const member of record.members) {
-        const listed = await pool.taken(account, member);
-        if (!listed.ok) return listed;
-        const item = listed.value.find((entry) => entry.id === id);
-        if (item === undefined) continue;
-        const marked = await pool.setState({ ...item, state: "used" });
-        if (!marked.ok) return marked;
-        return success(item);
-      }
-    }
+async function markUsed(pool: KeyPackagePool, record: GroupRecord, proposal: CommitProposal, taker?: CommitTaker): Promise<Outcome<KeyPackage>> {
+  const id = proposal.keyPackage;
+  if (id === null) return notTaken();
+  const lists: [string, string][] = [];
+  if (taker !== undefined) {
+    const named = taker.accounts.get(id);
+    if (named !== undefined) lists.push([named, taker.member]);
   }
+  for (const account of accountsOf(record)) {
+    for (const member of record.members) lists.push([account, member]);
+  }
+  for (const [account, member] of lists) {
+    const listed = await pool.taken(account, member);
+    if (!listed.ok) return listed;
+    const item = listed.value.find((entry) => entry.id === id);
+    if (item === undefined) continue;
+    const marked = await pool.setState({ ...item, state: "used" });
+    if (!marked.ok) return marked;
+    return success(item);
+  }
+  return notTaken();
+}
+
+/** The failure of a key package that is in no taken list of the members of the group. */
+function notTaken(): Outcome<KeyPackage> {
   return failure("forbidden", "The key package is not in the taken list of the committer.");
+}
+
+/**
+ * The accounts that the add proposals of a frame name for their key packages,
+ * by identifier of the key package.
+ *
+ * A proposal that names no account, and a frame whose proposals are not a
+ * list of objects, name no account: the acceptance then looks for their key
+ * packages in the taken lists of the members of the group alone.
+ */
+function namedAccounts(frame: object): Map<string, string> {
+  const named = new Map<string, string>();
+  const fields = isRecord(frame) ? frame : {};
+  if (!Array.isArray(fields.proposals)) return named;
+  for (const entry of fields.proposals) {
+    if (!isRecord(entry)) continue;
+    const { kind, key_package: keyPackage, account } = entry;
+    if (kind === "add" && typeof keyPackage === "string" && typeof account === "string") named.set(keyPackage, account);
+  }
+  return named;
 }
 
 /**

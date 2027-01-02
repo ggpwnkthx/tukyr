@@ -278,7 +278,9 @@ function newReads(): PendingReads {
  *
  * `reads` keeps the lists of the accounts that were read already, so that a
  * caller that computes the changes of several groups reads each account one
- * time. A failure of a store gives the failure of that store.
+ * time. The key packages of an account are read only when one of its client
+ * devices is no member of the group, because only such a device can be an
+ * addition. A failure of a store gives the failure of that store.
  */
 export async function pendingChanges(
   stores: PendingStores,
@@ -297,6 +299,8 @@ export async function pendingChanges(
       if (device.kind === CLIENT) clients.set(device.deviceId, account);
     }
     if (!permits) continue;
+    // An account whose client devices are members of the group has no device to add: no key package of it is read.
+    if (devices.value.every((device) => device.kind !== CLIENT || record.members.includes(device.deviceId))) continue;
 
     const available = await packagesOf(stores, reads, account);
     if (!available.ok) return available;

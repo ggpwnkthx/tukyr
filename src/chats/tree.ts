@@ -212,13 +212,22 @@ function isAccount(chat: ChatRecord, account: string): boolean {
  *
  * An epoch is the epoch of a welcome when the log of the group events holds a
  * welcome of that epoch whose number is the number of a pending event of the
- * chat. The tree of a removed entry is removed before the entry is written
- * out of the record of the chat.
+ * chat. The numbers of the welcomes of the chat are taken from the log first:
+ * only a pending event of the chat whose number is one of them can be such a
+ * welcome, so only those are read. The tree of a removed entry is removed
+ * before the entry is written out of the record of the chat.
  *
  * The caller holds the turn of the group.
  */
 async function prune(records: RecordStore, chats: ChatStore, chat: ChatRecord): Promise<Outcome<ChatRecord>> {
   if (chat.epochs.length === 0) return success(chat);
+
+  const logged = await openEventLog(records).of(chat.groupId);
+  if (!logged.ok) return logged;
+  const welcomeNumbers = new Set<number>();
+  for (const event of logged.value) {
+    if (event.kind === WELCOME_KIND) welcomeNumbers.add(event.number);
+  }
 
   const ids = await records.list(PENDING_EVENT_KIND);
   if (!ids.ok) return ids;
@@ -226,7 +235,10 @@ async function prune(records: RecordStore, chats: ChatStore, chat: ChatRecord): 
   for (const id of ids.value) {
     const parts = id.split("/");
     if (parts.length !== 4 || parts[2] !== chat.groupId) continue;
-    const event = await pendingEventOf(records, parts[0] ?? "", parts[1] ?? "", chat.groupId, Number(parts[3]));
+    // The number of the event is the last part of the identifier of its record.
+    const number = Number(parts[3]);
+    if (!welcomeNumbers.has(number)) continue;
+    const event = await pendingEventOf(records, parts[0] ?? "", parts[1] ?? "", chat.groupId, number);
     if (!event.ok) {
       // A receipt or the expiry removed the event after the list, and an identifier that names no event is no event of the chat.
       if (event.kind === "failure" && (event.reason === "not_found" || event.reason === "invalid")) continue;
@@ -235,8 +247,6 @@ async function prune(records: RecordStore, chats: ChatStore, chat: ChatRecord): 
     if (isPendingGroupEvent(event.value) && event.value.kind === WELCOME_KIND) numbers.add(event.value.number);
   }
 
-  const logged = await openEventLog(records).of(chat.groupId);
-  if (!logged.ok) return logged;
   const welcomed = new Set<number>();
   for (const event of logged.value) {
     if (event.kind === WELCOME_KIND && numbers.has(event.number)) welcomed.add(event.epoch);
