@@ -14,17 +14,18 @@
  * | Member | Value |
  * | --- | --- |
  * | `version` | `1` |
- * | `kind` | `text`, `timer` or `chat_state` |
+ * | `kind` | `text`, `timer`, `chat_state` or `chat_leave` |
  * | `id` | a text of 1 to 64 characters of `A-Z`, `a-z`, `0-9`, `_` and `-`: the identifier of the content, which the inbox adds to the identifier of the message |
  * | `timer` | `null`, or a whole number of 5 to 2419200 seconds |
  * | `sentAt` | a whole number: the seconds since the Unix epoch |
  * | `body` | an object |
  *
  * The body of the kind `text` is the object with the one member `text`, a
- * text of at most 16384 bytes of UTF-8. The body of the kind `timer` and of
- * the kind `chat_state` is an object that is nested at most 16 levels deep,
- * the body itself being the first level. This module reads no member of such
- * a body: the module of the timer and the module of the chats read it.
+ * text of at most 16384 bytes of UTF-8. The body of the kind `timer`, of the
+ * kind `chat_state` and of the kind `chat_leave` is an object that is nested
+ * at most 16 levels deep, the body itself being the first level. This module
+ * reads no member of such a body: the module of the timer and the module of
+ * the chats read it.
  *
  * The identifier is short and holds no slash, because the inbox builds the
  * name of a stored message from it.
@@ -42,7 +43,7 @@
  * | a timer that is not `null` and not a whole number of 5 to 2419200 | `timer` |
  * | an `id`, a `sentAt` or a `body` of another type | `content` |
  * | an `id` that is empty, is longer than 64 characters or holds another character | `content` |
- * | a body of the kind `timer` or `chat_state` that is nested deeper than 16 levels | `content` |
+ * | a body of the kind `timer`, `chat_state` or `chat_leave` that is nested deeper than 16 levels | `content` |
  *
  * The size of the padding is not checked at the decoding: a peer that pads
  * differently sends a content that is as valid as any other, and the gateway
@@ -68,7 +69,7 @@ import { failure, success, type Failure, type Outcome } from "../result.ts";
 export interface Content {
   /** The version of the form: `1`. */
   version: 1;
-  /** The kind of the content: `text`, `timer` or `chat_state`. */
+  /** The kind of the content: `text`, `timer`, `chat_state` or `chat_leave`. */
   kind: string;
   /** The identifier of the content, which the sender chooses: 1 to 64 characters of `A-Z`, `a-z`, `0-9`, `_` and `-`. */
   id: string;
@@ -84,7 +85,7 @@ export interface Content {
 const VERSION = 1;
 
 /** The kinds of the content of version 1. */
-const KINDS: readonly string[] = ["text", "timer", "chat_state"];
+const KINDS: readonly string[] = ["text", "timer", "chat_state", "chat_leave"];
 
 /** The members of the content of version 1. */
 const MEMBERS: readonly string[] = ["version", "kind", "id", "timer", "sentAt", "body"];
@@ -95,7 +96,7 @@ const MAX_TEXT_BYTES = 16384;
 /** The form of the identifier of a content. */
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
 
-/** The deepest nesting of the body of a content of the kind `timer` or `chat_state`, the body being the first level. */
+/** The deepest nesting of the body of a content of the kind `timer`, `chat_state` or `chat_leave`, the body being the first level. */
 const MAX_BODY_DEPTH = 16;
 
 /** The smallest timer of a content, in seconds. */

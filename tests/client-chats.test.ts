@@ -20,7 +20,7 @@ import { openChats, type Chats } from "../src/client/chats.ts";
 import { openConversations, type Conversations, type Invitations } from "../src/client/conversations.ts";
 import type { Contact } from "../src/client/contacts.ts";
 import type { ClientEvent } from "../src/client/inbox.ts";
-import { deferred, entryOf, startHarness, textOf, value, waitFor, type Client, type Harness } from "./fixtures/client-messages.ts";
+import { deferred, entryOf, secondDeviceIdentity, startHarness, textOf, value, waitFor, type Client, type Harness } from "./fixtures/client-messages.ts";
 
 /** The name of a chat, which only the members of the chat may read. */
 const MARKER = "chat-name-marker";
@@ -47,22 +47,31 @@ async function start(): Promise<Harness> {
   return harness;
 }
 
+/** Gives a run of a client its conversations and its chats. */
+function register(harness: Harness, client: Client): void {
+  const conversations = openConversations(client.connection, client.tokens, client.identity, client.engine, client.groups, client.book, client.inbox, client.outbox, client.store);
+  const chats = openChats(client.tokens, client.book, client.inbox, client.outbox, conversations, client.store, {
+    connection: client.connection,
+    identity: client.identity,
+    engine: client.engine,
+    groups: client.groups,
+    clock: harness.clock,
+  });
+  apps.set(client, { chats, conversations });
+}
+
 /** A client of a test: a device of an account with its conversations and its chats. */
 async function client(harness: Harness, account: string): Promise<Client> {
-  return harness.client(account, `${account}-d1`, {
-    beforeOpen: (c) => {
-      const conversations = openConversations(c.connection, c.tokens, c.identity, c.engine, c.groups, c.book, c.inbox, c.outbox, c.store);
-      const chats = openChats(c.tokens, c.book, c.inbox, c.outbox, conversations, c.store, {
-        connection: c.connection,
-        identity: c.identity,
-        engine: c.engine,
-        groups: c.groups,
-        clock: harness.clock,
-      });
-      apps.set(c, { chats, conversations });
-    },
-  });
+  return harness.client(account, `${account}-d1`, { beforeOpen: (c) => register(harness, c) });
 }
+
+/** Opens the session of a client of a test again, with its conversations and its chats. */
+async function reopen(harness: Harness, client: Client): Promise<void> {
+  await client.start({ beforeOpen: (c) => register(harness, c) });
+}
+
+/** The body of the content of an event, for a test that reads a body that is not there yet. */
+const NO_BODY: ClientEvent = { kind: "", groupId: "", messageId: null, sender: null, content: null, missing: 0 };
 
 /** The chats of a client of a test. */
 function chatsOf(client: Client): Chats {
@@ -236,12 +245,13 @@ test("CHT-22 CHT-23: the name reaches only the members", async () => {
   await until(harness, () => eventsOf(a3, "chat_state").length === 1, "the state of the chat");
   const state = eventsOf(a3, "chat_state")[0];
   expect(state?.sender).toBe("a1");
-  expect(bodyOf(state ?? { kind: "", groupId: "", messageId: null, sender: null, content: null, missing: 0 })).toEqual({
+  expect(bodyOf(state ?? NO_BODY)).toEqual({
     groupId: chat,
     name: MARKER,
     admins: ["a1"],
     postPolicy: "everyone",
     members: ["a1", "a2", "a3"],
+    left: [],
     accepted: false,
   });
   expect(value(await a3.store.read(`chat/${chat}`))).toContain(MARKER);
@@ -355,4 +365,137 @@ test("LIB-25: a blocked account is silent in a chat", async () => {
   // The frames of the account that blocked are the frames of a message that it received: the receipt, and no report.
   await until(harness, () => a1.connection.count("receipt") > receipts, "the receipt of the message");
   expect(framesTo(a1, chat)).not.toContain("commit_invalid");
+});
+
+test("CHT-29 CHT-30 CHT-31: a member that was not connected follows a leave", async () => {
+  const harness = await start();
+  const a1 = await client(harness, "a1");
+  const a2 = await client(harness, "a2");
+  const a3 = await client(harness, "a3");
+  const a4 = await client(harness, "a4");
+  await know(harness, a1, a2);
+  await know(harness, a1, a3);
+  await know(harness, a1, a4);
+  const chat = value(await chatsOf(a1).create("a chat"));
+  await add(harness, a1, a2, chat);
+  await add(harness, a1, a3, chat);
+  await add(harness, a1, a4, chat);
+  value(await chatsOf(a2).members.decide(chat, true));
+  value(await chatsOf(a3).members.decide(chat, true));
+  value(await chatsOf(a4).members.decide(chat, true));
+  // a4 got the welcome and the state of the chat.
+  await until(harness, () => a4.connection.count("receipt") === 2, "the events of the chat");
+
+  // The session of a4 is closed: a3 leaves the chat, and a2 sends a message, whose commit removes the leaf of a3.
+  a4.stop();
+  value(await chatsOf(a3).members.decide(chat, false));
+  // a2 reads the message of the leave, which the gateway delivers with its next delivery.
+  await until(harness, async () => (await leftOf(a2, chat)).includes("a3"), "the leave of the account");
+  value(await chatsOf(a2).send(chat, "after the leave"));
+  await until(harness, () => textsOf(a1).length === 1, "the text of the member that stayed");
+  expect(framesTo(a2, chat)).toEqual(["commit", "publish"]);
+
+  // a4 opens its session again. No frame of the gateway names a3 for it: the message of the leave comes first, and the commit after it.
+  await reopen(harness, a4);
+  await until(harness, () => textsOf(a4).length === 1, "the text of the member that was not connected");
+  expect(textsOf(a4)).toEqual(["after the leave"]);
+  // The application learns about the leave from the state of the chat, which names the account that left until the commit
+  // removed its leaf, and the leave is no message of the chat.
+  expect(eventsOf(a4, "chat_state").map((event) => bodyOf(event).left)).toEqual([["a3"], []]);
+  expect(await leftOf(a4, chat)).toEqual([]);
+  expect(eventsOf(a4, "chat_leave")).toEqual([]);
+  // The account that left holds no message of the chat, and no member refused the commit.
+  expect(keysOf(a3, `message/${chat}/`)).toEqual([]);
+  for (const member of [a1, a2, a4]) expect(member.connection.count("commit_invalid")).toBe(0);
+});
+
+test("CHT-32: a new member knows the chat state at once", async () => {
+  const harness = await start();
+  const a1 = await client(harness, "a1");
+  const a2 = await client(harness, "a2");
+  const a3 = await client(harness, "a3");
+  const a5 = await client(harness, "a5");
+  await know(harness, a1, a2);
+  await know(harness, a1, a3);
+  await know(harness, a1, a5);
+  const chat = value(await chatsOf(a1).create(MARKER));
+  await add(harness, a1, a2, chat);
+  await add(harness, a1, a3, chat);
+  value(await chatsOf(a2).members.decide(chat, true));
+  value(await chatsOf(a3).members.decide(chat, true));
+
+  // a2 is the second admin of the chat.
+  value(await chatsOf(a1).update({ groupId: chat, name: MARKER, admins: ["a1", "a2"], postPolicy: "everyone", accepted: true }));
+  await until(
+    harness,
+    () =>
+      eventsOf(a2, "chat_state").some((event) => {
+        const admins: unknown = bodyOf(event).admins;
+        return Array.isArray(admins) && admins.length === 2;
+      }),
+    "the second admin",
+  );
+
+  // a1 adds a5, and the state of the chat that it sends after its commit is lost: the welcome of the commit holds the name.
+  a1.connection.dropNext("publish");
+  const added = await chatsOf(a1).members.add(chat, "a5");
+  expect(added.ok).toBe(false);
+  await until(harness, () => eventsOf(a5, "chat_request").length === 1, "the message request of the new member");
+  expect(value(await a5.store.read(`chat/${chat}`))).toContain(MARKER);
+  expect(eventsOf(a5, "chat_state")).toEqual([]);
+
+  // The second admin removes a3: a5 applies the commit, and its state of the chat names the two admins and the name.
+  value(await chatsOf(a2).members.remove(chat, "a3"));
+  await until(harness, () => eventsOf(a5, "chat_state").length === 1, "the state of the chat after the commit");
+  const state = eventsOf(a5, "chat_state")[0];
+  expect(state?.sender).toBe("a2");
+  expect(bodyOf(state ?? NO_BODY)).toEqual({
+    groupId: chat,
+    name: MARKER,
+    admins: ["a1", "a2"],
+    postPolicy: "everyone",
+    members: ["a1", "a2", "a5"],
+    left: [],
+    accepted: false,
+  });
+  expect(eventsOf(a5, "chat_broken")).toEqual([]);
+  expect(a5.connection.count("commit_invalid")).toBe(0);
+});
+
+test("CHT-33: an admin replaces the leaf of a replaced device", async () => {
+  const harness = await start();
+  const a1 = await client(harness, "a1");
+  const a2 = await client(harness, "a2");
+  const a3 = await client(harness, "a3");
+  await know(harness, a1, a2);
+  await know(harness, a1, a3);
+  const chat = value(await chatsOf(a1).create("a chat"));
+  await add(harness, a1, a2, chat);
+  await add(harness, a1, a3, chat);
+  value(await chatsOf(a2).members.decide(chat, true));
+  value(await chatsOf(a3).members.decide(chat, true));
+
+  // a2 sends a message before the replacement.
+  value(await chatsOf(a2).send(chat, "before the replacement"));
+  await until(harness, () => textsOf(a1).length === 1, "the text before the replacement");
+
+  // a3 replaces its device: the new device holds the identity key of the account, and the old device is removed at the gateway.
+  const next = await harness.client("a3", "a3-d2", { identity: await secondDeviceIdentity(a3), beforeOpen: (c) => register(harness, c) });
+  value(await next.book.pin("a1", a1.identity.identityKey, "invited"));
+  a3.stop();
+  const removed = await harness.call(a3, "DELETE", `/v1/devices/${a3.deviceId}`);
+  expect(removed.status).toBe(200);
+
+  // The admin commits the replacement by itself: the new device joins the chat.
+  await until(harness, () => eventsOf(next, "chat_request").length === 1, "the message request of the new device");
+  value(await chatsOf(next).members.decide(chat, true));
+
+  // a2 sends a message after the replacement: the new device receives it, and it received nothing before it.
+  value(await chatsOf(a2).send(chat, "after the replacement"));
+  await until(harness, () => textsOf(next).length === 1, "the text after the replacement");
+  expect(textsOf(next)).toEqual(["after the replacement"]);
+  // A replaced device is no account that left: a2 sent its two messages, and no commit of a2 removed a leaf.
+  expect(await leftOf(a2, chat)).toEqual([]);
+  expect(framesTo(a2, chat)).not.toContain("commit");
+  for (const member of [a1, a2, next]) expect(member.connection.count("commit_invalid")).toBe(0);
 });

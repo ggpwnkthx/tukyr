@@ -82,28 +82,35 @@
  *   accepted during the commit.
  *
  * ## The welcome of a chat
-
-A commit of a chat carries no ratchet tree in its welcome: the tree of a chat
-with 100 accounts can be larger than one frame, and the new member reads it
-from the gateway. The welcome of a chat is marked with an extension of its
-group info, which is signed by the committer and encrypted for the new member,
-so the gateway can neither add nor remove that mark. `readWelcome` tells
-whether a welcome is marked and names the epoch of its group.
-
-`joinChat` joins a marked welcome with the tree beside it. The package checks
-the tree against the hash of the welcome; a tree that does not fit gives the
-failure `tree`. The leaves are read before the contact book knows them: the
-account whose commit made the welcome is the account of the leaf that signed
-the group info, and it must be a contact whose key is the pinned key. Every
-other account that is no contact is given to `introduce`, which pins its key
-as `introduced`, and each leaf is checked against the contact book after that.
-
-`process` takes the same step for a commit: a leaf that a commit adds and
-whose account is no contact is given to `introduce` after the rule allowed
-the commit. The leaf of the committer is always checked against the contact
-book, so a commit of an account that is no contact is refused.
-
-## The failures
+ *
+ * A commit of a chat carries no ratchet tree in its welcome: the tree of a chat
+ * with 100 accounts can be larger than one frame, and the new member reads it
+ * from the gateway. The welcome of a chat is marked with an extension of its
+ * group info, which is signed by the committer and encrypted for the new member,
+ * so the gateway can neither add nor remove that mark. The extension holds the
+ * state of the chat, its name, its admins and its post policy, which the new
+ * member could not read from a message that comes after the welcome. The
+ * welcome is part of the frame of the commit, whose limit is 64 KiB: a state
+ * of more than 32 KiB is refused before the commit, and 32 KiB are at most 43
+ * KiB of the frame in base64url. `readWelcome` tells whether a welcome is
+ * marked and names the epoch of its group.
+ *
+ * `joinChat` joins a marked welcome with the tree beside it. The package checks
+ * the tree against the hash of the welcome; a tree that does not fit gives the
+ * failure `tree`. The leaves are read before the contact book knows them: the
+ * account whose commit made the welcome is the account of the leaf that signed
+ * the group info, and it must be a contact whose key is the pinned key. Every
+ * other account that is no contact is given to `introduce`, which pins its key
+ * as `introduced`, and each leaf is checked against the contact book after that.
+ * The state of the chat is the state that this account signed; a welcome
+ * without a state that is valid gives the failure `chat_state`.
+ *
+ * `process` takes the same step for a commit: a leaf that a commit adds and
+ * whose account is no contact is given to `introduce` after the rule allowed
+ * the commit. The leaf of the committer is always checked against the contact
+ * book, so a commit of an account that is no contact is refused.
+ *
+ * ## The failures
  *
  * Besides the failures of `checkMember` (`certificate`, `leaf_key`,
  * `unknown_member`, `changed_key`) and of the storage, the module gives these
@@ -122,6 +129,8 @@ book, so a commit of an account that is no contact is refused.
  * | `group_id` | The group identifier is empty, too long or no text that its bytes give back. |
  * | `state` | The stored state is no state of this engine. |
  * | `invalid_change` | The package refuses the change: a leaf removes itself, or a key package is already in the group. |
+ * | `chat_state` | The welcome of a chat holds no state of the chat, or a state that is not valid. |
+ * | `too_large` | The state of a chat is too large for the frame of a commit that adds a device. |
  *
  * An error of the package itself in an operation that makes something is an
  * `unknown` result with a fixed cause.
@@ -196,6 +205,7 @@ import {
   type RatchetTree,
 } from "ts-mls";
 import { failure, success, unknown, type Failure, type Outcome, type Unknown } from "../result.ts";
+import type { ChatState } from "./chatstate.ts";
 import { checkMember, type ContactBook } from "./contacts.ts";
 import { readCertificate, type Identity } from "./identity.ts";
 import { fromBase64Url, toBase64Url } from "./keys.ts";
@@ -251,14 +261,16 @@ export interface GroupEngine {
    * identifier of a leaf of the group. The `tree` is the ratchet tree of the
    * new state; with `treeInWelcome` the welcome holds it too, and `join` then
    * gets `null` for the tree. With `chat` the welcome is marked as the welcome
-   * of a chat, which `readWelcome` reads.
+   * of a chat, which `readWelcome` reads, and it holds the state of the chat,
+   * which `joinChat` gives back. A state that is too large for a frame is
+   * refused before the commit.
    */
   change(
     state: GroupState,
     add: string[],
     remove: string[],
     treeInWelcome: boolean,
-    chat?: boolean,
+    chat?: ChatState | null,
   ): Promise<Outcome<{ state: GroupState; commit: string; welcome: string | null; tree: string }>>;
 }
 
@@ -291,11 +303,15 @@ export interface GroupCrypto {
   /** Reads whether a welcome is the welcome of a chat and the epoch of its group. */
   readWelcome(welcome: string): Promise<Outcome<WelcomeRead>>;
   /**
-   * Joins the welcome of a chat with the ratchet tree beside it, and names the account whose commit made the welcome.
+   * Joins the welcome of a chat with the ratchet tree beside it, names the account whose commit made the welcome and gives the state of the chat that this account signed.
    *
    * The key package stays stored until `joined`.
    */
-  joinChat(welcome: string, tree: string, introduce: Introducer): Promise<Outcome<{ state: GroupState; committer: string }>>;
+  joinChat(
+    welcome: string,
+    tree: string,
+    introduce: Introducer,
+  ): Promise<Outcome<{ state: GroupState; committer: string; chat: ChatState }>>;
   /**
    * Removes the stored key package that a welcome names, after the caller
    * stored the state that `join` gave for that welcome.
@@ -366,6 +382,13 @@ const CAPABILITIES = {
 /** The type of the extension of a group info that marks the welcome of a chat. It is no type of RFC 9420. */
 const CHAT_EXTENSION = 0x7c4a;
 
+/**
+ * The largest number of bytes of the state of a chat in the group info of a welcome.
+ *
+ * The frame of a commit is at most 64 KiB long, and the welcome is part of it in base64url: 32 KiB of state are at most 43 KiB of the frame, which leaves more than 20 KiB for the commit itself and for the devices that it adds.
+ */
+const CHAT_STATE_MAX_BYTES = 32 * 1024;
+
 const MESSAGES = {
   other_account: "The key package belongs to another account.",
   tree: "The ratchet tree does not fit the welcome message.",
@@ -378,6 +401,8 @@ const MESSAGES = {
   group_id: "The group identifier is not valid.",
   state: "The stored state of the group is not valid.",
   invalid_change: "The group cannot be changed in this way.",
+  chat_state: "The welcome of the chat holds no state of the chat.",
+  too_large: "The state of the chat is too large.",
   certificate: "The device certificate is not valid.",
   leaf_key: "The certificate names another signature key.",
   own_keys: "The signature key of the device cannot be read.",
@@ -563,7 +588,7 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
     add: string[],
     remove: string[],
     treeInWelcome: boolean,
-    chat = false,
+    chat: ChatState | null = null,
   ): Promise<Outcome<{ state: GroupState; commit: string; welcome: string | null; tree: string }>> {
     const current = await ready();
     if (!current.ok) return current;
@@ -571,6 +596,9 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
     if (!opened.ok) return opened;
     const { client, members } = opened.value;
     if (client.groupActiveState.kind === "removedFromGroup") return refused("removed");
+    // A state that no frame can carry is refused before a key package is read and before the commit is made.
+    const marked = chat === null ? null : chatStateData(chat);
+    if (marked === null && chat !== null) return refused("too_large");
 
     const check = memberCheck(current.value);
     const now = BigInt(Math.floor(Date.now() / 1000));
@@ -605,7 +633,7 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
         state: client,
         extraProposals: proposals,
         ratchetTreeExtension: treeInWelcome,
-        groupInfoExtensions: chat ? [makeCustomExtension({ extensionType: CHAT_EXTENSION, extensionData: new Uint8Array(0) })] : [],
+        groupInfoExtensions: marked === null ? [] : [makeCustomExtension({ extensionType: CHAT_EXTENSION, extensionData: marked })],
       });
     } catch (error) {
       // The service of this module refuses a credential, and the package
@@ -674,7 +702,7 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
     if (!records.ok) return records;
     for (const { record } of records.value) {
       const info = await groupInfoOf(message.value, record, current.value.cipherSuite);
-      if (info !== null) return success({ chat: info.chat, epoch: info.epoch });
+      if (info !== null) return success({ chat: info.data !== null, epoch: info.epoch });
     }
     return refused("decrypt");
   }
@@ -683,7 +711,7 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
     welcome: string,
     tree: string,
     introduce: Introducer,
-  ): Promise<Outcome<{ state: GroupState; committer: string }>> {
+  ): Promise<Outcome<{ state: GroupState; committer: string; chat: ChatState }>> {
     const current = await ready();
     if (!current.ok) return current;
     const { cipherSuite } = current.value;
@@ -714,7 +742,8 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
       if (groupId === null) return refused("state");
 
       const info = await groupInfoOf(message.value, record, cipherSuite);
-      if (info === null || !info.chat) return refused("decrypt");
+      if (info === null) return refused("decrypt");
+      if (info.data === null) return refused("chat_state");
       const node = client.ratchetTree[info.signer * 2];
       if (node === undefined || node.nodeType !== nodeTypes.leaf) return refused("decrypt");
       // The package checked the signature of the group info with the key of this leaf, and the library checks it again.
@@ -735,9 +764,12 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
         const contact = await checkMember(book, leaf.certificate, leaf.signatureKey);
         if (!contact.ok) return contact;
       }
+      // The state of the chat is the state that the account whose commit made the welcome signed.
+      const marked = readChatState(info.data, groupId);
+      if (marked === null) return refused("chat_state");
       const sealed = await sealState(client, groupId);
       if (!sealed.ok) return sealed;
-      return success({ state: sealed.value, committer: committer.account });
+      return success({ state: sealed.value, committer: committer.account, chat: marked });
     }
     return refused("decrypt");
   }
@@ -1124,8 +1156,8 @@ interface GroupInfoRead {
   signer: number;
   /** The epoch of the group after that commit. */
   epoch: number;
-  /** Whether the group info is marked as the group info of a chat. */
-  chat: boolean;
+  /** The bytes of the extension that marks the group info as the group info of a chat, or `null` if it has none. */
+  data: Uint8Array | null;
   /** The bytes that the signature of the group info covers. */
   signed: Uint8Array;
   /** The signature of the group info. */
@@ -1235,13 +1267,14 @@ function readGroupInfo(bytes: Uint8Array): GroupInfoRead | null {
   if (reader.data() === null || reader.data() === null || reader.data() === null) return null;
   const listed = reader.data();
   if (listed === null) return null;
-  let chat = false;
+  let data: Uint8Array | null = null;
   const extensions = new Reader(listed);
   for (;;) {
     const type = extensions.whole(2);
     if (type === null) break;
-    if (extensions.data() === null) return null;
-    if (type === CHAT_EXTENSION) chat = true;
+    const value = extensions.data();
+    if (value === null) return null;
+    if (type === CHAT_EXTENSION && data === null) data = value;
   }
   // The confirmation tag.
   if (reader.data() === null) return null;
@@ -1250,7 +1283,44 @@ function readGroupInfo(bytes: Uint8Array): GroupInfoRead | null {
   const signature = reader.data();
   if (signature === null) return null;
   const field = lengthField(signature.length).length;
-  return { signer, epoch, chat, signature, signed: bytes.subarray(0, bytes.length - field - signature.length) };
+  return { signer, epoch, data, signature, signed: bytes.subarray(0, bytes.length - field - signature.length) };
+}
+
+/**
+ * The bytes of the state of a chat for the extension of the group info of a welcome, or `null` if the state is too large for a frame.
+ *
+ * The bytes are the JSON of the name, the admins and the post policy of the chat. The function does not throw.
+ */
+export function chatStateData(chat: ChatState): Uint8Array | null {
+  let bytes: Uint8Array;
+  try {
+    bytes = encoder.encode(JSON.stringify({ groupId: chat.groupId, name: chat.name, admins: chat.admins, postPolicy: chat.postPolicy }));
+  } catch {
+    return null;
+  }
+  return bytes.length > CHAT_STATE_MAX_BYTES ? null : bytes;
+}
+
+/** The state of the chat of a group that the bytes of an extension hold, or `null` if they hold no state that is valid. */
+function readChatState(bytes: Uint8Array, groupId: string): ChatState | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(decoder.decode(bytes));
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed)) return null;
+  const { groupId: id, name, admins, postPolicy } = parsed;
+  if (id !== groupId || typeof name !== "string" || name === "") return null;
+  if (!isAccounts(admins) || admins.length === 0) return null;
+  if (postPolicy !== "everyone" && postPolicy !== "admins") return null;
+  const chat: ChatState = { groupId, name, admins: [...admins], postPolicy, accepted: false };
+  return chatStateData(chat) === null ? null : chat;
+}
+
+/** Whether a value is a list of accounts. */
+function isAccounts(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item: unknown) => typeof item === "string" && item !== "");
 }
 
 /**
@@ -1415,8 +1485,10 @@ function groupIdText(bytes: Uint8Array): string | null {
  * credential in base64url.
  *
  * The package exports no encoder of the tree, so the library has its own text
- * form for the tree that stands beside a welcome. `null` is given for a tree
- * with a leaf that is no leaf of this library.
+ * form for the tree that stands beside a welcome. The parent hash of a parent
+ * node is the empty text when the node has none, and it is read back as an
+ * empty parent hash. `null` is given for a tree with a leaf that is no leaf
+ * of this library.
  */
 function encodeTree(tree: RatchetTree): string | null {
   const nodes: (Record<string, unknown> | null)[] = [];
@@ -1484,7 +1556,8 @@ function readNode(item: unknown): Node | undefined | null {
   if (isRecord(item.parent)) {
     const { hpke, parent_hash: parentHash, unmerged } = item.parent;
     const hpkePublicKey = typeof hpke === "string" ? fromBase64Url(hpke) : null;
-    const parentHashBytes = typeof parentHash === "string" ? fromBase64Url(parentHash) : null;
+    // The parent hash of a parent node is optional in the protocol, and the package holds it as bytes, which are empty for a node that has none.
+    const parentHashBytes = parentHash === "" ? new Uint8Array(0) : typeof parentHash === "string" ? fromBase64Url(parentHash) : null;
     if (hpkePublicKey === null || parentHashBytes === null || !isNumbers(unmerged)) return null;
     return { nodeType: nodeTypes.parent, parent: { hpkePublicKey, parentHash: parentHashBytes, unmergedLeaves: [...unmerged] } };
   }

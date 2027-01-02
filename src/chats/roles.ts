@@ -45,6 +45,26 @@
  * the record of the chat, then the pending events of the chat and its ratchet
  * trees.
  *
+ * ## The message of a leave
+ *
+ * A `chat_leave` frame has the optional fields `epoch` and `message`. The
+ * message is an application message of the group that the account that
+ * leaves encrypted for the members: it tells them that the account left, and
+ * no client can learn that from the gateway alone. The gateway queues it like
+ * a message of the chat, in the lock of the group and before it applies the
+ * leave, with these differences:
+ *
+ * - it goes to the accounts that stay, whatever the post policy is, and the
+ *   account that leaves gets no event of it;
+ * - it sends no push notification;
+ * - it does not expire, because a member that reads it late could not follow
+ *   the commit that removes the leaf;
+ * - a wrong epoch gives the code of a wrong epoch and changes nothing, and a
+ *   message above the limit of an application message gives `too_large`.
+ *
+ * A frame without a message is a leave as it was: the gateway applies it, and
+ * only an admin removes the leaf.
+ *
  * ## A stop between two writes
  *
  * The record of the group is written before the record of the chat, so that a
@@ -54,10 +74,11 @@
  * leaves the record of a chat whose group is gone, which no code reads.
  */
 
+import { openEventLog } from "../groups/events.ts";
 import { withGroupLock, type GroupRecord, type GroupStore } from "../groups/groups.ts";
-import { dropCopiesWhenLast } from "../groups/messages.ts";
+import { dropCopiesWhenLast, storeApplicationMessage } from "../groups/messages.ts";
 import { logEvent } from "../logger.ts";
-import { pendingEventOf } from "../messaging/queue.ts";
+import { addPendingEvent, nextSequence, pendingEventOf, type PendingEvent } from "../messaging/queue.ts";
 import { failure, success, type Failure, type Outcome, type Unknown } from "../result.ts";
 import type { FrameHandler } from "../session/frames.ts";
 import type { Session } from "../session/handshake.ts";
@@ -74,6 +95,15 @@ const PENDING_EVENT_KIND = "pending-event";
 
 /** The post policies of a chat. */
 const POST_POLICIES: ReadonlySet<string> = new Set(["everyone", "admins"]);
+
+/** The topic of the messages of the client library. */
+const TOPIC = "chat";
+
+/** The characters of a base64url text: letters, digits, `_` and `-`, without padding. */
+const BASE64URL = /^[A-Za-z0-9_-]+$/;
+
+/** The time at which the message of a leave ends: it stays in the queue until each member that stays has its receipt. */
+const NEVER = Number.MAX_SAFE_INTEGER;
 
 /**
  * Gives the `FrameTable` its handler of the type `chat_roles`.
@@ -122,8 +152,11 @@ export function chatRolesHandler(chats: ChatStore): FrameHandler {
  * holds the turn of the group while the handler removes pending events, so
  * it passes the record store itself and not the store that takes the turn of
  * the group again when a pending event is removed.
+ *
+ * `maxChars` is the largest number of characters of the message of a leave,
+ * which is the limit of an application message of a chat.
  */
-export function chatLeaveHandler(chats: ChatStore, groups: GroupStore, records: RecordStore): FrameHandler {
+export function chatLeaveHandler(chats: ChatStore, groups: GroupStore, records: RecordStore, maxChars = Number.MAX_SAFE_INTEGER): FrameHandler {
   return (session: Session, frame: object): Promise<Outcome<object>> => {
     const fields = isRecord(frame) ? frame : {};
     const groupId = fields.group_id;
@@ -144,6 +177,14 @@ export function chatLeaveHandler(chats: ChatStore, groups: GroupStore, records: 
       const stays = chat.accounts.filter((other) => other !== account && !chat.left.includes(other));
       if (stays.length > 0 && isChatAdmin(chat, account) && !stays.some((other) => isChatAdmin(chat, other))) return needsAdmin();
       const left = chat.left.includes(account) ? chat.left : [...chat.left, account];
+
+      // The message of the leave goes to the accounts that stay before the leave is applied. A frame that the
+      // gateway refuses for its message changes nothing.
+      const said = fields.message;
+      if (said !== undefined && said !== null && !chat.left.includes(account)) {
+        const queued = await queueLeaveMessage(records, group.value, session.member, account, stays, fields.epoch, said, maxChars);
+        if (!queued.ok) return queued;
+      }
 
       if (stays.length > 0) {
         const saved = await groups.save({ ...group.value, accounts: stays });
@@ -173,6 +214,56 @@ export function chatLeaveHandler(chats: ChatStore, groups: GroupStore, records: 
       return success(updated(groupId, chat.admins.filter((admin) => !left.includes(admin)), chat.postPolicy));
     });
   };
+}
+
+/**
+ * Queues the message of a `chat_leave` frame for the accounts that stay in the chat.
+ *
+ * The caller holds the turn of the group. The message becomes the next event
+ * of the group, so that each member gets it before the commit that removes
+ * the leaf of the account that leaves. The event is written for the members
+ * of the accounts that stay, and for no member of the account that leaves.
+ */
+async function queueLeaveMessage(
+  records: RecordStore,
+  group: GroupRecord,
+  member: string,
+  account: string,
+  stays: string[],
+  epoch: unknown,
+  message: unknown,
+  maxChars: number,
+): Promise<Outcome<void>> {
+  if (typeof message !== "string" || !BASE64URL.test(message)) return invalidLeave();
+  if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 0) return invalidLeave();
+  if (message.length > maxChars) return failure("too_large", "The application message is too large.");
+  if (epoch !== group.epoch) return failure("conflict", "The epoch of the message is not the epoch of the chat.");
+
+  const sequence = await nextSequence(records, group.id, TOPIC);
+  if (!sequence.ok) return sequence;
+  const messageId = crypto.randomUUID();
+  const stored = await storeApplicationMessage(records, group.id, messageId, message);
+  if (!stored.ok) return stored;
+  const event = await openEventLog(records).append(group.id, "message", group.epoch, member, message);
+  if (!event.ok) return event;
+  const pending: PendingEvent = {
+    account,
+    deviceId: member,
+    groupId: group.id,
+    number: event.value.number,
+    messageId,
+    topic: TOPIC,
+    sequence: sequence.value,
+    expiresAt: NEVER,
+  };
+  const added = await addPendingEvent(records, { ...group, accounts: stays }, pending);
+  // A message that no member waits for must not stay in the data directory, and the events that were written
+  // before a failure keep the copies of their message.
+  if (!added.ok || added.value === 0) {
+    const dropped = await dropCopiesWhenLast(records, pending);
+    if (!dropped.ok) return dropped;
+  }
+  return added.ok ? success(undefined) : added;
 }
 
 /**
@@ -223,6 +314,10 @@ function invalidRoles(): Failure {
 
 function noChat(): Failure {
   return failure("not_found", "There is no chat of this identifier.");
+}
+
+function invalidLeave(): Failure {
+  return failure("bad_request", "The chat_leave frame is not valid.");
 }
 
 /** The reason of an outcome that is not a success. */

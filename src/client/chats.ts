@@ -7,12 +7,12 @@
  * The gateway holds no key of a chat and never sees its name. The library
  * keeps one value for each chat under `chat/<groupId>`, which holds
  *
- * - the state of the chat: its name, its admins and its post policy, as an
- *   admin sent them in encrypted content, or `null` while no state arrived;
- * - the account whose commit added this device, which is the only account
- *   whose first state is taken;
- * - `left`: the accounts that the gateway named as having left the chat and
- *   whose leaves are still in the group;
+ * - the state of the chat: its name, its admins and its post policy. The
+ *   creator of a chat writes it, a new member takes it from the welcome of
+ *   the commit that added the device, and a later state is one that an admin
+ *   of the state that the library holds sent in encrypted content;
+ * - `left`: the accounts that said in encrypted content that they left the
+ *   chat and whose leaves are still in the group;
  * - `gone`: the leaves that the gateway named as pending removals and that
  *   are still in the group;
  * - whether the person accepted the chat.
@@ -20,8 +20,8 @@
  * The inbox gives the library its `ChatRule`, so that the inbox asks the
  * chats about each welcome, each commit and each message of a chat. The
  * chats give the application the events of a chat through the inbox: a
- * message request, each state and each applied commit, a refused commit or
- * welcome and a ratchet tree that does not fit its welcome.
+ * message request, each state, each applied commit and each leave, a refused
+ * commit or welcome and a ratchet tree that does not fit its welcome.
  *
  * ## What the gateway can and cannot do
  *
@@ -33,20 +33,45 @@
  * reads it as the welcome of a chat, if the ratchet tree of its epoch fits
  * it, and if the account whose commit made it is a contact with the pinned
  * key. A member that no contact knows is pinned as `introduced` only through
- * such a commit or such a welcome. A state of the chat is taken only from an
- * admin of the state that the library holds, and the first state only from
- * the account that added the device. The library adds no member on a claim
- * of the gateway: a device enters a chat through `members.add` of an admin,
- * whose commit the group engine checks against the contact book.
+ * such a commit or such a welcome. The state of a chat is taken from the
+ * welcome that the account whose commit added the device signed, and then
+ * only from an admin of the state that the library holds. The library adds no
+ * member on a claim of the gateway: a device enters a chat through
+ * `members.add` of an admin, whose commit the group engine checks against
+ * the contact book.
  *
- * `left` and `gone` are claims of the gateway, which no client can verify: a
- * member that leaves sends no commit. A false claim can make a member remove
- * the leaves of an account that did not leave, when that member sends its
- * next message. The library takes that risk only for the accounts of `left`,
- * which the gateway does not deliver to any more: a pending removal of an
- * account that stayed is left to an admin, who removes the leaf of a
- * replaced device together with the new device of the account in
- * `members.add`.
+ * ## Leaving a chat
+ *
+ * A member that leaves a chat sends a `chat_leave` frame with an application
+ * message of the group, whose content says that the account of the sender
+ * leaves. The gateway queues that message for the accounts that stay before
+ * it applies the leave, so that each member reads it in the order of the
+ * events, before the commit that removes the leaf.
+ *
+ * `left` is no claim of the gateway: an account is in `left` only when this
+ * device read the content of that account, which the group engine decrypted
+ * and whose sender it checked by its leaf. Only then may a member that is no
+ * admin remove the leaves of the account, and `send` removes no other leaf.
+ * A commit that adds the account again takes it out of `left`. The
+ * application learns about a leave from the event of the kind `chat_state`.
+ *
+ * The gateway refuses the frame when the epoch of the chat moved on, and
+ * changes nothing. The call then lets the inbox process the events that say
+ * so, encrypts the content for the new epoch and sends the frame again, at
+ * most five times. A device without a usable state sends the frame without a
+ * message: the gateway applies the leave, and only an admin removes the
+ * leaf.
+ *
+ * ## A replaced device
+ *
+ * A `group_sync` frame that names a new device of an account of the chat and
+ * the old leaf of that account makes an admin commit the replacement: one
+ * commit that adds the devices that the frame names for the account and
+ * removes the old leaf. A leaf that is gone already is left alone, and so is
+ * the leaf of an account that left.
+ * The commit is not waited for in the step that takes the frame, because its
+ * event needs the turn of the group. The admin stores the ratchet tree of
+ * the welcome at the gateway when the commit is done.
  *
  * ## The ratchet tree
  *
@@ -68,7 +93,8 @@
  * `close` ends the chats: each call that is open ends with its request or
  * with the part that it waits for, a later call gives
  * `unknown("The chats are closed.")` without a frame and without a request,
- * and no tree is stored any more. The chats run no timer of the runtime.
+ * and no tree is stored any more. The chats run a timer of the runtime only
+ * while a call waits for the next events of a chat.
  *
  * The module uses only interfaces that a browser and the Bun runtime both
  * have. It writes nothing to a log, and no failure names a token, a key, a
@@ -80,14 +106,14 @@ import { failure, success, unknown, type Outcome } from "../result.ts";
 import { applyChatState, chatCommitRule, type ChatState } from "./chatstate.ts";
 import type { Connection } from "./connection.ts";
 import type { ContactBook } from "./contacts.ts";
-import type { Content } from "./content.ts";
+import { encodeContent, type Content } from "./content.ts";
 import type { Conversations } from "./conversations.ts";
-import { chatTreeKey, type GroupBook, type GroupEntry } from "./groups.ts";
+import { chatTreeKey, onGroupChange, type GroupBook, type GroupEntry } from "./groups.ts";
 import type { Identity } from "./identity.ts";
 import type { ChatRule, ChatWelcome, ClientEvent, Inbox } from "./inbox.ts";
 import { toBase64Url } from "./keys.ts";
-import type { CommitRule, GroupCrypto, GroupEngine, GroupState, NewMember } from "./mls.ts";
-import type { Outbox, Replacement } from "./outbox.ts";
+import { chatStateData, type CommitRule, type GroupCrypto, type GroupEngine, type GroupState, type NewMember } from "./mls.ts";
+import { frameReason, type Outbox, type Replacement } from "./outbox.ts";
 import type { SealedStore } from "./store.ts";
 import { timerOf } from "./timers.ts";
 import { gatewayOrigin, type ConnectionTokens } from "./token.ts";
@@ -138,16 +164,21 @@ export interface ChatParts {
 
 /** What the library knows of a chat. */
 interface StoredChat {
-  /** The state that an admin sent, or `null` while no state arrived. */
-  state: ChatState | null;
-  /** The account whose commit added this device, or `null` for the creator of the chat. */
-  adder: string | null;
-  /** The accounts that the gateway named as having left the chat and whose leaves are still in the group. */
+  /** The state of the chat, which is never absent: the creator writes it and a welcome carries it. */
+  state: ChatState;
+  /** The accounts that said in encrypted content that they left the chat and whose leaves are still in the group. */
   left: string[];
   /** The leaves that the gateway named as pending removals and that are still in the group. */
   gone: string[];
   /** Whether the person accepted the chat. */
   accepted: boolean;
+}
+
+/** What the turn of a group gives back for a `group_sync` frame: the accounts, the devices and the leaves of a replacement, or `null`. */
+interface Replace {
+  accounts: string[];
+  devices: string[];
+  leaves: Replacement[];
 }
 
 /** The kind of the entry of a chat. */
@@ -156,13 +187,16 @@ const CHAT = "chat";
 /** The kind of the content that carries the state of a chat. */
 const CHAT_STATE = "chat_state";
 
+/** The kind of the content that says that the account of its sender leaves a chat. */
+const CHAT_LEAVE = "chat_leave";
+
 /** The kind of the content of a text. */
 const TEXT = "text";
 
 /** The kind of the event that tells the application about the state of a chat. */
 const CHAT_STATE_EVENT = "chat_state";
 
-/** The post policy of a chat whose state is not known yet. */
+/** The post policy of a new chat, and of a chat whose record the storage does not hold. */
 const EVERYONE = "everyone";
 
 /** The state of a contact whose key a member of a chat gave. */
@@ -186,10 +220,22 @@ const NAME_MAX_CHARACTERS = 256;
 /** The milliseconds after which a request without an answer is a network fault. */
 const REQUEST_MILLISECONDS = 20_000;
 
+/** The number of frames that a leave sends when the epoch of the chat moves on. */
+const LEAVE_ATTEMPTS = 5;
+
+/** The seconds that a leave waits for the events of a newer commit after the gateway refused its frame. */
+const WAIT_SECONDS = 30;
+
+/** The milliseconds between two looks at the clock and at the state of a group while a leave waits. */
+const TICK_MILLISECONDS = 100;
+
 const MESSAGES = {
   chat: "The chat is not known.",
   group_id: "The group identifier is not valid.",
   chat_state: "The state of the chat is not valid.",
+  too_large: "The state of the chat is too large.",
+  epoch: "The gateway refused the leave for the epoch of the chat.",
+  refused: "The gateway refused the leave.",
   forbidden: "Only an admin changes the members of a chat.",
   account: "The account is not valid.",
   not_accepted: "The chat is not accepted.",
@@ -231,6 +277,8 @@ export function openChats(
   let closed = false;
   /** Ends the request that is under way. */
   const ending = new AbortController();
+  /** The ends of the waits for the next events of a chat. */
+  const waiting = new Set<(ready: boolean) => void>();
 
   /** Sends a frame to the gateway. Closed chats send no frame. */
   function sendFrame(frame: object): Promise<Outcome<object>> {
@@ -300,15 +348,51 @@ export function openChats(
     return success(stored.value === null ? null : parseChat(stored.value, groupId));
   }
 
-  /** The admins of a chat whose state is not known yet: the account that added the device. */
-  function adminsOf(chat: StoredChat): string[] {
-    if (chat.state !== null) return chat.state.admins;
-    return chat.adder === null ? [] : [chat.adder];
+  /** The state of a chat, which the outbox reads in the turn of the group for the welcome of a commit that adds a device. */
+  async function storedState(groupId: string): Promise<Outcome<ChatState | null>> {
+    const stored = await readChat(groupId);
+    if (!stored.ok) return stored;
+    return success(stored.value?.state ?? null);
+  }
+
+  /**
+   * Waits until the state of a group moved beyond an epoch, at most `seconds` of the clock or of the time of the runtime, whichever passes first.
+   *
+   * The wait ends at once when the inbox wrote a newer state, and `close` ends it. It takes no turn of a group: the step that
+   * listens for a change runs in the turn of the group that wrote the entry and reads the entry without waiting for another change.
+   */
+  function movedBeyond(groupId: string, epoch: number, seconds: number): Promise<boolean> {
+    if (closed) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const deadline = clock.now() + seconds;
+      const until = Date.now() + seconds * 1000;
+      let done = false;
+      let timer: ReturnType<typeof setInterval> | null = null;
+      const end = (ready: boolean): void => {
+        if (done) return;
+        done = true;
+        if (timer !== null) clearInterval(timer);
+        waiting.delete(end);
+        stop();
+        resolve(ready);
+      };
+      const check = async (): Promise<void> => {
+        if (done) return;
+        const found = await groups.read(groupId);
+        const ready = found.ok && found.value !== null && found.value.state !== null && found.value.state.epoch > epoch;
+        if (ready || clock.now() >= deadline || Date.now() >= until) end(ready);
+      };
+      const stop = onGroupChange(groups, (changed) => {
+        if (changed === groupId) void check();
+      });
+      waiting.add(end);
+      timer = setInterval(() => void check(), TICK_MILLISECONDS);
+      void check();
+    });
   }
 
   /** The event that tells the application about the state of a chat. */
   function snapshot(groupId: string, sender: string | null, chat: StoredChat, accounts: string[]): ClientEvent {
-    const state = chat.state;
     const content: Content = {
       version: 1,
       kind: CHAT_STATE,
@@ -317,10 +401,11 @@ export function openChats(
       sentAt: clock.now(),
       body: {
         groupId,
-        name: state?.name ?? "",
-        admins: state?.admins ?? [],
-        postPolicy: state?.postPolicy ?? EVERYONE,
+        name: chat.state.name,
+        admins: chat.state.admins,
+        postPolicy: chat.state.postPolicy,
         members: accounts,
+        left: chat.left,
         accepted: chat.accepted,
       },
     };
@@ -427,6 +512,73 @@ export function openChats(
     return result;
   }
 
+  /**
+   * Encrypts the content of a leave in the turn of the group and stores the state that the encryption advanced.
+   *
+   * `null` means that the device holds no state of a chat that the engine can use: the leave then goes without a message.
+   */
+  async function sealLeave(
+    entry: GroupEntry | null,
+    encoded: string,
+  ): Promise<Outcome<{ entry: GroupEntry | null; result: { epoch: number; message: string } | null }>> {
+    const state = entry?.state ?? null;
+    if (entry === null || state === null || entry.kind !== CHAT) return success({ entry, result: null });
+    const encrypted = await engine.encrypt(state, encoded);
+    if (!encrypted.ok) {
+      // A state that the engine cannot use is no usable state.
+      if (encrypted.kind === "failure" && (encrypted.reason === "removed" || encrypted.reason === "state")) {
+        return success({ entry, result: null });
+      }
+      return encrypted;
+    }
+    return success({ entry: { ...entry, state: encrypted.value.state }, result: { epoch: state.epoch, message: encrypted.value.message } });
+  }
+
+  /** What becomes of a chat after the answer of the gateway to a `chat_leave` frame: it is forgotten, or the answer is a failure. */
+  function left(groupId: string, answer: Outcome<object>): Promise<Outcome<void>> | Outcome<void> {
+    if (!answer.ok) return answer;
+    const type = textOf(answer.value, "type");
+    if (type === "chat_updated") return forget(groupId);
+    return type === "error" ? failure(frameReason(textOf(answer.value, "code")), MESSAGES.refused) : unknown(MESSAGES.bad_answer);
+  }
+
+  /**
+   * Leaves a chat with a `chat_leave` frame.
+   *
+   * A device that holds a usable state of the chat encrypts the content that says that its account leaves, and stores the state
+   * that the encryption advanced before the frame leaves. The gateway queues that content for the accounts that stay, and
+   * refuses the frame when the epoch of the chat moved on: the events that say so are processed, and the content is encrypted
+   * for the new epoch and sent again, at most five times in all. A device without a usable state sends the frame without a
+   * message.
+   */
+  async function leave(groupId: string): Promise<Outcome<void>> {
+    const found = await groups.read(groupId);
+    if (!found.ok) return found;
+    const entry = found.value;
+    if (entry !== null && entry.state !== null && entry.kind === CHAT) {
+      const content: Content = { version: 1, kind: CHAT_LEAVE, id: crypto.randomUUID(), timer: null, sentAt: clock.now(), body: {} };
+      const encoded = encodeContent(content);
+      if (!encoded.ok) return encoded;
+      for (let attempt = 1; ; attempt += 1) {
+        const made = await groups.update(groupId, (current) => sealLeave(current, encoded.value));
+        if (!made.ok) return made;
+        if (made.value === null) break;
+        const answer = await sendFrame({ type: "chat_leave", group_id: groupId, epoch: made.value.epoch, message: made.value.message });
+        if (!answer.ok) return answer;
+        const type = textOf(answer.value, "type");
+        if (type === "chat_updated") return forget(groupId);
+        if (type !== "error") return unknown(MESSAGES.bad_answer);
+        if (textOf(answer.value, "code") !== "conflict") return failure(frameReason(textOf(answer.value, "code")), MESSAGES.refused);
+        if (attempt >= LEAVE_ATTEMPTS) return failure("conflict", MESSAGES.epoch);
+        // The epoch of the chat moved on: the events that say so are processed, and the content is encrypted again.
+        const idle = await inbox.flush(groupId);
+        if (!idle.ok) return idle;
+        if (!(await movedBeyond(groupId, made.value.epoch, WAIT_SECONDS))) return failure("conflict", MESSAGES.epoch);
+      }
+    }
+    return left(groupId, await sendFrame({ type: "chat_leave", group_id: groupId }));
+  }
+
   const rule: ChatRule = {
     async tree(groupId: string, epoch: number): Promise<Outcome<string | null>> {
       const answer = await request("GET", `/v1/groups/${encodeURIComponent(groupId)}/tree`, epoch);
@@ -441,7 +593,8 @@ export function openChats(
       if (closed) return unknown(MESSAGES.closed);
       // A chat to which a blocked account adds the person is not reported.
       if (await conversations.blocked(welcome.committer)) return success(null);
-      const chat: StoredChat = { state: null, adder: welcome.committer, left: [], gone: [], accepted: false };
+      // The state of the chat comes with the welcome: a new member knows the name and the roles at once.
+      const chat: StoredChat = { state: { ...welcome.state, accepted: false }, left: [], gone: [], accepted: false };
       const written = await store.write(chatKey(welcome.groupId), JSON.stringify(chat));
       return written.ok ? success(welcome.committer) : written;
     },
@@ -459,15 +612,7 @@ export function openChats(
       const stored = await readChat(groupId);
       if (!stored.ok) return stored;
       const chat = stored.value;
-      const state = chat?.state ?? null;
-      const admins = state === null ? (chat === null || chat.adder === null ? [] : [chat.adder]) : state.admins;
-      const present: ChatState = {
-        groupId,
-        name: state?.name ?? "",
-        admins,
-        postPolicy: state?.postPolicy ?? EVERYONE,
-        accepted: chat?.accepted ?? false,
-      };
+      const present: ChatState = chat?.state ?? { groupId, name: "", admins: [], postPolicy: EVERYONE, accepted: false };
       return success(chatCommitRule(present, chat?.left ?? []));
     },
 
@@ -483,8 +628,6 @@ export function openChats(
       if (chat === null) return success(null);
       const next = readState(body, groupId, chat.accepted);
       if (next === null) return failure("chat_state", MESSAGES.chat_state);
-      // The first state of a chat comes from the account whose commit added the device.
-      if (chat.state === null && sender !== chat.adder) return failure("forbidden", MESSAGES.forbidden);
       const applied = applyChatState(chat.state, sender, next);
       if (!applied.ok) return applied;
       const updated: StoredChat = { ...chat, state: applied.value };
@@ -493,21 +636,39 @@ export function openChats(
       return success(snapshot(groupId, sender, updated, state.accounts));
     },
 
-    async changed(groupId: string, committer: string, state: GroupState): Promise<Outcome<ClientEvent | null>> {
+    async changed(groupId: string, committer: string, before: GroupState, after: GroupState): Promise<Outcome<ClientEvent | null>> {
       const stored = await readChat(groupId);
       if (!stored.ok) return stored;
       const chat = stored.value;
       if (chat === null) return success(null);
-      // An account without a leaf left the chat, and a leaf that is gone is no pending removal.
-      const left = chat.left.filter((account) => state.accounts.includes(account));
-      const gone = chat.gone.filter((leaf) => state.leaves.includes(leaf));
+      // An account without a leaf left the chat, an account that the commit adds again is no account that left, and a leaf that is gone is no pending removal.
+      const left = chat.left.filter((account) => after.accounts.includes(account) && !gained(before, after, account));
+      const gone = chat.gone.filter((leaf) => after.leaves.includes(leaf));
       let updated = chat;
       if (left.length !== chat.left.length || gone.length !== chat.gone.length) {
         updated = { ...chat, left, gone };
         const written = await store.write(chatKey(groupId), JSON.stringify(updated));
         if (!written.ok) return written;
       }
-      return success(snapshot(groupId, committer === "" ? null : committer, updated, state.accounts));
+      return success(snapshot(groupId, committer === "" ? null : committer, updated, after.accounts));
+    },
+
+    async leave(groupId: string, sender: string): Promise<Outcome<ClientEvent | null>> {
+      if (closed) return unknown(MESSAGES.closed);
+      const found = await groups.read(groupId);
+      if (!found.ok) return found;
+      const state = found.value?.state ?? null;
+      if (state === null) return success(null);
+      const stored = await readChat(groupId);
+      if (!stored.ok) return stored;
+      const chat = stored.value;
+      if (chat === null) return success(null);
+      // The sender is the account of the leaf that signed the content: an account can only say that it left itself.
+      if (chat.left.includes(sender)) return success(null);
+      const updated: StoredChat = { ...chat, left: [...chat.left, sender] };
+      const written = await store.write(chatKey(groupId), JSON.stringify(updated));
+      if (!written.ok) return written;
+      return success(snapshot(groupId, sender, updated, state.accounts));
     },
 
     async show(groupId: string): Promise<boolean> {
@@ -521,22 +682,58 @@ export function openChats(
         const groupId = textOf(frame, "group_id");
         if (groupId === null || !isGroupId(groupId)) return;
         const claimed = own(frame, "removals");
-        if (!Array.isArray(claimed)) return;
-        // The frame is a claim of the gateway: only a leaf of the state is a removal, and its account is the
-        // account of the state. The value is written in the turn of the group, like the values of the events.
-        await groups.update(groupId, async (entry) => {
+        const added = own(frame, "additions");
+        if (!Array.isArray(claimed) || !Array.isArray(added)) return;
+        const additions: { account: string; deviceId: string }[] = [];
+        for (const item of added) {
+          if (!isRecord(item)) continue;
+          const account = own(item, "account");
+          const deviceId = own(item, "device_id");
+          if (typeof account === "string" && typeof deviceId === "string") additions.push({ account, deviceId });
+        }
+        // The frame is a claim of the gateway: only a leaf of the state is a removal, and its account is the account of the state. The value is written in the turn of the group, like the values of the events.
+        const found = await groups.update(groupId, async (entry) => {
           const state = entry?.state ?? null;
-          if (entry === null || state === null || entry.kind !== CHAT) return success({ entry, result: undefined });
+          if (entry === null || state === null || entry.kind !== CHAT) return success({ entry, result: null });
           const stored = await readChat(groupId);
-          if (!stored.ok || stored.value === null) return success({ entry, result: undefined });
+          if (!stored.ok || stored.value === null) return success({ entry, result: null });
           const chat = stored.value;
           const leaves = claimed.filter((leaf): leaf is string => typeof leaf === "string" && state.leaves.includes(leaf));
-          if (leaves.length === 0) return success({ entry, result: undefined });
-          const owners = leaves.map((leaf) => ownerOf(state, leaf)).filter((account): account is string => account !== null);
-          const updated: StoredChat = { ...chat, left: [...new Set([...chat.left, ...owners])], gone: [...new Set([...chat.gone, ...leaves])] };
-          const written = await store.write(chatKey(groupId), JSON.stringify(updated));
-          return written.ok ? success({ entry, result: undefined }) : written;
+          if (leaves.length === 0) return success({ entry, result: null });
+          const gone = [...new Set([...chat.gone, ...leaves])];
+          let updated = chat;
+          if (gone.length !== chat.gone.length) {
+            updated = { ...chat, gone };
+            const written = await store.write(chatKey(groupId), JSON.stringify(updated));
+            if (!written.ok) return written;
+          }
+          // An admin replaces the leaf of an account whose new device the frame names. The leaf of an account that left is not replaced: it goes with the next message of a member.
+          const replace: Replacement[] = [];
+          const devices: string[] = [];
+          if (updated.state.admins.includes(me)) {
+            for (const leaf of leaves) {
+              const account = ownerOf(state, leaf);
+              if (account === null || updated.left.includes(account) || replace.some((item) => item.leaf === leaf)) continue;
+              // The commit adds the devices that the frame names for the account, and no other device of the account.
+              const named = additions.filter((item) => item.account === account && !state.leaves.includes(item.deviceId)).map((item) => item.deviceId);
+              if (named.length === 0) continue;
+              replace.push({ account, leaf });
+              for (const deviceId of named) if (!devices.includes(deviceId)) devices.push(deviceId);
+            }
+          }
+          const result: Replace | null =
+            replace.length === 0 ? null : { accounts: [...new Set(replace.map((item) => item.account))], devices, leaves: replace };
+          return success({ entry, result });
         });
+        if (!found.ok || found.value === null) return;
+        // The commit is not waited for here: its event needs the turn of the group, which this step holds no more. A commit that is refused changes nothing, and the gateway sends the pending changes again.
+        void outbox
+          .commit(groupId, found.value.accounts, [], found.value.leaves, () => storedState(groupId), found.value.devices)
+          .then(async (committed) => {
+            // The new device reads the tree of the new epoch at the gateway, like the device of an account that `members.add` adds.
+            if (committed.ok) await putTree(groupId, committed.value.epoch);
+          })
+          .catch(() => undefined);
       } catch {
         // A frame that the device cannot follow changes nothing. The gateway sends the pending changes again.
       }
@@ -552,16 +749,19 @@ export function openChats(
           if (!found.ok) return found;
           const { state, chat } = found.value;
           if (account === "" || account === me) return failure("account", MESSAGES.account);
-          if (!adminsOf(chat).includes(me)) return failure("forbidden", MESSAGES.forbidden);
+          if (!chat.state.admins.includes(me)) return failure("forbidden", MESSAGES.forbidden);
+          // The state of the chat goes into the welcome of the commit: a state that no frame can carry is refused before a key package is taken.
+          if (chatStateData(chat.state) === null) return failure("too_large", MESSAGES.too_large);
           // A leaf of the account that the gateway named as a pending removal goes with a new device of the account.
           const replace: Replacement[] = chat.gone.flatMap((leaf) => (ownerOf(state, leaf) === account ? [{ account, leaf }] : []));
-          const committed = await outbox.commit(groupId, [account], [], replace);
+          const committed = await outbox.commit(groupId, [account], [], replace, () => storedState(groupId));
           if (!committed.ok) return committed;
           // The new member reads the tree of the new epoch, and the state of the chat goes out in that epoch.
           const stored = await putTree(groupId, committed.value.epoch);
           if (!stored.ok) return stored;
-          if (chat.state === null) return success(undefined);
-          return sendState(groupId, chat.state);
+          const latest = await storedState(groupId);
+          if (!latest.ok) return latest;
+          return latest.value === null ? success(undefined) : sendState(groupId, latest.value);
         });
       },
 
@@ -572,7 +772,7 @@ export function openChats(
           if (!found.ok) return found;
           const { state, chat } = found.value;
           if (account === "") return failure("account", MESSAGES.account);
-          if (!adminsOf(chat).includes(me) && !chat.left.includes(account)) return failure("forbidden", MESSAGES.forbidden);
+          if (!chat.state.admins.includes(me) && !chat.left.includes(account)) return failure("forbidden", MESSAGES.forbidden);
           const leaves = state.leaves.filter((_, index) => state.accounts[index] === account);
           if (leaves.length === 0) return success(undefined);
           const committed = await outbox.commit(groupId, [], leaves);
@@ -592,7 +792,7 @@ export function openChats(
               const chat = stored.value;
               if (chat === null) return failure("chat", MESSAGES.chat);
               if (chat.accepted) return success({ entry, result: undefined });
-              const updated: StoredChat = { ...chat, accepted: true, state: chat.state === null ? null : { ...chat.state, accepted: true } };
+              const updated: StoredChat = { ...chat, accepted: true, state: { ...chat.state, accepted: true } };
               const written = await store.write(chatKey(groupId), JSON.stringify(updated));
               return written.ok ? success({ entry, result: undefined }) : written;
             });
@@ -600,10 +800,7 @@ export function openChats(
             // The messages that waited for the decision go to the application.
             return inbox.flush(groupId);
           }
-          const answer = await sendFrame({ type: "chat_leave", group_id: groupId });
-          if (!answer.ok) return answer;
-          if (textOf(answer.value, "type") !== "chat_updated") return unknown(MESSAGES.bad_answer);
-          return forget(groupId);
+          return leave(groupId);
         });
       },
     },
@@ -630,7 +827,6 @@ export function openChats(
       };
       const chat: StoredChat = {
         state: { groupId, name, admins: [me], postPolicy: EVERYONE, accepted: true },
-        adder: null,
         left: [],
         gone: [],
         accepted: true,
@@ -663,9 +859,10 @@ export function openChats(
         const found = await chatOf(groupId);
         if (!found.ok) return found;
         const { chat } = found.value;
-        if (chat.state === null) return failure("chat_state", MESSAGES.chat_state);
         const applied = applyChatState(chat.state, me, { ...next, groupId, accepted: chat.accepted });
         if (!applied.ok) return applied;
+        // The state of the chat goes into the welcome of each commit that adds a device: a state that no frame can carry is refused.
+        if (chatStateData(applied.value) === null) return failure("too_large", MESSAGES.too_large);
         // The gateway learns the roles and the post policy, and never the name of the chat.
         const answer = await sendFrame({ type: "chat_roles", group_id: groupId, admins: applied.value.admins, post_policy: applied.value.postPolicy });
         if (!answer.ok) return answer;
@@ -681,12 +878,9 @@ export function openChats(
         if (!found.ok) return found;
         const { state, chat } = found.value;
         if (!chat.accepted) return failure("not_accepted", MESSAGES.not_accepted);
-        // The leaves of the accounts that left the chat go before the message. A pending removal of an account
-        // that stayed is left to an admin, whatever the role of this account is.
-        const leaves = chat.gone.filter((leaf) => {
-          const owner = ownerOf(state, leaf);
-          return owner !== null && chat.left.includes(owner);
-        });
+        // The leaves of the accounts that left the chat go before the message. No claim of the gateway removes a leaf:
+        // an account is in `left` only when this device read the content that says so.
+        const leaves = state.leaves.filter((_, index) => chat.left.includes(state.accounts[index] ?? ""));
         if (leaves.length > 0) {
           const committed = await outbox.commit(groupId, [], leaves);
           if (!committed.ok) return committed;
@@ -702,6 +896,7 @@ export function openChats(
       if (closed) return;
       closed = true;
       ending.abort();
+      for (const end of [...waiting]) end(false);
     },
   };
 
@@ -724,6 +919,14 @@ function ownerOf(state: GroupState, leaf: string): string | null {
   return index === -1 ? null : (state.accounts[index] ?? null);
 }
 
+/** Whether the commit that moved a state from `before` to `after` gave a leaf to the account. */
+function gained(before: GroupState, after: GroupState, account: string): boolean {
+  const beforeCount = before.accounts.filter((name) => name === account).length;
+  const afterCount = after.accounts.filter((name) => name === account).length;
+  if (afterCount > beforeCount) return true;
+  return after.leaves.some((leaf, index) => after.accounts[index] === account && !before.leaves.includes(leaf));
+}
+
 /** The state of a chat that the body of a content names, or `null` if the body names none. */
 function readState(body: object, groupId: string, accepted: boolean): ChatState | null {
   const name = own(body, "name");
@@ -742,12 +945,11 @@ function parseChat(text: string, groupId: string): StoredChat | null {
     return null;
   }
   if (!isRecord(value)) return null;
-  const { state, adder, left, gone, accepted } = value;
-  if (adder !== null && typeof adder !== "string") return null;
+  const { state, left, gone, accepted } = value;
   if (!isTexts(left) || !isTexts(gone) || typeof accepted !== "boolean") return null;
-  const read = state === null ? null : parseState(state, groupId);
-  if (state !== null && read === null) return null;
-  return { state: read, adder, left, gone, accepted };
+  const read = parseState(state, groupId);
+  if (read === null) return null;
+  return { state: read, left, gone, accepted };
 }
 
 /** The state of a chat that a stored text holds, or `null` if it holds no such state. */
