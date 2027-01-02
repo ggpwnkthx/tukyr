@@ -34,6 +34,7 @@ import type { Session } from "../src/session/handshake.ts";
 import { createSessionRegistry, type SessionRegistry } from "../src/session/registry.ts";
 import { openDeviceStore, type DeviceStore } from "../src/store/devices.ts";
 import { openRecordStore, type RecordStore } from "../src/store/records.ts";
+import { manualClock } from "./fixtures/client-messages.ts";
 import { TEST_DATA_KEY } from "./fixtures/env.ts";
 
 /** The largest number of characters of the text of an application message: 36 KiB of bytes in base64url. */
@@ -136,7 +137,7 @@ beforeEach(async () => {
   log = openEventLog(records);
   registry = createSessionRegistry();
   stores = { devices, pool };
-  sync = createGroupSync({ groups, records, devices, pool, registry });
+  sync = createGroupSync({ groups, records, devices, pool, registry, clock: manualClock() });
   table = tableFor(groups);
   logged = spyOn(console, "log").mockImplementation(() => undefined);
 
@@ -428,7 +429,7 @@ test("GRP-31: the pending members of a group are sent to its members", async () 
     remove: (kind, id) => records.remove(kind, id),
     list: (kind) => (kind === "group" ? Promise.resolve(failure("unreadable", "The records of the kind cannot be listed.")) : records.list(kind)),
   };
-  const failing = createGroupSync({ groups, records: unreadable, devices, pool, registry });
+  const failing = createGroupSync({ groups, records: unreadable, devices, pool, registry, clock: manualClock() });
   const failingRouter = syncingRouter(createRouter(), failing);
   failingRouter.add("POST", "/v1/devices", async () => new Response(null, { status: 201 }));
   expect((await failingRouter.handle(new Request("https://gateway.test/v1/devices", { method: "POST" }))).status).toBe(201);

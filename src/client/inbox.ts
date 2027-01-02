@@ -115,7 +115,8 @@
  *   tells the application with an event of the kind `chat_broken`;
  * - a welcome whose `admit` gives `false`: the receipt only;
  * - a welcome whose state names another group than the event, and a welcome
- *   for a group whose entry has a state: the entry stays as it is;
+ *   for a group whose entry has a state and that is not stalled: the entry
+ *   stays as it is;
  * - a message whose sender the `EventRule` refuses: the state, the number and
  *   the sequence number advance, and nothing is stored or given;
  * - an event of a group that the device does not hold, unless an earlier
@@ -181,7 +182,9 @@
  * of that commit, which arrives in order, after the messages of the epoch
  * before it. A commit of another member that is newer than a pending commit
  * clears the pending commit, which lost the race. Every applied commit
- * clears the mark `stalled`.
+ * clears the mark `stalled`, and a commit of a chat that replaced the leaf of
+ * this device sets it: the device is removed from the group, it holds no key
+ * of the new epoch and cannot follow the chat until a welcome brings it back.
  *
  * A commit in an event of the kind `message` is refused: the rule of
  * `process` there accepts no commit.
@@ -209,6 +212,19 @@
  * which the chat rule stores with the chat. A tree that is absent holds the
  * event back like a `prepare` that gives no success. An entry of a conversation stays a
  * conversation whatever its state holds.
+ *
+ * A welcome for a group that the device holds never replaces its entry. A
+ * stalled chat is the exception: its device could not process a commit, or a
+ * commit replaced its leaf, and a welcome for a later epoch brings it back
+ * (CHT-35). The inbox reads the tree of that welcome like the tree of a new
+ * chat, joins it with `joinChat` and tells the chat rule with `rejoin`. The
+ * entry keeps what the device holds beside its state: the kind of the group,
+ * the messages that are still to come back from the gateway, the events that
+ * wait for the application and the timer of the conversation. The pending
+ * commit of the old epoch is cleared, the mark `stalled` is taken off, and no
+ * message request is announced. A welcome for the epoch of the state or for
+ * an earlier epoch changes nothing, so that a gateway cannot put a device
+ * back into an old state by repeating a welcome.
  *
  * ## The events of a chat
  *
@@ -238,7 +254,7 @@ import type { Connection } from "./connection.ts";
 import { decodeContent, type Content } from "./content.ts";
 import { messageKey, type GroupBook, type GroupEntry } from "./groups.ts";
 import type { Identity } from "./identity.ts";
-import type { CommitRule, GroupCrypto, GroupEngine, GroupState, NewMember } from "./mls.ts";
+import type { CommitRule, GroupCrypto, GroupEngine, GroupState, NewMember, ReplacedLeaf } from "./mls.ts";
 import type { SealedStore } from "./store.ts";
 import { goneKey, readTimerBody } from "./timers.ts";
 
@@ -258,6 +274,8 @@ export interface ChatWelcome {
   committer: string;
   /** The accounts of the leaves of the chat. */
   accounts: string[];
+  /** The device identifiers of the leaves of the chat. */
+  leaves: string[];
   /** The state of the chat that the welcome carries. */
   state: ChatState;
 }
@@ -275,14 +293,16 @@ export interface ChatRule {
   tree(groupId: string, epoch: number): Promise<Outcome<string | null>>;
   /** Decides whether the device joins a chat, stores the chat and names the account that the message request names. `null` refuses the welcome. */
   admit(welcome: ChatWelcome): Promise<Outcome<string | null>>;
+  /** Takes up the welcome of a chat that the device holds and could not follow: the chat keeps the decision of the person. */
+  rejoin(welcome: ChatWelcome): Promise<Outcome<void>>;
   /** Pins the identity keys of the members that a welcome or a commit brings into a chat and that are no contacts. */
   introduce(members: NewMember[]): Promise<Outcome<void>>;
   /** The rule of the commits of a chat. */
   commit(groupId: string): Promise<Outcome<CommitRule>>;
   /** Applies a state of the chat that an account sent, and gives the event that tells the application. */
   state(groupId: string, sender: string, body: object): Promise<Outcome<ClientEvent | null>>;
-  /** Takes up a commit that was applied, whose state was `before` and is `after`, and gives the event that tells the application. */
-  changed(groupId: string, committer: string, before: GroupState, after: GroupState): Promise<Outcome<ClientEvent | null>>;
+  /** Takes up a commit that was applied, whose state was `before` and is `after` and which replaced the leaves of `replaced`, and gives the event that tells the application. */
+  changed(groupId: string, committer: string, before: GroupState, after: GroupState, replaced: ReplacedLeaf[]): Promise<Outcome<ClientEvent | null>>;
   /** Takes up the content that says that an account leaves the chat, and gives the event that tells the application. */
   leave(groupId: string, sender: string): Promise<Outcome<ClientEvent | null>>;
   /** Whether the messages of a chat reach the application. */
@@ -691,10 +711,12 @@ export function openInbox(
       if (chats !== null) {
         const found = await groups.read(event.groupId);
         if (!found.ok) return found;
-        // A welcome for a group that the device holds is not read again.
-        if (found.value === null || found.value.state === null) {
+        const entry = found.value;
+        const held = entry?.state ?? null;
+        // A welcome for a group that the device holds is not read again, unless the device cannot follow the chat: a stalled chat reads the welcome of a later epoch.
+        if (held === null || (entry !== null && entry.kind === CHAT && entry.stalled)) {
           const read = await engine.readWelcome(event.payload ?? "");
-          if (read.ok && read.value.chat) {
+          if (read.ok && read.value.chat && (held === null || read.value.epoch > held.epoch)) {
             const tree = await chats.tree(event.groupId, read.value.epoch);
             if (!tree.ok) return tree;
             if (tree.value === null) return unknown(MESSAGES.tree_wait);
@@ -893,7 +915,7 @@ export function openInbox(
       let own: ClientEvent | null = null;
       const ownChats = chatsOf(entry);
       if (ownChats !== null) {
-        const taken = await ownChats.changed(event.groupId, identity.account, state, next);
+        const taken = await ownChats.changed(event.groupId, identity.account, state, next, replacedOf(pending.proposals));
         if (!taken.ok) return taken;
         own = taken.value;
       }
@@ -928,12 +950,16 @@ export function openInbox(
     }
     const next = processed.value.state;
     let notice: ClientEvent | null = null;
+    // A commit that replaced the leaf of this device removes it from the group: the chat is stalled until a welcome brings it back. A commit
+    // that removes the leaf and adds a leaf of another account with the same device identifier replaces nothing: the account is removed.
+    const stalled =
+      chats !== null && processed.value.replaced.some((item) => item.leaf === identity.deviceId && item.account === identity.account);
     if (chats !== null) {
-      const taken = await chats.changed(event.groupId, processed.value.sender, state, next);
+      const taken = await chats.changed(event.groupId, processed.value.sender, state, next, processed.value.replaced);
       if (!taken.ok) return taken;
       notice = taken.value;
     }
-    return changed({ ...entry, state: next, accounts: accountsOf(entry, next), number: event.number, pending: rest, stalled: false }, { kind: "receipt", notice });
+    return changed({ ...entry, state: next, accounts: accountsOf(entry, next), number: event.number, pending: rest, stalled }, { kind: "receipt", notice });
   }
 
   /**
@@ -943,10 +969,13 @@ export function openInbox(
    */
   async function applyWelcome(event: EventFrame, entry: GroupEntry | null, chat: { tree: string } | null): Promise<Outcome<Change>> {
     const payload = event.payload ?? "";
-    // A welcome for a group that the device holds never replaces the entry: a second group with the same identifier would take the place of the conversation.
-    if (entry !== null && entry.state !== null) return changed(entry, { kind: "joined", adder: null });
-
     const chats = chatRule;
+    // A welcome for a group that the device holds never replaces the entry: a second group with the same identifier would take the place of
+    // the conversation. A stalled chat is the exception, and only with the tree of a welcome that was read for it.
+    if (entry !== null && entry.state !== null && !(entry.kind === CHAT && entry.stalled && chat !== null && chats !== null)) {
+      return changed(entry, { kind: "joined", adder: null });
+    }
+
     if (chat !== null && chats !== null) {
       const joined = await engine.joinChat(payload, chat.tree, (members) => chats.introduce(members));
       if (!joined.ok) {
@@ -957,8 +986,20 @@ export function openInbox(
       }
       const { state, committer, chat: marked } = joined.value;
       if (state.groupId !== event.groupId) return changed(entry, { kind: "receipt", notice: null });
+      const before = entry?.state ?? null;
+      if (before !== null && entry !== null) {
+        // The device joins its chat again: only a welcome for a later epoch does that, and the entry keeps what it holds beside its state.
+        if (state.epoch <= before.epoch) return changed(entry, { kind: "joined", adder: null });
+        const rejoined = await chats.rejoin({ groupId: event.groupId, committer, accounts: state.accounts, leaves: state.leaves, state: marked });
+        // A storage that cannot tell whether it worked gets no receipt, and a welcome that the chat rule refuses is reported.
+        if (!rejoined.ok) {
+          if (rejoined.kind === "unknown") return rejoined;
+          return changed(entry, { kind: "invalid", keep: false, reason: rejoined.reason });
+        }
+        return changed({ ...entry, state, accounts: accountsOf(entry, state), number: event.number, pending: null, stalled: false }, { kind: "joined", adder: null });
+      }
       // The chat rule stores what the chat is before the entry is written.
-      const admitted = await chats.admit({ groupId: event.groupId, committer, accounts: state.accounts, state: marked });
+      const admitted = await chats.admit({ groupId: event.groupId, committer, accounts: state.accounts, leaves: state.leaves, state: marked });
       if (!admitted.ok) return admitted;
       if (admitted.value === null) return changed(entry, { kind: "receipt", notice: null });
       return changed(entryOf(state, CHAT, event.number), { kind: "joined", adder: admitted.value });
@@ -1095,6 +1136,30 @@ function entryOf(state: GroupState, kind: string, number: number): GroupEntry {
 /** The entry that the inbox stores for an event, with what it does next. */
 function changed(entry: GroupEntry | null, result: Action): Outcome<Change> {
   return success({ entry, result });
+}
+
+/**
+ * The leaves that the proposals of a commit remove and add again.
+ *
+ * A leaf is replaced when a proposal adds it and a proposal removes it with the same account: a device identifier alone names no device, because
+ * its owner chooses it. A proposal that names no account is neither an addition nor a removal of a leaf of an account.
+ */
+function replacedOf(proposals: readonly object[]): ReplacedLeaf[] {
+  const added = new Map<string, string>();
+  const removed = new Map<string, string>();
+  for (const proposal of proposals) {
+    const leaf = own(proposal, "leaf");
+    const account = own(proposal, "account");
+    if (typeof leaf !== "string" || typeof account !== "string") continue;
+    const kind = own(proposal, "kind");
+    if (kind === "add") added.set(leaf, account);
+    else if (kind === "remove") removed.set(leaf, account);
+  }
+  const replaced: ReplacedLeaf[] = [];
+  for (const [leaf, account] of added) {
+    if (removed.get(leaf) === account) replaced.push({ leaf, account });
+  }
+  return replaced;
 }
 
 /** The number of messages that the sequence numbers skipped before a message. */

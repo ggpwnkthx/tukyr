@@ -12,19 +12,29 @@
  *
  * `chatCommitRule(state, left)` gives the rule that the group engine calls
  * before it applies a commit. The rule sees the account of the committer,
- * the accounts that the commit adds and the accounts that it removes.
+ * the accounts that the commit adds, the accounts that it removes and the
+ * accounts of the leaves that it replaces.
  *
  * | Committer | The rule gives `true` |
  * | --- | --- |
  * | an admin of `state` | for each change |
- * | any other account | if the commit adds no account and removes only accounts of `left` or the account of the committer |
+ * | any other account | if the commit removes only accounts of `left` or the account of the committer |
+ * | any other account | if each account that loses a leaf gets a leaf again, and no account of `left` loses or gets one |
  *
  * `left` holds the accounts that left the chat and whose leaves are still in
  * the group. A member may remove such a leaf, because the account is gone
  * already, and it may remove its own account. It may not add an account and
- * it may not remove an account that stayed. The rule is made from the `state`
- * and the `left` of the moment, so a later change of the chat needs a new
- * rule.
+ * it may not remove an account that stayed. A member may replace leaves,
+ * because a device that cannot follow a commit is replaced by a device of its
+ * own account: no account joins the chat or goes by that. A commit of a
+ * member that adds no account, removes no account and replaces no leaf
+ * changes nothing that the rule can see, and no member sends one.
+ *
+ * The rule is made from the `state` and the `left` of the moment, so a later
+ * change of the chat needs a new rule. It reads no key: the group engine
+ * checks each leaf that a commit adds against the contact book after the rule
+ * allowed the commit, so a leaf is replaced only with the identity key that
+ * the contact book pins for its account.
  *
  * ## The chat state
  *
@@ -78,15 +88,35 @@ export interface ChatState {
 /**
  * The rule of the commits of a chat: an admin changes each account, and any
  * other account only removes the leaves of the accounts that left and the
- * leaves of its own account.
+ * leaves of its own account, or replaces leaves with leaves of the same
+ * accounts.
  */
 export function chatCommitRule(state: ChatState, left: string[]): CommitRule {
   const admins = new Set(state.admins);
   const gone = new Set(left);
   return (change) => {
     if (admins.has(change.committer)) return true;
-    return change.added.length === 0 && change.removed.every((account) => account === change.committer || gone.has(account));
+    // The accounts of the leaves that the commit replaces lose a leaf and get one.
+    const replaced = change.replaced.map((item) => item.account);
+    const from = [...change.removed, ...replaced];
+    const to = [...change.added, ...replaced];
+    // A replacement: each account that loses a leaf gets a leaf again, and no account that left loses or gets one.
+    if (to.length > 0) return sameAccounts(from, to) && from.every((account) => !gone.has(account));
+    // A commit that removes no leaf is a commit without a proposal.
+    return change.removed.length > 0 && change.removed.every((account) => account === change.committer || gone.has(account));
   };
+}
+
+/** Whether two lists hold the same accounts, each one as often as in the other. */
+function sameAccounts(first: string[], second: string[]): boolean {
+  if (first.length !== second.length) return false;
+  const rest = [...first];
+  for (const account of second) {
+    const index = rest.indexOf(account);
+    if (index === -1) return false;
+    rest.splice(index, 1);
+  }
+  return true;
 }
 
 /**

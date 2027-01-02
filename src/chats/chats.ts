@@ -3,13 +3,29 @@
  *
  * A chat is a group of the client devices of 1 to 100 accounts. Beside the
  * record of the group the gateway keeps one record of the chat: its accounts,
- * its admins, its post policy, the accounts that left it and the epochs whose
- * ratchet tree a new member still needs. One chat is one record of the
- * `RecordStore` with the kind `chat` and the identifier of the group, and the
- * value of the record is the JSON text of a `ChatRecord`.
+ * its admins, its post policy, the accounts that left it, the epochs whose
+ * ratchet tree a new member still needs and the leaves that a member reported
+ * as unable to follow a commit. One chat is one record of the `RecordStore`
+ * with the kind `chat` and the identifier of the group, and the value of the
+ * record is the JSON text of a `ChatRecord`.
  *
  * The record of a chat holds no key of the group and no name of the chat: the
  * gateway sees the accounts, the roles and the post policy only.
+ *
+ * ## The leaves to replace
+ *
+ * A device that cannot process a commit of a chat sends a `commit_invalid`
+ * frame, and the chat goes on for the other members (CHT-34): the leaf of the
+ * device becomes a leaf to replace, which `src/groups/sync.ts` names in the
+ * removals of a `group_sync` frame until a commit removes it. A report never
+ * marks the chat as broken.
+ *
+ * `reported` holds one entry for each leaf that reported a commit as invalid:
+ * the time at which the gateway recorded its last report and whether the leaf
+ * reported again since then. A leaf is recorded one time in the time of a
+ * report: a report that comes before that time has passed is remembered, and
+ * the leaf is named again when the time has passed. Both lists are in the
+ * record, so a restart of the gateway keeps them.
  *
  * ## The two records of a chat
  *
@@ -40,6 +56,14 @@ export interface ChatRecord {
   postPolicy: string;
   left: string[];
   epochs: { epoch: number; committer: string }[];
+  /** The leaves to replace: the members that reported a commit as invalid. A commit that removes a leaf takes it out. */
+  replace: string[];
+  /**
+   * The leaves that reported a commit as invalid: the time at which the
+   * gateway recorded the last report of the leaf, and whether the leaf
+   * reported again since then.
+   */
+  reported: { leaf: string; at: number; again: boolean }[];
 }
 
 export interface ChatStore {
@@ -58,11 +82,16 @@ const POST_POLICIES: ReadonlySet<string> = new Set(["everyone", "admins"]);
  * Opens the store of the chats over a record store.
  *
  * A chat record is valid if its identifier, its accounts, its admins, the
- * accounts that left and the committers of its epochs are names, if its
- * accounts are not empty and hold no name twice, if each admin is one of its
- * accounts, if its post policy is `everyone` or `admins` and if each epoch is
- * a whole number that is not negative. A record of the data directory that is
- * not a chat record gives the failure `corrupt`.
+ * accounts that left, the committers of its epochs and the leaves to replace
+ * are names, if its accounts are not empty and hold no name twice, if each
+ * admin is one of its accounts, if its post policy is `everyone` or `admins`,
+ * if each epoch is a whole number that is not negative, if each time of a
+ * report is a whole number that is not negative and if each report says
+ * whether it was remembered. A record of the data directory that is not a
+ * chat record gives the failure `corrupt`.
+ *
+ * A record that was written before the leaves to replace were kept names no
+ * leaf to replace and no report.
  */
 export function openChatStore(records: RecordStore): ChatStore {
   return {
@@ -99,17 +128,37 @@ function parseChat(value: string): ChatRecord | null {
     return null;
   }
   if (!isRecord(parsed)) return null;
-  const { groupId, accounts, admins, postPolicy, left, epochs } = parsed;
+  const { groupId, accounts, admins, postPolicy, left, epochs, replace, reported } = parsed;
   if (typeof groupId !== "string" || typeof postPolicy !== "string") return null;
   if (!isNameArray(accounts) || !isNameArray(admins) || !isNameArray(left) || !Array.isArray(epochs)) return null;
+  if (replace !== undefined && !isNameArray(replace)) return null;
   const read: { epoch: number; committer: string }[] = [];
   for (const entry of epochs) {
     if (!isRecord(entry)) return null;
-    const { epoch, committer } = entry;
-    if (typeof epoch !== "number" || typeof committer !== "string") return null;
-    read.push({ epoch, committer });
+    const { epoch, committer: account } = entry;
+    if (typeof epoch !== "number" || typeof account !== "string") return null;
+    read.push({ epoch, committer: account });
   }
-  const record: ChatRecord = { groupId, accounts, admins, postPolicy, left, epochs: read };
+  const times: { leaf: string; at: number; again: boolean }[] = [];
+  if (reported !== undefined) {
+    if (!Array.isArray(reported)) return null;
+    for (const entry of reported) {
+      if (!isRecord(entry)) return null;
+      const { leaf, at, again } = entry;
+      if (typeof leaf !== "string" || typeof at !== "number" || (again !== undefined && typeof again !== "boolean")) return null;
+      times.push({ leaf, at, again: again === true });
+    }
+  }
+  const record: ChatRecord = {
+    groupId,
+    accounts,
+    admins,
+    postPolicy,
+    left,
+    epochs: read,
+    replace: replace ?? [],
+    reported: times,
+  };
   return isChatRecord(record) ? record : null;
 }
 
@@ -126,7 +175,10 @@ function isChatRecord(record: ChatRecord): boolean {
     POST_POLICIES.has(record.postPolicy) &&
     isNameArray(record.left) &&
     new Set(record.left).size === record.left.length &&
-    record.epochs.every((entry) => Number.isSafeInteger(entry.epoch) && entry.epoch >= 0 && isName(entry.committer))
+    record.epochs.every((entry) => Number.isSafeInteger(entry.epoch) && entry.epoch >= 0 && isName(entry.committer)) &&
+    isNameArray(record.replace) &&
+    new Set(record.replace).size === record.replace.length &&
+    record.reported.every((entry) => isName(entry.leaf) && Number.isSafeInteger(entry.at) && entry.at >= 0 && typeof entry.again === "boolean")
   );
 }
 

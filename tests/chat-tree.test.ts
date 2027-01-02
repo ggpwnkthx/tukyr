@@ -363,15 +363,19 @@ test("CHT-17: only the committer stores the current tree", async () => {
   // The member `a2` did not make the epoch 2.
   expect((await h.tree("PUT", a2, chat, 2, tree)).status).toBe(403);
 
-  // The member `a2` makes the epoch 3 with an update of its own leaf.
-  expect(await commit(member, a2, chat, 2, [{ kind: "update", leaf: a2.deviceId, key_package: null }])).toEqual({
+  // The admin `a1` makes the epoch 3. A member makes no commit without a proposal: it removes the leaf of an account that left, or it
+  // replaces a leaf to replace, and nothing else. The gateway cannot read the payload of a commit.
+  expect(await commit(admin, a1, chat, 2, [])).toEqual({ type: "commit_result", group_id: chat, epoch: 3 });
+  expect(await commit(member, a2, chat, 3, [{ kind: "update", leaf: a2.deviceId, key_package: null }])).toEqual({
     type: "commit_result",
     group_id: chat,
     epoch: 3,
+    code: "forbidden",
   });
 
-  // The committer of the epoch 2 stores the tree of the epoch 2, and `a2` stores no tree of the epoch 3 that it made.
+  // The committer of the epoch 2 stores the tree of the epoch 2, and `a1` stores no tree of the epoch 3 that it made, as no other member does.
   expect((await h.tree("PUT", a1, chat, 2, tree)).status).toBe(204);
+  expect((await h.tree("PUT", a1, chat, 3, tree)).status).toBe(403);
   expect((await h.tree("PUT", a2, chat, 3, tree)).status).toBe(403);
 });
 

@@ -81,7 +81,8 @@
  *
  * `withGroupLock` runs the operations of one group that read its record and
  * then write the record or an event of it: the marking of a broken group, the
- * handler of a commit and the handler of a `publish` frame. The operations of
+ * handler of a `commit_invalid` frame, the handler of a commit and the
+ * handler of a `publish` frame. The operations of
  * a group take their turn, so that a commit that ends an epoch gets its number
  * after every message of that epoch that the gateway accepted, and so that a
  * commit cannot write its record over the flag of a group that was marked
@@ -406,7 +407,8 @@ async function createUnbrokenGroup(groups: GroupStore, chats: ChatStore | undefi
  * Creates a chat: the record of the chat first, then the record of the group.
  *
  * The record of the chat holds the creator as its only account and its only
- * admin, no account that left, no epoch and the post policy `everyone`. If
+ * admin, no account that left, no epoch, no leaf to replace, no report and
+ * the post policy `everyone`. If
  * the record of the group is not written, the record of the chat is removed
  * and the answer is the failure of the write of the group.
  */
@@ -424,6 +426,8 @@ async function createChat(groups: GroupStore, chats: ChatStore, record: GroupRec
     postPolicy: FIRST_POST_POLICY,
     left: [],
     epochs: [],
+    replace: [],
+    reported: [],
   };
   const saved = await chats.save(chat);
   if (!saved.ok) return saved;

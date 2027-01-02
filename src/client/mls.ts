@@ -76,7 +76,15 @@
  *   commit, a proposal outside a commit and a proposal of another kind are
  *   refused before `CommitRule` is called.
  * - `CommitRule` is called before a commit is applied, with the accounts of
- *   the committer, of the added leaves and of the removed leaves.
+ *   the committer, of the added leaves and of the removed leaves. A leaf that
+ *   a commit removes and adds again, with the device identifier, the account
+ *   and the identity key of the leaf that it removes, is replaced: its
+ *   account is in neither list, and the leaf and its account are in
+ *   `replaced` of the result. A device identifier is chosen by its owner, so
+ *   an added leaf with the identifier of a removed leaf and with another
+ *   account or another identity key is an addition and a removal. The package
+ *   applies the removals of a commit before its additions, so the new leaf
+ *   takes the place of the old one.
  * - After a commit, each leaf of the new tree is either the leaf that stood at
  *   its place before the commit or a leaf that the authentication service
  *   accepted during the commit.
@@ -225,8 +233,14 @@ export interface GroupState {
   leaves: string[];
 }
 
+/** A leaf that a commit removes and adds again: the device identifier of the leaf and the account of its certificate. */
+export interface ReplacedLeaf {
+  leaf: string;
+  account: string;
+}
+
 /** The rule that decides whether a commit is applied. */
-export type CommitRule = (change: { committer: string; added: string[]; removed: string[] }) => boolean;
+export type CommitRule = (change: { committer: string; added: string[]; removed: string[]; replaced: ReplacedLeaf[] }) => boolean;
 
 /** The result of a payload that the group processed. */
 export interface Processed {
@@ -236,6 +250,8 @@ export interface Processed {
   content: string | null;
   /** The account of the checked certificate of the leaf that signed the payload. */
   sender: string;
+  /** The leaves that a commit removes and adds again, with their accounts. It is empty for a message. */
+  replaced: ReplacedLeaf[];
 }
 
 /** The part of the engine that makes key packages, groups and commits. */
@@ -447,6 +463,8 @@ interface Leaf {
   account: string;
   /** The device identifier of the certificate. */
   deviceId: string;
+  /** The identity key of the certificate, which the contact book pins for the account. */
+  identityKey: string;
 }
 
 /** A leaf of a tree: the node of the package and what its certificate says. */
@@ -857,6 +875,7 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
     const check = memberCheck(current.value, introduce === undefined ? "strict" : "tolerate");
     let decision: Failure | null = null;
     let committer: string | null = null;
+    let replaced: ReplacedLeaf[] = [];
     const callback: IncomingMessageCallback = (incoming) => {
       if (incoming.kind === "proposal") {
         decision = refused("proposal");
@@ -879,6 +898,7 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
         return "reject";
       }
       committer = change.committer;
+      replaced = change.replaced;
       return "accept";
     };
 
@@ -908,7 +928,7 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
       }
       const sealed = await sealState(result.newState, state.groupId);
       if (!sealed.ok) return sealed;
-      return success({ state: sealed.value, content, sender: sender.account });
+      return success({ state: sealed.value, content, sender: sender.account, replaced: [] });
     }
 
     if (result.actionTaken === "reject") return decision ?? refused("commit_refused");
@@ -931,7 +951,7 @@ export function openGroupEngine(identity: Identity, book: ContactBook, store: Se
     if (!next.ok || !carries(client.ratchetTree, next.value, check)) return refused("commit_refused");
     const sealed = await sealState(result.newState, state.groupId);
     if (!sealed.ok) return sealed;
-    return success({ state: sealed.value, content: null, sender: committer ?? "" });
+    return success({ state: sealed.value, content: null, sender: committer ?? "", replaced });
   }
 
   return { keyPackage, create, change, join, readWelcome, joinChat, joined, encrypt, process };
@@ -1096,8 +1116,8 @@ async function readLeaf(credential: Credential, signaturePublicKey: Uint8Array):
   if (!certificate.ok) return refused("certificate");
   const signatureKey = toBase64Url(signaturePublicKey);
   if (certificate.value.signatureKey !== signatureKey) return refused("leaf_key");
-  const { account, deviceId } = certificate.value;
-  return success({ certificate: text, signatureKey, account, deviceId });
+  const { account, deviceId, identityKey } = certificate.value;
+  return success({ certificate: text, signatureKey, account, deviceId, identityKey });
 }
 
 /** The leaves of a tree by their leaf index, each with a basic credential that is a valid device certificate. */
@@ -1366,27 +1386,39 @@ function changeOf(
   proposals: ProposalWithSender[],
   members: Map<number, Member>,
   check: MemberCheck,
-): { committer: string; added: string[]; removed: string[] } | null {
+): { committer: string; added: string[]; removed: string[]; replaced: ReplacedLeaf[] } | null {
   if (senderLeafIndex === undefined) return null;
   const committer = members.get(senderLeafIndex)?.leaf;
   if (committer === undefined) return null;
-  const added: string[] = [];
-  const removed: string[] = [];
+  const added: Leaf[] = [];
+  const removed: Leaf[] = [];
   for (const { proposal } of proposals) {
     if (!isDefaultProposal(proposal)) return null;
     if (proposal.proposalType === defaultProposalTypes.add) {
       const leaf = check.accepted(proposal.add.keyPackage.leafNode);
       if (leaf === null) return null;
-      added.push(leaf.account);
+      added.push(leaf);
     } else if (proposal.proposalType === defaultProposalTypes.remove) {
       const leaf = members.get(proposal.remove.removed)?.leaf;
       if (leaf === undefined) return null;
-      removed.push(leaf.account);
+      removed.push(leaf);
     } else {
       return null;
     }
   }
-  return { committer: committer.account, added, removed };
+  // A leaf that the commit removes and adds again with the device identifier, the account and the identity key of the leaf that it removes
+  // is replaced: its account is neither added nor removed, and the package puts the new leaf in the place of the old one. A device identifier
+  // is chosen by its owner: a leaf with the identifier of a removed leaf and with another account or another identity key is an addition
+  // and a removal.
+  const isSameDevice = (first: Leaf, second: Leaf): boolean =>
+    first.deviceId === second.deviceId && first.account === second.account && first.identityKey === second.identityKey;
+  const replaced = added.filter((leaf) => removed.some((gone) => isSameDevice(gone, leaf)));
+  return {
+    committer: committer.account,
+    added: added.filter((leaf) => !replaced.includes(leaf)).map((leaf) => leaf.account),
+    removed: removed.filter((gone) => !replaced.some((leaf) => isSameDevice(gone, leaf))).map((leaf) => leaf.account),
+    replaced: replaced.map((leaf) => ({ leaf: leaf.deviceId, account: leaf.account })),
+  };
 }
 
 /** Decodes a state of the package and checks that its group, its epoch and its members are the ones that the caller names. */
