@@ -49,6 +49,18 @@
  * the application blocked the account in the meantime, takes the event out
  * of `undelivered` and removes its stored copy.
  *
+ * A message of a chat that the person did not accept yet is stored like
+ * every other message and gets its receipt, and it waits in `undelivered`:
+ * the chat rule is asked before a message of a chat is given to the
+ * application, and `flush` gives the messages of a group that are waiting
+ * when the person accepted the chat.
+ *
+ * The content of the kind `chat_leave` says that the account of its sender
+ * leaves the chat. It is no message: the inbox does not store it and does not
+ * give it to the application as a message, and it tells the chat rule about it
+ * whatever the rule of the messages says about the sender. The application
+ * learns about the leave from the event that the chat rule gives.
+ *
  * A commit is applied whatever its sender: it carries no text for the
  * application, and a group that skipped a commit could not read its later
  * messages.
@@ -68,6 +80,12 @@
  * in memory and processes no later event of that group, and sends no receipt
  * for it, until that number succeeded. This holds for a welcome whose
  * `prepare` gave no success as well.
+ *
+ * A welcome of a chat whose ratchet tree is not at the gateway yet, or whose
+ * tree does not fit the welcome, is such an event as well: the inbox reads
+ * the tree before it takes the turn of the new group, and it tells the
+ * application once about a tree that does not fit, with an event of the kind
+ * `chat_tree`.
  *
  * A storage that fails for a moment would freeze the conversation of that
  * event until the next start, and the gateway may drop the event in the
@@ -93,7 +111,8 @@
  * their receipt and change nothing:
  *
  * - a welcome that `join` refuses: the inbox sends `commit_invalid` before
- *   the receipt, and stores nothing;
+ *   the receipt, and stores nothing; a welcome of a chat that is refused
+ *   tells the application with an event of the kind `chat_broken`;
  * - a welcome whose `admit` gives `false`: the receipt only;
  * - a welcome whose state names another group than the event, and a welcome
  *   for a group whose entry has a state: the entry stays as it is;
@@ -152,6 +171,12 @@
  * of these steps never reports the same commit as refused without storing its
  * number. An `unknown` result of `process` gets no receipt.
  *
+ * A commit of a chat gets the rule of the chat rule, and the leaves that it
+ * adds for accounts that are no contacts are given to that rule before the
+ * members are checked. A commit of a chat that is refused tells the
+ * application with an event of the kind `chat_broken`, which names the reason
+ * of the refusal.
+ *
  * The state of a pending commit is taken here and nowhere else: at the event
  * of that commit, which arrives in order, after the messages of the epoch
  * before it. A commit of another member that is newer than a pending commit
@@ -175,6 +200,31 @@
  * whose members the group engine accepts. The kind of a joined group follows
  * from the number of its accounts, counted without repetition.
  *
+ * `onChat` gives the inbox a `ChatRule` beside the rule of the conversations.
+ * A welcome that the group engine reads as the welcome of a chat never passes
+ * the rule of the conversations: the inbox reads the ratchet tree of its
+ * epoch from the chat rule before it takes the turn of the new group, joins
+ * it with `joinChat`, and asks the chat rule, which stores what the chat is
+ * before the entry is written. The welcome carries the state of the chat,
+ * which the chat rule stores with the chat. A tree that is absent holds the
+ * event back like a `prepare` that gives no success. An entry of a conversation stays a
+ * conversation whatever its state holds.
+ *
+ * ## The events of a chat
+ *
+ * The inbox gives the application these events of a chat, each with the
+ * identifier of the group of the chat:
+ *
+ * | Kind | When |
+ * | --- | --- |
+ * | `chat_request` | The device joined a chat that another account added it to. The sender is that account. |
+ * | `chat_state` | A state of the chat, a commit or the leave of an account was applied. The content is a content of the kind `chat_state` with the name, the admins, the post policy, the accounts, the accounts that left and whose leaves are still in the chat, and whether the person accepted the chat. |
+ * | `chat_broken` | A commit or a welcome of the chat was refused. The `reason` is the reason of the refusal. |
+ * | `chat_tree` | The ratchet tree of a welcome did not fit it. |
+ *
+ * The inbox takes the `group_sync` frames of the gateway. It gives each one
+ * to the steps of `onSync` and to the chat rule, one after the other.
+ *
  * The inbox holds no state of a group beside the entry of `GroupBook`, and it
  * keeps in memory only the events that are held back, for a short time. It
  * uses only the text codec of a browser, it writes nothing to a log, and no
@@ -183,11 +233,12 @@
 
 import type { Clock } from "../clock.ts";
 import { failure, success, unknown, type Failure, type Outcome, type Unknown } from "../result.ts";
+import type { ChatState } from "./chatstate.ts";
 import type { Connection } from "./connection.ts";
 import { decodeContent, type Content } from "./content.ts";
 import { messageKey, type GroupBook, type GroupEntry } from "./groups.ts";
 import type { Identity } from "./identity.ts";
-import type { CommitRule, GroupCrypto, GroupEngine, GroupState } from "./mls.ts";
+import type { CommitRule, GroupCrypto, GroupEngine, GroupState, NewMember } from "./mls.ts";
 import type { SealedStore } from "./store.ts";
 import { goneKey, readTimerBody } from "./timers.ts";
 
@@ -197,6 +248,47 @@ export interface JoinRule {
   prepare(): Promise<Outcome<void>>;
   /** Decides whether the device joins the group of these accounts. */
   admit(accounts: string[]): Promise<boolean>;
+}
+
+/** What a welcome of a chat tells the chat rule before the device joins the chat. */
+export interface ChatWelcome {
+  /** The identifier of the group of the chat. */
+  groupId: string;
+  /** The account whose commit made the welcome. */
+  committer: string;
+  /** The accounts of the leaves of the chat. */
+  accounts: string[];
+  /** The state of the chat that the welcome carries. */
+  state: ChatState;
+}
+
+/**
+ * The rule of the chats of the inbox.
+ *
+ * The inbox calls a step of this rule in the turn of the group of a chat, or
+ * outside of any turn for `tree`, `sync` and `show`. A step that is called in
+ * the turn of a group reads the storage and stores what the event needs, and
+ * it waits for no request of the gateway and for no event.
+ */
+export interface ChatRule {
+  /** Reads the ratchet tree of an epoch from the gateway. A tree that is not there gives `null`. */
+  tree(groupId: string, epoch: number): Promise<Outcome<string | null>>;
+  /** Decides whether the device joins a chat, stores the chat and names the account that the message request names. `null` refuses the welcome. */
+  admit(welcome: ChatWelcome): Promise<Outcome<string | null>>;
+  /** Pins the identity keys of the members that a welcome or a commit brings into a chat and that are no contacts. */
+  introduce(members: NewMember[]): Promise<Outcome<void>>;
+  /** The rule of the commits of a chat. */
+  commit(groupId: string): Promise<Outcome<CommitRule>>;
+  /** Applies a state of the chat that an account sent, and gives the event that tells the application. */
+  state(groupId: string, sender: string, body: object): Promise<Outcome<ClientEvent | null>>;
+  /** Takes up a commit that was applied, whose state was `before` and is `after`, and gives the event that tells the application. */
+  changed(groupId: string, committer: string, before: GroupState, after: GroupState): Promise<Outcome<ClientEvent | null>>;
+  /** Takes up the content that says that an account leaves the chat, and gives the event that tells the application. */
+  leave(groupId: string, sender: string): Promise<Outcome<ClientEvent | null>>;
+  /** Whether the messages of a chat reach the application. */
+  show(groupId: string): Promise<boolean>;
+  /** Takes a `group_sync` frame of the gateway. */
+  sync(frame: object): Promise<void>;
 }
 
 /**
@@ -224,6 +316,8 @@ export interface ClientEvent {
   content: Content | null;
   /** The number of messages of the group that the sequence numbers skipped before this message. */
   missing: number;
+  /** The reason of the refusal, for an event that reports one. */
+  reason?: string;
 }
 
 /** The inbox of one client device. */
@@ -236,12 +330,21 @@ export interface Inbox {
   onJoin(rule: JoinRule): void;
   /** Gives the inbox the rule that decides which messages reach the application. A later rule replaces an earlier one. */
   onEvent(rule: EventRule): void;
+  /** Gives the inbox the rule of the chats. A later rule replaces an earlier one. */
+  onChat(rule: ChatRule): void;
+  /** Gives the inbox a step that takes each `group_sync` frame of the gateway. The steps run in the order of their calls. */
+  onSync(step: (frame: object) => Promise<void>): void;
+  /** Gives the events of a group that are still in `undelivered` to the application, after the calls of `handle` that started before it. */
+  flush(groupId: string): Promise<Outcome<void>>;
   /** Ends the inbox: no event is processed any more, and no timer of the runtime runs. */
   close(): void;
 }
 
 /** The type of the frames that the inbox handles. */
 const EVENT_TYPE = "event";
+
+/** The type of the frame that tells the pending changes of a group. */
+const SYNC_TYPE = "group_sync";
 
 /** The kinds of the events of a group. */
 const KINDS: readonly string[] = ["message", "commit", "welcome"];
@@ -258,6 +361,24 @@ const UNDECRYPTABLE = "undecryptable";
 /** The kind of the content that changes the timer of a conversation. */
 const TIMER = "timer";
 
+/** The kind of the entry of a chat. */
+const CHAT = "chat";
+
+/** The kind of the content that carries the state of a chat. */
+const CHAT_STATE = "chat_state";
+
+/** The kind of the content that says that the account of its sender leaves a chat. */
+const CHAT_LEAVE = "chat_leave";
+
+/** The kind of the event that tells the application about a chat that another account added the device to. */
+const CHAT_REQUEST = "chat_request";
+
+/** The kind of the event that tells the application that a commit or a welcome of a chat was refused. */
+const CHAT_BROKEN = "chat_broken";
+
+/** The kind of the event that tells the application that the ratchet tree of a welcome did not fit it. */
+const CHAT_TREE = "chat_tree";
+
 /** The seconds of the clock after which an event that is held back is processed again. */
 const RETRY_SECONDS = 5;
 
@@ -273,6 +394,8 @@ const MESSAGES = {
   emit: "The application could not take the event.",
   fault: "The event could not be processed.",
   closed: "The inbox is closed.",
+  tree_wait: "The ratchet tree of the chat is not there yet.",
+  tree: "The ratchet tree does not fit the welcome message.",
 } as const;
 
 /** An `event` frame after its keys are read. */
@@ -291,11 +414,15 @@ interface EventFrame {
 
 /** What the inbox does after it stored the entry of an event. */
 type Action =
-  | { kind: "receipt" }
-  | { kind: "message"; event: ClientEvent }
-  /** `commit_invalid`, and then the number and the mark `stalled` when `keep` is true. */
-  | { kind: "invalid"; keep: boolean }
-  | { kind: "joined" };
+  /** The event of a chat that the application is told about, or `null`. */
+  | { kind: "receipt"; notice: ClientEvent | null }
+  | { kind: "message"; event: ClientEvent; notice: ClientEvent | null }
+  /** `commit_invalid`, and then the number and the mark `stalled` when `keep` is true. The reason of a chat, or `null`. */
+  | { kind: "invalid"; keep: boolean; reason: string | null }
+  /** The account that the message request of a chat names, or `null` for a group of another kind. */
+  | { kind: "joined"; adder: string | null }
+  /** A welcome of a chat whose ratchet tree does not fit it. */
+  | { kind: "tree" };
 
 /** An `event` frame as the inbox reads it. */
 type Read = { kind: "event"; event: EventFrame } | { kind: "malformed"; groupId: string | null; number: number | null };
@@ -337,6 +464,11 @@ export function openInbox(
 ): Inbox {
   let joinRule: JoinRule | null = null;
   let eventRule: EventRule | null = null;
+  let chatRule: ChatRule | null = null;
+  /** The chats whose ratchet tree did not fit the welcome, which the application was told about. */
+  const reported = new Set<string>();
+  /** The steps that take the `group_sync` frames of the gateway, beside the chat rule. */
+  const syncSteps: ((frame: object) => Promise<void>)[] = [];
   let started = false;
   let closed = false;
   let chain: Promise<unknown> = Promise.resolve();
@@ -352,6 +484,28 @@ export function openInbox(
   async function admits(sender: string | null): Promise<boolean> {
     if (eventRule === null || sender === null || sender === identity.account) return true;
     return eventRule.admit(sender);
+  }
+
+  /** Whether the messages of this group reach the application: a chat that the person did not accept waits. */
+  async function shows(chat: boolean, groupId: string): Promise<boolean> {
+    const chats = chatRule;
+    if (!chat || chats === null) return true;
+    return chats.show(groupId);
+  }
+
+  /** The rule of the chats of this group, or `null` for a group of another kind. */
+  function chatsOf(entry: GroupEntry | null): ChatRule | null {
+    return entry !== null && entry.kind === CHAT ? chatRule : null;
+  }
+
+  /** Gives an event of a chat to the application. An application that cannot take it is told nothing, and the event goes on. */
+  function announce(event: ClientEvent): void {
+    if (closed) return;
+    try {
+      emit(event);
+    } catch {
+      // The next event of the chat tells the state again.
+    }
   }
 
   /** Whether an event comes after the event of its group that ended without a receipt before its number was stored. */
@@ -389,6 +543,7 @@ export function openInbox(
     if (!found.ok) return found;
     const entry = found.value;
     if (entry === null) return success(undefined);
+    const chat = chatsOf(entry) !== null;
     for (const event of entry.undelivered) {
       if (!(await admits(event.sender))) {
         // The rule refuses the event now: its stored copy goes, the application gets nothing and the event is no longer undelivered.
@@ -400,6 +555,8 @@ export function openInbox(
         if (!dropped.ok) return dropped;
         continue;
       }
+      // A message of a chat that the person did not accept yet stays in `undelivered`.
+      if (!(await shows(chat, groupId))) continue;
       if (closed) return success(undefined);
       if (event.messageId !== null) {
         const stored = await store.read(messageKey(event.messageId));
@@ -526,21 +683,48 @@ export function openInbox(
       const flushed = await flushAll();
       if (!flushed.ok) return flushed;
     }
-    if (event.kind !== "welcome") {
+    // A welcome of a chat is read before the turn of its group: its ratchet tree comes from the gateway.
+    let chat: { tree: string } | null = null;
+    let isChat = false;
+    if (event.kind === "welcome") {
+      const chats = chatRule;
+      if (chats !== null) {
+        const found = await groups.read(event.groupId);
+        if (!found.ok) return found;
+        // A welcome for a group that the device holds is not read again.
+        if (found.value === null || found.value.state === null) {
+          const read = await engine.readWelcome(event.payload ?? "");
+          if (read.ok && read.value.chat) {
+            const tree = await chats.tree(event.groupId, read.value.epoch);
+            if (!tree.ok) return tree;
+            if (tree.value === null) return unknown(MESSAGES.tree_wait);
+            chat = { tree: tree.value };
+          }
+        }
+      }
+    } else {
       // An event that was stored already comes again when its receipt did not arrive: what it left in `undelivered` goes out first.
       const found = await groups.read(event.groupId);
       if (!found.ok) return found;
       const entry = found.value;
+      isChat = chatsOf(entry) !== null;
       if (entry !== null && event.number <= entry.number) {
         const flushed = await flush(event.groupId);
         if (!flushed.ok) return flushed;
       }
     }
 
-    const handled = await groups.update(event.groupId, (entry) => apply(event, entry));
+    const handled = await groups.update(event.groupId, (entry) => apply(event, entry, chat));
     if (!handled.ok) return handled;
     const action = handled.value;
 
+    if (action.kind === "tree") {
+      if (!reported.has(event.groupId)) {
+        reported.add(event.groupId);
+        announce({ kind: CHAT_TREE, groupId: event.groupId, messageId: null, sender: null, content: null, missing: 0, reason: "tree" });
+      }
+      return failure("tree", MESSAGES.tree);
+    }
     if (action.kind === "message") {
       const clientEvent = action.event;
       if (!(await admits(clientEvent.sender))) {
@@ -554,18 +738,29 @@ export function openInbox(
         const written = await store.write(messageKey(clientEvent.messageId), JSON.stringify(clientEvent));
         if (!written.ok) return written;
       }
+      if (action.notice !== null) announce(action.notice);
+      // The message of a chat that the person did not accept yet stays in `undelivered` and gets its receipt.
+      if (!(await shows(isChat, event.groupId))) return receipt(event.groupId, event.number);
       if (!deliver(clientEvent).ok) return unknown(MESSAGES.emit);
       const marked = await markDelivered(event.groupId, clientEvent);
       if (!marked.ok) return marked;
     }
+    if (action.kind === "receipt" && action.notice !== null) announce(action.notice);
     if (action.kind === "joined") {
       const joined = await engine.joined(event.payload ?? "");
       if (!joined.ok) return joined;
+      reported.delete(event.groupId);
+      if (action.adder !== null) {
+        announce({ kind: CHAT_REQUEST, groupId: event.groupId, messageId: null, sender: action.adder, content: null, missing: 0 });
+      }
     }
     if (action.kind === "invalid") {
+      if (action.reason !== null) {
+        announce({ kind: CHAT_BROKEN, groupId: event.groupId, messageId: null, sender: null, content: null, missing: 0, reason: action.reason });
+      }
       // The entry stays unchanged until the gateway got the report.
-      const reported = await connection.send({ type: "commit_invalid", group_id: event.groupId });
-      if (!reported.ok) return reported;
+      const answer = await connection.send({ type: "commit_invalid", group_id: event.groupId });
+      if (!answer.ok) return answer;
       if (action.keep) {
         const marked = await groups.update(event.groupId, (entry) => {
           if (entry === null) return Promise.resolve(success({ entry, result: undefined }));
@@ -589,9 +784,12 @@ export function openInbox(
   async function applyMessage(event: EventFrame, entry: GroupEntry, state: GroupState): Promise<Outcome<Change>> {
     const missing = gap(entry.sequence, event.sequence);
     const own = entry.outgoing.find((item) => item.message === event.message);
+    const chats = chatsOf(entry);
     let next = state;
     let outgoing = entry.outgoing;
     let client: ClientEvent | null = null;
+    /** The event of a chat that the application is told about, or `null`. */
+    let notice: ClientEvent | null = null;
     // The timer that a message of a refused sender sets.
     let silent: number | null | undefined;
 
@@ -599,6 +797,15 @@ export function openInbox(
       // A message of this device: the outbox encrypted it and stored its content.
       outgoing = entry.outgoing.filter((item) => item !== own);
       client = { kind: own.content.kind, groupId: event.groupId, messageId: own.messageId, sender: identity.account, content: own.content, missing };
+      if (chats !== null && own.content.kind === CHAT_STATE) {
+        const applied = await chats.state(event.groupId, identity.account, own.content.body);
+        // A state that the chat rule refuses changes nothing, and the message goes on. A storage that cannot tell holds the event back.
+        if (!applied.ok) {
+          if (applied.kind === "unknown") return applied;
+        } else {
+          notice = applied.value;
+        }
+      }
     } else {
       // No commit is applied in an event of the kind `message`.
       const processed = await engine.process(state, event.message ?? "", () => false);
@@ -612,11 +819,30 @@ export function openInbox(
         const decoded = processed.value.content === null ? null : decodeContent(processed.value.content);
         // A message whose sender the rule refuses advances the state and gets its receipt, and the application gets nothing. Its
         // timer takes effect: the messages of this person would otherwise show the other members that the sender is refused.
-        if (!(await admits(sender))) {
+        if (chats !== null && decoded !== null && decoded.ok && decoded.value.kind === CHAT_LEAVE) {
+          // The content that says that its sender leaves the chat is no message: it is not stored, and the application gets
+          // it as no message. It counts whatever the rule of the messages says about the sender, and the chat rule tells the application.
+          const left = await chats.leave(event.groupId, sender);
+          if (!left.ok) {
+            // A storage that cannot tell whether it worked holds the event back.
+            if (left.kind === "unknown") return left;
+          } else {
+            notice = left.value;
+          }
+        } else if (!(await admits(sender))) {
           if (decoded !== null && decoded.ok && decoded.value.kind === TIMER) silent = readTimerBody(decoded.value.body);
         } else {
           if (decoded !== null && decoded.ok) {
             const content = decoded.value;
+            if (chats !== null && content.kind === CHAT_STATE) {
+              const applied = await chats.state(event.groupId, sender, content.body);
+              // A state that the chat rule refuses changes nothing, and the message goes on. A storage that cannot tell holds the event back.
+              if (!applied.ok) {
+                if (applied.kind === "unknown") return applied;
+              } else {
+                notice = applied.value;
+              }
+            }
             client = {
               kind: content.kind,
               groupId: event.groupId,
@@ -651,7 +877,7 @@ export function openInbox(
     }
     const undelivered = client === null ? entry.undelivered : [...entry.undelivered, client];
 
-    const result: Action = client === null ? { kind: "receipt" } : { kind: "message", event: client };
+    const result: Action = client === null ? { kind: "receipt", notice } : { kind: "message", event: client, notice };
     // The timer of the conversation changes with the event that says so, in the same write as the number of the event.
     const timer = client?.content?.kind === TIMER ? readTimerBody(client.content.body) : silent;
     const timed = timer === undefined ? {} : { timer };
@@ -664,33 +890,79 @@ export function openInbox(
     if (pending !== null && pending.commit === event.payload) {
       // The commit of this device: the state that the outbox made for it, after the messages of the epoch before it.
       const next = pending.state;
-      return changed({ ...entry, state: next, accounts: accountsOf(entry, next), number: event.number, pending: null, stalled: false }, { kind: "receipt" });
+      let own: ClientEvent | null = null;
+      const ownChats = chatsOf(entry);
+      if (ownChats !== null) {
+        const taken = await ownChats.changed(event.groupId, identity.account, state, next);
+        if (!taken.ok) return taken;
+        own = taken.value;
+      }
+      return changed({ ...entry, state: next, accounts: accountsOf(entry, next), number: event.number, pending: null, stalled: false }, { kind: "receipt", notice: own });
     }
     // The events of a group arrive in the order of their numbers: a commit whose epoch is not larger than the epoch of the state was applied already.
     if (event.epoch <= state.epoch) {
-      return changed({ ...entry, number: event.number }, { kind: "receipt" });
+      return changed({ ...entry, number: event.number }, { kind: "receipt", notice: null });
     }
     // A commit of another member that is newer than the pending commit: the pending commit lost the race and is cleared.
     const lost = pending !== null && event.epoch > pending.epoch;
     const rest = pending === null || !lost ? entry.pending : null;
-    const processed = event.payload === null ? null : await engine.process(state, event.payload, ruleOf(entry));
+    // A commit of a chat gets the rule of the chat, and its new members are given to the chat rule.
+    const chats = chatsOf(entry);
+    let rule: CommitRule = ruleOf(entry);
+    if (chats !== null) {
+      const read = await chats.commit(event.groupId);
+      if (!read.ok) return read;
+      rule = read.value;
+    }
+    const processed =
+      event.payload === null
+        ? null
+        : await engine.process(state, event.payload, rule, chats === null ? undefined : (members) => chats.introduce(members));
     if (processed === null || !processed.ok) {
       if (processed !== null && processed.kind === "unknown") return processed;
       // The entry stays unchanged until the report is sent.
-      return changed(entry, { kind: "invalid", keep: true });
+      return changed(entry, { kind: "invalid", keep: true, reason: chats === null ? null : (processed === null ? "decrypt" : processed.reason) });
     }
     if (processed.value.content !== null) {
-      return changed(entry, { kind: "invalid", keep: true });
+      return changed(entry, { kind: "invalid", keep: true, reason: chats === null ? null : "commit_refused" });
     }
     const next = processed.value.state;
-    return changed({ ...entry, state: next, accounts: accountsOf(entry, next), number: event.number, pending: rest, stalled: false }, { kind: "receipt" });
+    let notice: ClientEvent | null = null;
+    if (chats !== null) {
+      const taken = await chats.changed(event.groupId, processed.value.sender, state, next);
+      if (!taken.ok) return taken;
+      notice = taken.value;
+    }
+    return changed({ ...entry, state: next, accounts: accountsOf(entry, next), number: event.number, pending: rest, stalled: false }, { kind: "receipt", notice });
   }
 
-  /** Processes a welcome in the turn of the group. */
-  async function applyWelcome(event: EventFrame, entry: GroupEntry | null): Promise<Outcome<Change>> {
+  /**
+   * Processes a welcome in the turn of the group.
+   *
+   * `chat` holds the ratchet tree of a welcome of a chat, which was read before the turn.
+   */
+  async function applyWelcome(event: EventFrame, entry: GroupEntry | null, chat: { tree: string } | null): Promise<Outcome<Change>> {
     const payload = event.payload ?? "";
     // A welcome for a group that the device holds never replaces the entry: a second group with the same identifier would take the place of the conversation.
-    if (entry !== null && entry.state !== null) return changed(entry, { kind: "joined" });
+    if (entry !== null && entry.state !== null) return changed(entry, { kind: "joined", adder: null });
+
+    const chats = chatRule;
+    if (chat !== null && chats !== null) {
+      const joined = await engine.joinChat(payload, chat.tree, (members) => chats.introduce(members));
+      if (!joined.ok) {
+        // A storage that cannot tell whether it worked gets no receipt, and a tree that does not fit keeps the event for a later attempt.
+        if (joined.kind === "unknown") return joined;
+        if (joined.kind === "failure" && joined.reason === "tree") return changed(entry, { kind: "tree" });
+        return changed(entry, { kind: "invalid", keep: false, reason: joined.reason });
+      }
+      const { state, committer, chat: marked } = joined.value;
+      if (state.groupId !== event.groupId) return changed(entry, { kind: "receipt", notice: null });
+      // The chat rule stores what the chat is before the entry is written.
+      const admitted = await chats.admit({ groupId: event.groupId, committer, accounts: state.accounts, state: marked });
+      if (!admitted.ok) return admitted;
+      if (admitted.value === null) return changed(entry, { kind: "receipt", notice: null });
+      return changed(entryOf(state, CHAT, event.number), { kind: "joined", adder: admitted.value });
+    }
 
     const rule: JoinRule = joinRule ?? { prepare: () => Promise.resolve(success(undefined)), admit: () => Promise.resolve(true) };
     const prepared = await rule.prepare();
@@ -699,34 +971,21 @@ export function openInbox(
     if (!joined.ok) {
       // A storage that cannot tell whether it worked gets no receipt; a welcome that is refused gets `commit_invalid` and the receipt, and nothing is stored.
       if (joined.kind === "unknown") return joined;
-      return changed(entry, { kind: "invalid", keep: false });
+      return changed(entry, { kind: "invalid", keep: false, reason: null });
     }
     const state = joined.value;
-    if (state.groupId !== event.groupId) return changed(entry, { kind: "receipt" });
-    if (!(await rule.admit(state.accounts))) return changed(entry, { kind: "receipt" });
-
-    const next: GroupEntry = {
-      kind: kindOf(state.accounts),
-      accounts: state.accounts,
-      state,
-      number: event.number,
-      sequence: null,
-      pending: null,
-      outgoing: [],
-      undelivered: [],
-      timer: null,
-      stalled: false,
-    };
-    return changed(next, { kind: "joined" });
+    if (state.groupId !== event.groupId) return changed(entry, { kind: "receipt", notice: null });
+    if (!(await rule.admit(state.accounts))) return changed(entry, { kind: "receipt", notice: null });
+    return changed(entryOf(state, kindOf(state.accounts), event.number), { kind: "joined", adder: null });
   }
 
   /** Processes an event in the turn of the group: it gives the new entry and what the inbox does next. */
-  function apply(event: EventFrame, entry: GroupEntry | null): Promise<Outcome<Change>> {
-    if (event.kind === "welcome") return applyWelcome(event, entry);
+  function apply(event: EventFrame, entry: GroupEntry | null, chat: { tree: string } | null): Promise<Outcome<Change>> {
+    if (event.kind === "welcome") return applyWelcome(event, entry, chat);
     const state = entry?.state ?? null;
     // An event of a group that the device does not hold is dropped with its receipt.
-    if (entry === null || state === null) return Promise.resolve(changed(entry, { kind: "receipt" }));
-    if (event.number <= entry.number) return Promise.resolve(changed(entry, { kind: "receipt" }));
+    if (entry === null || state === null) return Promise.resolve(changed(entry, { kind: "receipt", notice: null }));
+    if (event.number <= entry.number) return Promise.resolve(changed(entry, { kind: "receipt", notice: null }));
     return event.kind === "commit" ? applyCommit(event, entry, state) : applyMessage(event, entry, state);
   }
 
@@ -753,8 +1012,26 @@ export function openInbox(
       eventRule = rule;
     },
 
+    onChat(rule: ChatRule): void {
+      chatRule = rule;
+    },
+
+    onSync(step: (frame: object) => Promise<void>): void {
+      syncSteps.push(step);
+    },
+
+    flush(groupId: string): Promise<Outcome<void>> {
+      const result = chain
+        .then(() => (closed ? unknown(MESSAGES.closed) : flush(groupId)))
+        .catch(() => unknown(MESSAGES.fault));
+      chain = result.then(settled, settled);
+      return result;
+    },
+
     close(): void {
       closed = true;
+      chatRule = null;
+      reported.clear();
       kept.clear();
       heldBack.clear();
       if (timer === null) return;
@@ -765,6 +1042,21 @@ export function openInbox(
 
   connection.onFrame(EVENT_TYPE, async (frame: object) => {
     await inbox.handle(frame);
+  });
+  // A `group_sync` frame is a claim of the gateway: each step takes what it may follow, and a step that fails
+  // tells no other step. The gateway sends the pending changes again.
+  connection.onFrame(SYNC_TYPE, async (frame: object) => {
+    const steps = [...syncSteps];
+    const chats = chatRule;
+    if (chats !== null) steps.push((next: object) => chats.sync(next));
+    for (const step of steps) {
+      if (closed) return;
+      try {
+        await step(frame);
+      } catch {
+        // The next frame of the gateway tells the pending changes again.
+      }
+    }
   });
   // The events that are still in `undelivered` go out when the connection opens, before the next event, and then the events that are held back are processed again.
   connection.onOpen(() => {
@@ -782,6 +1074,22 @@ export function openInbox(
     return next;
   });
   return inbox;
+}
+
+/** The entry of a group that the device joined by a welcome. */
+function entryOf(state: GroupState, kind: string, number: number): GroupEntry {
+  return {
+    kind,
+    accounts: state.accounts,
+    state,
+    number,
+    sequence: null,
+    pending: null,
+    outgoing: [],
+    undelivered: [],
+    timer: null,
+    stalled: false,
+  };
 }
 
 /** The entry that the inbox stores for an event, with what it does next. */

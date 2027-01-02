@@ -28,6 +28,11 @@
  *   The gateway tells nobody that a group is broken, so the mark lets the
  *   caller start a new conversation. Every commit that is applied clears it.
  *
+ * The kind of an entry is `chat` for a chat. The accounts of such an entry
+ * follow the accounts of its state, and the ratchet tree that the outbox made
+ * for a welcome of the chat is stored under `chat-tree/<groupId>/<epoch>`
+ * until the chats stored it at the gateway.
+ *
  * ## The turn of a group
  *
  * `update` runs the changes of one group one after the other, each one after
@@ -59,7 +64,7 @@ import type { SealedStore } from "./store.ts";
 
 /** The state of one group on one device, with what the library keeps beside it. */
 export interface GroupEntry {
-  /** The kind of the group: `device`, `service` or `conversation`. */
+  /** The kind of the group: `device`, `service`, `conversation` or `chat`. */
   kind: string;
   /** The accounts of the group. */
   accounts: string[];
@@ -132,6 +137,9 @@ const MESSAGE_PREFIX = "message/";
 /** The prefix of the name under which the encrypted storage holds what the outbox knows of a message. */
 const OUTGOING_PREFIX = "outgoing/";
 
+/** The prefix of the name under which the encrypted storage holds the ratchet tree of a welcome of a chat. */
+const TREE_PREFIX = "chat-tree/";
+
 /** The largest number of characters of the identifier of a group. */
 const GROUP_ID_MAX_CHARACTERS = 255;
 
@@ -155,6 +163,11 @@ export function messageKey(messageId: string): string {
 /** The name under which the encrypted storage holds what the outbox knows of a message. */
 export function outgoingKey(messageId: string): string {
   return `${OUTGOING_PREFIX}${messageId}`;
+}
+
+/** The name under which the encrypted storage holds the ratchet tree of the epoch of a welcome of a chat. */
+export function chatTreeKey(groupId: string, epoch: number): string {
+  return `${TREE_PREFIX}${groupId}/${epoch}`;
 }
 
 /**

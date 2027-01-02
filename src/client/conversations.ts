@@ -182,7 +182,7 @@
  * same commit adds a device of the account of the removed leaf, which the
  * group engine accepts with `checkMember`. A removal alone is ignored, so
  * that a false claim of the gateway cannot remove a device from a
- * conversation.
+ * conversation. An entry of another kind, a chat for one, is left alone.
  *
  * A commit waits for its own event. The handler starts the commit and
  * returns, outside of the turn of the group and outside of the turn of the
@@ -460,7 +460,7 @@ interface SyncFrame {
  * The function gives the inbox its `JoinRule`: `prepare` is `refresh`, and
  * `admit` accepts the own account with one accepted contact. A `changed_key`
  * that waits for the decision of the person does not hold a welcome back. It
- * takes the `group_sync` frames of the `connection`, and after each connection
+ * takes the `group_sync` frames through the inbox, and after each connection
  * it reads the stored redemptions and sets at the gateway each block that is
  * marked.
  */
@@ -1293,7 +1293,8 @@ export function openConversations(
       if (!found.ok) return;
       const entry = found.value;
       const state = entry?.state ?? null;
-      if (entry === null || state === null) return;
+      // The pending changes of a chat are no pending changes of a conversation: the chats take them.
+      if (entry === null || state === null || entry.kind !== CONVERSATION) return;
 
       const add: string[] = [];
       for (const addition of read.additions) {
@@ -1506,7 +1507,7 @@ export function openConversations(
 
   inbox.onJoin(rule);
   inbox.onEvent(events);
-  connection.onFrame(SYNC_TYPE, sync);
+  inbox.onSync(sync);
   // A move that a stop interrupted is finished at once: the session may not be open yet, and the outbox sends each
   // text again after the connection.
   void finishMoves().catch(() => undefined);

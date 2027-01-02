@@ -181,6 +181,8 @@ export interface ClientOptions {
 export interface Harness {
   clock: ManualClock;
   gateway: GatewayHandle;
+  /** The temporary directory of the gateway: its data directory is `data` in it. */
+  dir: string;
   /** The address of the server on the loopback interface. */
   base: string;
   /** The lines that the gateway and its modules wrote to the log. */
@@ -832,6 +834,7 @@ export async function startHarness(overrides: Record<string, string | undefined>
   const harness: Harness = {
     clock,
     gateway,
+    dir: environment.dir,
     base,
     logs: () => logged.mock.calls.map((args: unknown[]) => args.map(String).join(" ")),
     requests: (method: string, path: string) => seen.filter((request) => request.method === method && request.path === path).length,

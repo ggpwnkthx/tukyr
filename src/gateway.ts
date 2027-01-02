@@ -1010,7 +1010,7 @@ function createSessionFrames(
   }));
   table.set("commit_invalid", commitInvalidHandler(stores.groups));
   table.set("chat_roles", chatRolesHandler(stores.chats));
-  table.set("chat_leave", chatLeaveHandler(stores.chats, stores.groups, stores.records));
+  table.set("chat_leave", chatLeaveHandler(stores.chats, stores.groups, stores.records, config.maxApplicationMessageChars));
   table.set("publish", publishFrameHandler(publishStores, publisher));
   table.set("receipt", receiptHandler(stores.dropping, stores.confirmations, clock));
   return table;

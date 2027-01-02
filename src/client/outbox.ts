@@ -64,6 +64,11 @@
  * outside of the turn of the group, because the inbox needs that turn to
  * process the event.
  *
+ * Every wait for a change of a group ends when 30 seconds of the clock passed
+ * or when 30 seconds of the time of the runtime passed, whichever comes
+ * first: a clock that stands still holds no call of the outbox open for ever,
+ * and a call that waits for an event that can never come ends with its result.
+ *
  * ## A commit
  *
  * `commit(groupId, add, remove)` makes one commit of the group and gives the
@@ -72,7 +77,9 @@
  * - `add` names accounts. For each account the outbox reads the directory
  *   `GET /v1/accounts/{account}/key-packages` of the gateway and takes one
  *   available key package for each device of the account that is not a member
- *   of the group yet, because a person can have more than one device.
+ *   of the group yet, because a person can have more than one device. With
+ *   `devices` it takes a key package only for the devices of that list: a key
+ *   package of a device that the caller does not name stays in the pool.
  * - The list comes from the gateway, so a false device in it must not block
  *   the real one. The outbox gives the taken key packages to `change` of
  *   `GroupEngine`, which checks each member. A key package that `change`
@@ -114,7 +121,7 @@
  * attempt: the outbox waits for the newer commit, at most 30 seconds, and
  * tries again on the new state. After five more attempts it gives
  * `failure("conflict", "The group changes too often.")`. When no newer commit
- * comes within 30 seconds, the outbox marks the group `stalled`.
+ * comes within that time, the outbox marks the group `stalled`.
  *
  * ## A replacement
  *
@@ -126,6 +133,28 @@
  * never removes a leaf alone, whatever the gateway claims about the members
  * of the group. A call whose additions and removals come to nothing sends no
  * commit and gives the state of the group as a success.
+ *
+ * ## A chat
+ *
+ * A message of a chat goes to the chat: its frame carries the channel `chat`
+ * and the identifier of the group, and no recipient.
+ *
+ * A commit of a chat that adds a member carries no ratchet tree in its
+ * welcome, because the tree of a chat with 100 accounts can be larger than
+ * one frame. The outbox stores that tree under `chat-tree/<groupId>/<epoch>`
+ * before the frame of the commit leaves, and the chats store it at the
+ * gateway. A commit that adds nothing makes no welcome and stores no tree.
+ *
+ * Each remove proposal of a commit of a chat names the account of its leaf,
+ * which the outbox reads from the state of the group: the gateway does not
+ * know the owner of a leaf whose device was replaced. The proposals of a
+ * group of another kind are unchanged.
+ *
+ * The welcome of a commit that adds a device of a chat carries the state of
+ * the chat. The caller of `commit` reads it with its last argument, which runs
+ * in the turn of the group, and the outbox gives it to `change` of
+ * `GroupEngine`. A commit that would add a device of a chat is not made when
+ * the caller gives no state.
  *
  * ## One attempt
  *
@@ -176,10 +205,11 @@
 
 import type { Clock } from "../clock.ts";
 import { failure, success, unknown, type Failure, type Outcome, type Unknown } from "../result.ts";
+import type { ChatState } from "./chatstate.ts";
 import type { Connection } from "./connection.ts";
 import type { ContactBook } from "./contacts.ts";
 import { decodeContent, encodeContent, type Content } from "./content.ts";
-import { messageKey, onGroupChange, outgoingKey, type GroupBook, type GroupChange, type GroupEntry, type OutgoingMessage, type PendingCommit } from "./groups.ts";
+import { chatTreeKey, messageKey, onGroupChange, outgoingKey, type GroupBook, type GroupChange, type GroupEntry, type OutgoingMessage, type PendingCommit } from "./groups.ts";
 import type { Identity } from "./identity.ts";
 import { toBase64Url } from "./keys.ts";
 import type { GroupCrypto, GroupEngine, GroupState } from "./mls.ts";
@@ -198,8 +228,19 @@ export interface Outbox {
    * Makes one commit that adds the devices of the accounts of `add` and removes the leaves of `remove`.
    *
    * A leaf of `replace` is removed only when the commit adds a device of the account of that leaf.
+   *
+   * `chat` reads the state of a chat for the welcome of a commit that adds a device of a chat. It runs in the turn of the group and reads the storage. A commit that would add a device of a chat is not made when it gives `null`.
+   *
+   * `devices` names the only devices of the accounts of `add` that the commit may add. Without it the commit adds each device of those accounts that is no member of the group yet.
    */
-  commit(groupId: string, add: string[], remove: string[], replace?: Replacement[]): Promise<Outcome<GroupState>>;
+  commit(
+    groupId: string,
+    add: string[],
+    remove: string[],
+    replace?: Replacement[],
+    chat?: () => Promise<Outcome<ChatState | null>>,
+    devices?: string[],
+  ): Promise<Outcome<GroupState>>;
   /** Sends one commit without proposals and gives the state after it; the first `conflict` ends it. */
   probe(groupId: string): Promise<Outcome<GroupState>>;
   /** Sends each message in the state `sending` again, after a connection. */
@@ -218,6 +259,9 @@ export interface Replacement {
 
 /** The topic of every message of the library. */
 const TOPIC = "chat";
+
+/** The kind of the entry of a chat. */
+const CHAT = "chat";
 
 /** The state of a message that the outbox keeps and has no answer for. */
 const SENDING = "sending";
@@ -313,6 +357,7 @@ const MESSAGES = {
   answer: "The answer of the gateway is not known.",
   fault: "The message could not be sent.",
   commit_fault: "The commit could not be made.",
+  chat_state: "The state of the chat is not known.",
   commit_refused: "The gateway refused the commit.",
   commit_accepted: "The event of the accepted commit did not arrive.",
   commit_conflict: "The event of the commit after the conflict did not arrive.",
@@ -367,11 +412,14 @@ interface DirectoryEntry {
   deviceId: string;
 }
 
-/** A wait for a change of a group that ends when the change comes or when the clock passes its deadline. */
+/** A wait for a change of a group that ends when the change comes or when the clock or the time of the runtime passes its deadline. */
 interface Waiter {
   groupId: string;
   due: () => Promise<boolean>;
+  /** The time of the clock after which the wait ends. */
   deadline: number;
+  /** The time of the runtime after which the wait ends, whatever the clock shows. */
+  until: number;
   resolve: (ready: boolean) => void;
   /** The check that runs at this moment: the checks of one wait never overlap. */
   running: Promise<void>;
@@ -466,7 +514,7 @@ export function openOutbox(
     if (closed) return;
     const now = clock.now();
     for (const waiter of [...waiters]) {
-      if (now >= waiter.deadline) finish(waiter, false);
+      if (now >= waiter.deadline || Date.now() >= waiter.until) finish(waiter, false);
       else void check(waiter);
     }
     for (const [messageId, retry] of [...retries]) {
@@ -500,11 +548,20 @@ export function openOutbox(
     return run;
   }
 
-  /** Waits for a change of a group that makes `due` true, at most `seconds` of the clock. A closed outbox waits for nothing. */
+  /**
+   * Waits for a change of a group that makes `due` true, at most `seconds` of the clock or of the time of the runtime, whichever passes first. A closed outbox waits for nothing.
+   */
   function waitFor(groupId: string, due: () => Promise<boolean>, seconds: number): Promise<boolean> {
     if (closed) return Promise.resolve(false);
     return new Promise((resolve) => {
-      const waiter: Waiter = { groupId, due, deadline: clock.now() + seconds, resolve, running: Promise.resolve() };
+      const waiter: Waiter = {
+        groupId,
+        due,
+        deadline: clock.now() + seconds,
+        until: Date.now() + seconds * 1000,
+        resolve,
+        running: Promise.resolve(),
+      };
       waiters.add(waiter);
       startTimer();
       void check(waiter);
@@ -621,8 +678,12 @@ export function openOutbox(
     return success({ ...taken.value, tried: [...candidate.tried, next.id] });
   }
 
-  /** Takes one key package for each device of the accounts of `add` that is not a member of the group yet. */
-  async function takeFor(state: GroupState, add: string[]): Promise<Outcome<Held[]>> {
+  /**
+   * Takes one key package for each device of the accounts of `add` that is not a member of the group yet.
+   *
+   * With `only`, a key package is taken for the devices of that list and for no other device.
+   */
+  async function takeFor(state: GroupState, add: string[], only: string[] | null): Promise<Outcome<Held[]>> {
     const held: Held[] = [];
     for (const account of new Set(add)) {
       const listed = await directory(account);
@@ -630,6 +691,7 @@ export function openOutbox(
       const devices: string[] = [];
       for (const item of listed.value) {
         if (state.leaves.includes(item.deviceId) || devices.includes(item.deviceId)) continue;
+        if (only !== null && !only.includes(item.deviceId)) continue;
         devices.push(item.deviceId);
       }
       // An account whose devices are members already adds nothing.
@@ -817,14 +879,14 @@ export function openOutbox(
       const target = state === null ? null : targetOf(entry, identity.account);
       if (state === null || target === null) return failure("group", state === null ? MESSAGES.group : MESSAGES.channel);
       // The message stays `sending`: the next connection tries it again, when the recipient has a leaf in the state.
-      if (!state.accounts.includes(target.recipient)) return failure("group", MESSAGES.recipient);
+      if (target.recipient !== null && !state.accounts.includes(target.recipient)) return failure("group", MESSAGES.recipient);
 
       const answer = await sendFrame({
         type: "publish",
         request_id: crypto.randomUUID(),
         group_id: groupId,
         epoch: message.epoch,
-        recipient: target.recipient,
+        ...(target.recipient === null ? {} : { recipient: target.recipient }),
         channel: target.channel,
         topic: TOPIC,
         message: message.message,
@@ -874,7 +936,7 @@ export function openOutbox(
     const target = targetOf(entry, identity.account);
     if (target === null) return failure("group", MESSAGES.channel);
     // Nobody could read the message: the recipient has no leaf in the state.
-    if (!state.accounts.includes(target.recipient)) return failure("group", MESSAGES.recipient);
+    if (target.recipient !== null && !state.accounts.includes(target.recipient)) return failure("group", MESSAGES.recipient);
     const encoded = encodeContent(content);
     if (!encoded.ok) return encoded;
     const checked = decodeContent(encoded.value);
@@ -910,25 +972,42 @@ export function openOutbox(
     remove: string[],
     named: boolean,
     replace: Replacement[],
+    readChat: () => Promise<Outcome<ChatState | null>>,
   ): Promise<Outcome<{ entry: GroupEntry | null; result: Plan }>> {
     const state = entry?.state ?? null;
     if (entry === null || state === null) return failure("group", MESSAGES.group);
     const accounts = [...new Set(held.map((item) => item.account))];
+    const chat = entry.kind === CHAT;
     let remaining = held.filter((item) => !state.leaves.includes(item.deviceId));
     if (named && remaining.length === 0 && remove.length === 0) return success({ entry, result: { kind: "none", state } });
+
+    // The welcome of a commit that adds a device of a chat carries the state of the chat, which is read in the turn of the group.
+    let mark: ChatState | null = null;
+    if (chat && remaining.length > 0) {
+      const read = await readChat();
+      if (!read.ok) return read;
+      if (read.value === null) return failure("chat_state", MESSAGES.chat_state);
+      mark = read.value;
+    }
 
     let firstRefusal: Failure | null = null;
     const refused = new Set<string>();
     for (;;) {
       // The leaves of `replace` go with the devices that are still in the commit: a leaf whose account gets no device stays.
       const removals = removalsOf(state, remaining, remove, replace);
-      const changed = await engine.change(state, remaining.map((item) => item.entry), removals, true);
+      const changed = await engine.change(state, remaining.map((item) => item.entry), removals, !chat, mark);
       if (changed.ok) {
+        // The tree of a welcome of a chat is stored before the frame of the commit leaves: the new member reads it
+        // from the gateway, and a stop between the two leaves the tree for the next start.
+        if (chat && changed.value.welcome !== null) {
+          const written = await store.write(chatTreeKey(state.groupId, changed.value.state.epoch), changed.value.tree);
+          if (!written.ok) return written;
+        }
         const pending: PendingCommit = {
           commit: changed.value.commit,
           state: changed.value.state,
           epoch: state.epoch,
-          proposals: proposalsOf(remaining, changed.value.welcome, removals),
+          proposals: proposalsOf(remaining, changed.value.welcome, removals, chat ? (leaf) => ownerOf(state, leaf) : null),
         };
         return success({ entry: { ...entry, pending }, result: { kind: "commit", pending } });
       }
@@ -937,7 +1016,7 @@ export function openOutbox(
       // The set is refused as a whole: each key package alone tells which device is left out.
       const good: Held[] = [];
       for (const candidate of remaining) {
-        const alone = await engine.change(state, [candidate.entry], removals, true);
+        const alone = await engine.change(state, [candidate.entry], removals, !chat, mark);
         if (alone.ok) {
           good.push(candidate);
           continue;
@@ -1035,7 +1114,15 @@ export function openOutbox(
    *
    * `attempts` is the number of further commits that a `conflict` may cost: the first `conflict` beyond it ends the call.
    */
-  async function commitGroup(groupId: string, add: string[], remove: string[], replace: Replacement[], attempts: number): Promise<Outcome<GroupState>> {
+  async function commitGroup(
+    groupId: string,
+    add: string[],
+    remove: string[],
+    replace: Replacement[],
+    attempts: number,
+    readChat: () => Promise<Outcome<ChatState | null>>,
+    only: string[] | null,
+  ): Promise<Outcome<GroupState>> {
     let held: Held[] | null = null;
     let conflicts = 0;
     for (;;) {
@@ -1081,11 +1168,11 @@ export function openOutbox(
       }
 
       if (held === null) {
-        const taken = await takeFor(state, add);
+        const taken = await takeFor(state, add, only);
         if (!taken.ok) return taken;
         held = taken.value;
       }
-      const planned = await update(groupId, (current) => plan(current, held ?? [], remove, add.length > 0 || replace.length > 0, replace));
+      const planned = await update(groupId, (current) => plan(current, held ?? [], remove, add.length > 0 || replace.length > 0, replace, readChat));
       if (!planned.ok) return planned;
       const next = planned.value;
       if (next.kind === "none") return success(next.state);
@@ -1221,12 +1308,22 @@ export function openOutbox(
       }, MESSAGES.fault);
     },
 
-    commit(groupId: string, add: string[], remove: string[], replace: Replacement[] = []): Promise<Outcome<GroupState>> {
-      return call(() => inCommitTurn(groupId, () => commitGroup(groupId, add, remove, replace, MAX_ATTEMPTS)), MESSAGES.commit_fault);
+    commit(
+      groupId: string,
+      add: string[],
+      remove: string[],
+      replace: Replacement[] = [],
+      readChat: () => Promise<Outcome<ChatState | null>> = () => Promise.resolve(success(null)),
+      only: string[] | null = null,
+    ): Promise<Outcome<GroupState>> {
+      return call(() => inCommitTurn(groupId, () => commitGroup(groupId, add, remove, replace, MAX_ATTEMPTS, readChat, only)), MESSAGES.commit_fault);
     },
 
     probe(groupId: string): Promise<Outcome<GroupState>> {
-      return call(() => inCommitTurn(groupId, () => commitGroup(groupId, [], [], [], 0)), MESSAGES.commit_fault);
+      return call(
+        () => inCommitTurn(groupId, () => commitGroup(groupId, [], [], [], 0, () => Promise.resolve(success(null)), null)),
+        MESSAGES.commit_fault,
+      );
     },
 
     resume(): Promise<void> {
@@ -1255,9 +1352,10 @@ export function openOutbox(
   return outbox;
 }
 
-/** The recipient and the channel of a message of a group, or `null` when the group has no recipient for this device. */
-function targetOf(entry: GroupEntry, account: string): { channel: string; recipient: string } | null {
+/** The recipient and the channel of a message of a group, or `null` when the group has no recipient for this device. A chat has no recipient. */
+function targetOf(entry: GroupEntry, account: string): { channel: string; recipient: string | null } | null {
   if (entry.kind === "device") return { channel: "device", recipient: account };
+  if (entry.kind === CHAT) return { channel: CHAT, recipient: null };
   if (entry.kind !== "conversation" && entry.kind !== "service") return null;
   // The accounts that the group was made for: they stay when a commit removed a member.
   const others = entry.accounts.filter((name) => name !== account);
@@ -1281,14 +1379,27 @@ function removalsOf(state: GroupState, remaining: Held[], remove: string[], repl
   return leaves;
 }
 
-/** The proposals of a commit: one add for each taken key package, then one remove for each leaf. */
-function proposalsOf(held: Held[], welcome: string | null, remove: string[]): object[] {
+/** The account of a leaf in a state, or `null` if the state holds no such leaf. */
+function ownerOf(state: GroupState, leaf: string): string | null {
+  const index = state.leaves.indexOf(leaf);
+  return index === -1 ? null : (state.accounts[index] ?? null);
+}
+
+/**
+ * The proposals of a commit: one add for each taken key package, then one remove for each leaf.
+ *
+ * With `owner`, each remove proposal names the account of its leaf.
+ */
+function proposalsOf(held: Held[], welcome: string | null, remove: string[], owner: ((leaf: string) => string | null) | null): object[] {
   const proposals: object[] = held.map((item) => {
     const proposal: Record<string, unknown> = { kind: "add", leaf: item.deviceId, key_package: item.id, account: item.account };
     if (welcome !== null) proposal.welcome = welcome;
     return proposal;
   });
-  for (const leaf of remove) proposals.push({ kind: "remove", leaf, key_package: null });
+  for (const leaf of remove) {
+    const account = owner === null ? null : owner(leaf);
+    proposals.push(account === null ? { kind: "remove", leaf, key_package: null } : { kind: "remove", leaf, key_package: null, account });
+  }
   return proposals;
 }
 
