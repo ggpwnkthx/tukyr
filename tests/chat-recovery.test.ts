@@ -270,7 +270,7 @@ test("CHT-34: a report of one device does not stop a chat", async () => {
   expect(textsOf(a1)).toEqual(["from a1", "from a3", "after the forgery"]);
 });
 
-test("CHT-35: a stalled device joins again", async () => {
+test("CHT-35 CHT-36: a stalled device joins again", async () => {
   const harness = await start();
   const a1 = await client(harness, "a1");
   const a2 = await client(harness, "a2");
