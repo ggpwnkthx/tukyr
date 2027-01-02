@@ -79,7 +79,9 @@
  *   available key package for each device of the account that is not a member
  *   of the group yet, because a person can have more than one device. With
  *   `devices` it takes a key package only for the devices of that list: a key
- *   package of a device that the caller does not name stays in the pool.
+ *   package of a device that the caller does not name stays in the pool. A
+ *   device of `devices` that is a member of the group is added again when
+ *   `replace` names its leaf.
  * - The list comes from the gateway, so a false device in it must not block
  *   the real one. The outbox gives the taken key packages to `change` of
  *   `GroupEngine`, which checks each member. A key package that `change`
@@ -133,6 +135,14 @@
  * never removes a leaf alone, whatever the gateway claims about the members
  * of the group. A call whose additions and removals come to nothing sends no
  * commit and gives the state of the group as a success.
+ *
+ * The device that the commit adds for a leaf of `replace` may be the device
+ * of that leaf: a device that could not process a commit of a chat comes again
+ * with a new key package and the same device identifier, and `devices` names
+ * it. The key package of a device that is a member of the group is taken only
+ * when `devices` names the device and `replace` names its leaf. The commit
+ * then adds the key package and removes the leaf, and its welcome is for the
+ * device of the leaf.
  *
  * ## A chat
  *
@@ -231,7 +241,7 @@ export interface Outbox {
    *
    * `chat` reads the state of a chat for the welcome of a commit that adds a device of a chat. It runs in the turn of the group and reads the storage. A commit that would add a device of a chat is not made when it gives `null`.
    *
-   * `devices` names the only devices of the accounts of `add` that the commit may add. Without it the commit adds each device of those accounts that is no member of the group yet.
+   * `devices` names the only devices of the accounts of `add` that the commit may add. Without it the commit adds each device of those accounts that is no member of the group yet. With it, a device of the list that is a member of the group is added again when `replace` names its leaf.
    */
   commit(
     groupId: string,
@@ -690,7 +700,9 @@ export function openOutbox(
       if (!listed.ok) return listed;
       const devices: string[] = [];
       for (const item of listed.value) {
-        if (state.leaves.includes(item.deviceId) || devices.includes(item.deviceId)) continue;
+        // A device that is a member of the group adds nothing, unless `only` names it: a leaf to replace comes again with a new key package.
+        if (state.leaves.includes(item.deviceId) && (only === null || !only.includes(item.deviceId))) continue;
+        if (devices.includes(item.deviceId)) continue;
         if (only !== null && !only.includes(item.deviceId)) continue;
         devices.push(item.deviceId);
       }
@@ -978,7 +990,10 @@ export function openOutbox(
     if (entry === null || state === null) return failure("group", MESSAGES.group);
     const accounts = [...new Set(held.map((item) => item.account))];
     const chat = entry.kind === CHAT;
-    let remaining = held.filter((item) => !state.leaves.includes(item.deviceId));
+    // A device that is a member of the group stays in the commit only when its leaf is replaced.
+    let remaining = held.filter(
+      (item) => !state.leaves.includes(item.deviceId) || replace.some((leaf) => leaf.leaf === item.deviceId && leaf.account === item.account),
+    );
     if (named && remaining.length === 0 && remove.length === 0) return success({ entry, result: { kind: "none", state } });
 
     // The welcome of a commit that adds a device of a chat carries the state of the chat, which is read in the turn of the group.

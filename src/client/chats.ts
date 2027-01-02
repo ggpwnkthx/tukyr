@@ -73,6 +73,22 @@
  * event needs the turn of the group. The admin stores the ratchet tree of
  * the welcome at the gateway when the commit is done.
  *
+ * The frame may name the leaf itself in its additions: the device of that
+ * leaf could not process a commit of the chat, and it comes again with a new
+ * key package and the same device identifier (CHT-34). The admin then commits
+ * a replacement that adds a key package of that device and removes the leaf,
+ * and the welcome of the commit brings the device back.
+ *
+ * ## A device that could not follow
+ *
+ * A device whose chat is stalled takes the welcome of a commit that added it
+ * again, and only a welcome for a later epoch than its state. The decision of
+ * the person about the chat, the messages that are stored and the timer of
+ * the conversation stay as they are, and no message request is announced. The
+ * state of the chat in the welcome is the state of an admin of the state that
+ * the device holds; a committer that is no admin of that state leaves the
+ * state of the device as it is.
+ *
  * ## The ratchet tree
  *
  * The welcome of a chat carries no ratchet tree. The committer stores the
@@ -599,6 +615,26 @@ export function openChats(
       return written.ok ? success(welcome.committer) : written;
     },
 
+    async rejoin(welcome: ChatWelcome): Promise<Outcome<void>> {
+      if (closed) return unknown(MESSAGES.closed);
+      const stored = await readChat(welcome.groupId);
+      if (!stored.ok) return stored;
+      const chat = stored.value;
+      if (chat === null) return failure("chat", MESSAGES.chat);
+      // The state of the welcome is the state of an admin of the state that the device holds. A committer that is no admin of that state
+      // leaves it as it is: the device could not read the states that came in between.
+      const applied = applyChatState(chat.state, welcome.committer, { ...welcome.state, accepted: chat.accepted });
+      // The person decided about the chat already. An account that left and a leaf that was a pending removal stay so while they are in the group.
+      const updated: StoredChat = {
+        state: applied.ok ? applied.value : chat.state,
+        left: chat.left.filter((account) => welcome.accounts.includes(account)),
+        gone: chat.gone.filter((leaf) => welcome.leaves.includes(leaf) && leaf !== identity.deviceId),
+        accepted: chat.accepted,
+      };
+      const written = await store.write(chatKey(welcome.groupId), JSON.stringify(updated));
+      return written.ok ? success(undefined) : written;
+    },
+
     async introduce(members: NewMember[]): Promise<Outcome<void>> {
       if (closed) return unknown(MESSAGES.closed);
       for (const member of members) {
@@ -636,14 +672,21 @@ export function openChats(
       return success(snapshot(groupId, sender, updated, state.accounts));
     },
 
-    async changed(groupId: string, committer: string, before: GroupState, after: GroupState): Promise<Outcome<ClientEvent | null>> {
+    async changed(
+      groupId: string,
+      committer: string,
+      before: GroupState,
+      after: GroupState,
+      replaced: string[],
+    ): Promise<Outcome<ClientEvent | null>> {
       const stored = await readChat(groupId);
       if (!stored.ok) return stored;
       const chat = stored.value;
       if (chat === null) return success(null);
-      // An account without a leaf left the chat, an account that the commit adds again is no account that left, and a leaf that is gone is no pending removal.
+      // An account without a leaf left the chat, an account that the commit adds again is no account that left, and a leaf that is gone or
+      // that the commit replaced is no pending removal.
       const left = chat.left.filter((account) => after.accounts.includes(account) && !gained(before, after, account));
-      const gone = chat.gone.filter((leaf) => after.leaves.includes(leaf));
+      const gone = chat.gone.filter((leaf) => after.leaves.includes(leaf) && !replaced.includes(leaf));
       let updated = chat;
       if (left.length !== chat.left.length || gone.length !== chat.gone.length) {
         updated = { ...chat, left, gone };
@@ -708,17 +751,23 @@ export function openChats(
             if (!written.ok) return written;
           }
           // An admin replaces the leaf of an account whose new device the frame names. The leaf of an account that left is not replaced: it goes with the next message of a member.
+          // A device whose chat is stalled commits nothing: it cannot follow the chat.
           const replace: Replacement[] = [];
           const devices: string[] = [];
-          if (updated.state.admins.includes(me)) {
+          if (updated.state.admins.includes(me) && !entry.stalled) {
             for (const leaf of leaves) {
               const account = ownerOf(state, leaf);
               if (account === null || updated.left.includes(account) || replace.some((item) => item.leaf === leaf)) continue;
+              // A device does not replace its own leaf.
+              if (leaf === identity.deviceId) continue;
               // The commit adds the devices that the frame names for the account, and no other device of the account.
               const named = additions.filter((item) => item.account === account && !state.leaves.includes(item.deviceId)).map((item) => item.deviceId);
-              if (named.length === 0) continue;
+              // The frame names the leaf itself: the device of the leaf comes again with a new key package.
+              const again = named.length === 0 && additions.some((item) => item.account === account && item.deviceId === leaf);
+              if (named.length === 0 && !again) continue;
               replace.push({ account, leaf });
               for (const deviceId of named) if (!devices.includes(deviceId)) devices.push(deviceId);
+              if (again) devices.push(leaf);
             }
           }
           const result: Replace | null =

@@ -27,6 +27,9 @@
  *   the outbox got a `conflict` and no newer commit came within 30 seconds.
  *   The gateway tells nobody that a group is broken, so the mark lets the
  *   caller start a new conversation. Every commit that is applied clears it.
+ *   A chat that is stalled is not broken: its device cannot follow it, and a
+ *   welcome for a later epoch brings it back. A commit that replaced the leaf
+ *   of the device sets the mark of a chat.
  *
  * The kind of an entry is `chat` for a chat. The accounts of such an entry
  * follow the accounts of its state, and the ratchet tree that the outbox made

@@ -29,6 +29,14 @@
  * one, and a group of the kind `chat` without the record of its chat gets no
  * frame.
  *
+ * The leaves to replace of a chat are removals as well: they are the members
+ * that reported a commit as invalid, which the record of the chat holds in
+ * `replace` (CHT-34). A leaf to replace is a member of the group, and its
+ * device comes again with a new key package, so the frame names the device of
+ * that leaf in its additions when the pool holds an available key package of
+ * it. An admin then commits one commit that adds the key package and removes
+ * the leaf, and the device joins again with the welcome of that commit.
+ *
  * The 30 days without a session that the specification counts as a pending
  * removal are not built. The gateway keeps no time of the last session of a
  * device: the time at which a session was accepted lives in the memory of the
@@ -76,14 +84,13 @@
  * ## The `commit_invalid` frame
  *
  * `commitInvalidHandler` gives the `FrameTable` its handler of the type
- * `commit_invalid`. The frame carries the key `group_id`. The handler marks
- * the group as broken with `markGroupBroken`, which checks the member of the
- * session and writes the flag in one step of the turn of the group: only a
- * member marks a group, and a commit that is accepted at the same moment
- * cannot write its record over the flag. A frame without a group identifier
- * gives `bad_request`, a group that does not exist gives `not_found`, and a
- * session that is not a member of the group gets `forbidden` and the group
- * stays as it was.
+ * `commit_invalid`. The frame carries the key `group_id`. The handler takes
+ * the turn of the group, reads its record and checks the member of the
+ * session in that one step: only a member marks a group, and a commit that is
+ * accepted at the same moment cannot write its record over the flag. A frame
+ * without a group identifier gives `bad_request`, a group that does not exist
+ * gives `not_found`, and a session that is not a member of the group gets
+ * `forbidden` and the group stays as it was.
  *
  * The specification names no frame for the answer to an accepted report. The
  * table of frames sends the frame of every success, so the answer is the
@@ -95,9 +102,50 @@
  * `publish` frame gets an `error` frame with the code `conflict`, and a
  * `create_group` frame for the same kind and accounts creates a new group. No
  * frame announces it, and a broken group gets no `group_sync` frame.
+ *
+ * ## The `commit_invalid` frame of a chat
+ *
+ * A device that cannot process a commit of a chat does not stop the chat
+ * (CHT-34). When the handler has the stores of the chats, the report of a
+ * member of a chat does not mark the group as broken: in the turn of the
+ * group, the leaf of the session joins `replace` in the record of the chat,
+ * and the sync names it in the removals of a `group_sync` frame until a
+ * commit removes it. The answer is the `commit_result` frame of the chat: its
+ * identifier and its epoch, without a code, because the chat is not broken. A
+ * session that is not a member of the chat gets `forbidden`, as in every
+ * other group.
+ *
+ * A leaf is recorded one time in the time of a report, which is one hour:
+ * a report of a leaf that the gateway recorded less than an hour ago is
+ * answered and does not make it a leaf to replace again. The record of the
+ * chat keeps an entry for each leaf in `reported`, with the time of its last
+ * report and the epoch of the group that it reported then, so the limit holds
+ * through a restart of the gateway, and a device that cannot process the
+ * commit that replaced its leaf does not cost the admins a second commit. An
+ * entry of a leaf that is to replace stays, whatever its age. A later report
+ * of a leaf that is known moves the epoch of its entry to the epoch of the
+ * group.
+ *
+ * A commit that no other leaf can follow breaks the chat as it breaks a group
+ * of another kind: when every leaf of the group but the leaf that made the
+ * last commit reported the epoch of the group as invalid, and those leaves
+ * belong to more than one account, the gateway marks the group as broken, so
+ * that the committer does not stay alone in an epoch that nobody else has.
+ * The answer is then the `commit_result` frame of a broken group, with the
+ * code `conflict`, and a later report of a broken chat gets that answer. A
+ * chat of two accounts is never broken this way: the report of its other
+ * account is the report of one device that cannot follow.
+ *
+ * A handler without the stores of the chats knows no chat: a report for a
+ * group of the kind `chat` gets `not_found` and changes nothing.
+ *
+ * The turn of the group is the turn of `markGroupBroken` of
+ * `src/groups/groups.ts`, which the handler does not call: it reads the kind
+ * of the group in the same step.
  */
 
 import type { ChatStore } from "../chats/chats.ts";
+import type { Clock } from "../clock.ts";
 import type { Handler, Router } from "../http/router.ts";
 import { logEvent } from "../logger.ts";
 import { failure, success, type Outcome } from "../result.ts";
@@ -107,13 +155,23 @@ import type { SessionRegistry } from "../session/registry.ts";
 import type { DeviceRecord, DeviceStore } from "../store/devices.ts";
 import type { RecordStore } from "../store/records.ts";
 import { groupSyncFrame, type SyncAddition } from "./events.ts";
-import { isGroupMember, markGroupBroken, type GroupRecord, type GroupStore } from "./groups.ts";
+import { isGroupMember, withGroupLock, type GroupRecord, type GroupStore } from "./groups.ts";
 import type { KeyPackage, KeyPackagePool } from "./keypackages.ts";
 
 /** The stores that the pending changes of a group are computed from. */
 export interface PendingStores {
   devices: DeviceStore;
   pool: KeyPackagePool;
+}
+
+/** The stores that a `commit_invalid` frame for a chat reads. */
+export interface ChatReportStores {
+  /** The store of the chats, which keeps the leaves to replace. */
+  chats: ChatStore;
+  /** The store of the devices, which tells the account of a leaf. */
+  devices: DeviceStore;
+  /** The clock of the gateway, which limits the reports of a leaf. */
+  clock: Clock;
 }
 
 /** The pending changes of a group: the members to add and the leaves to remove. */
@@ -169,6 +227,9 @@ const CLIENT = "client";
 
 /** The member of the session of a service: the word `service:`, a colon and the account of its token. */
 const SERVICE_MEMBER = "service:";
+
+/** The seconds in which the gateway records one report of a leaf. */
+const REPORT_SECONDS = 3600;
 
 /** The routes whose answers change the devices or the key packages, as `method path`. */
 const SYNCED_ROUTES: ReadonlySet<string> = new Set([
@@ -273,8 +334,8 @@ export function createGroupSync(parts: GroupSyncParts): GroupSync {
         }
         const record = found.value;
         if (record.broken) continue;
-        const left = await leftAccounts(record);
-        if (left === null) continue;
+        const chat = await chatChanges(record);
+        if (chat === null) continue;
         const wanted = await choose(record);
         if (wanted === null) continue;
 
@@ -283,33 +344,66 @@ export function createGroupSync(parts: GroupSyncParts): GroupSync {
           report(id, pending);
           continue;
         }
+        const again = await replacedAdditions(record, chat.replace, reads);
+        if (!again.ok) {
+          report(id, again);
+          continue;
+        }
         // An account that left a chat gets no addition and no frame, and the leaves of the accounts that left are removals (CHT-9).
-        const additions = [...wanted.added, ...pending.value.additions].filter((addition) => !left.has(addition.account));
-        const gone = await leftLeaves(record, left, reads);
+        const additions = [...wanted.added, ...pending.value.additions, ...again.value].filter((addition) => !chat.left.has(addition.account));
+        const gone = await leftLeaves(record, chat.left, reads);
         if (!gone.ok) {
           report(id, gone);
           continue;
         }
-        const removals = record.members.filter((member) => pending.value.removals.includes(member) || gone.value.has(member));
+        const removals = record.members.filter(
+          (member) => pending.value.removals.includes(member) || gone.value.has(member) || chat.replace.includes(member),
+        );
         // A frame that says nothing is not sent.
         if (additions.length === 0 && removals.length === 0) continue;
-        send(record, groupSyncFrame(record, additions, removals), wanted.sessions.filter((session) => !left.has(session.account)));
+        send(record, groupSyncFrame(record, additions, removals), wanted.sessions.filter((session) => !chat.left.has(session.account)));
       }
     } catch (error) {
       report(null, error);
     }
   }
 
-  /** The accounts that left a group, or `null` for a group that gets no frame. */
-  async function leftAccounts(record: GroupRecord): Promise<Set<string> | null> {
-    if (record.kind !== CHAT_KIND || parts.chats === undefined) return new Set();
+  /** What the record of a chat adds to the pending changes of its group, or `null` for a group that gets no frame. */
+  async function chatChanges(record: GroupRecord): Promise<{ left: Set<string>; replace: string[] } | null> {
+    // A group of another kind, and a sync without the store of the chats, has no account that left and no leaf to replace.
+    if (record.kind !== CHAT_KIND || parts.chats === undefined) return { left: new Set(), replace: [] };
     const chat = await parts.chats.read(record.id);
     if (!chat.ok) {
       // A group of the kind `chat` without the record of its chat is no chat, and the failure of the store ends the run of the group.
       if (!(chat.kind === "failure" && chat.reason === "not_found")) report(record.id, chat);
       return null;
     }
-    return new Set(chat.value.left);
+    return { left: new Set(chat.value.left), replace: chat.value.replace };
+  }
+
+  /**
+   * The additions of the leaves to replace of a chat: a device that reported a commit as invalid comes again with a new key package.
+   *
+   * A leaf is named when it is a member of the group, when its device is a client device of an account of the group and when the pool holds an
+   * available key package of that device.
+   */
+  async function replacedAdditions(record: GroupRecord, replace: string[], reads: PendingReads): Promise<Outcome<SyncAddition[]>> {
+    const additions: SyncAddition[] = [];
+    if (replace.length === 0) return success(additions);
+    for (const account of record.accounts) {
+      const devices = await devicesOf(parts, reads, account);
+      if (!devices.ok) return devices;
+      const leaves = devices.value
+        .filter((device) => device.kind === CLIENT && record.members.includes(device.deviceId) && replace.includes(device.deviceId))
+        .map((device) => device.deviceId);
+      if (leaves.length === 0) continue;
+      const available = await packagesOf(parts, reads, account);
+      if (!available.ok) return available;
+      for (const leaf of leaves) {
+        if (available.value.some((item) => item.deviceId === leaf)) additions.push({ account, device_id: leaf });
+      }
+    }
+    return success(additions);
   }
 
   /** The leaves of the members of a group that belong to the accounts that left it. */
@@ -351,10 +445,10 @@ export function createGroupSync(parts: GroupSyncParts): GroupSync {
 /**
  * Gives the `FrameTable` its handler of the type `commit_invalid`.
  *
- * The handler reads the `group_id` of the frame and marks that group as
- * broken, if the member of the session is a member of the group. The marking
- * takes the turn of the group, so that a commit which is accepted at the same
- * moment cannot write its record over the flag.
+ * The handler reads the `group_id` of the frame, takes the turn of that group
+ * and marks it as broken, if the member of the session is a member of the
+ * group. A commit which is accepted at the same moment cannot write its
+ * record over the flag.
  *
  * A frame whose `group_id` is not a text that is not empty gives
  * `failure("bad_request", ...)`, a group that does not exist gives the failure
@@ -363,18 +457,100 @@ export function createGroupSync(parts: GroupSyncParts): GroupSync {
  * group.")` while the group stays as it was. The answer to an accepted report
  * is the `commit_result` frame of the broken group: its identifier, its epoch
  * and the code `conflict`.
+ *
+ * With `chats`, a report for a chat keeps the chat: the leaf of the session
+ * becomes a leaf to replace in the record of the chat, and the answer is the
+ * `commit_result` frame of the chat without a code. The answer of a chat that
+ * no other leaf can follow is the frame of a broken group. Without `chats` a
+ * report for a chat gives `not_found`.
  */
-export function commitInvalidHandler(groups: GroupStore): FrameHandler {
-  return async (session: Session, frame: object): Promise<Outcome<object>> => {
+export function commitInvalidHandler(groups: GroupStore, chats?: ChatReportStores): FrameHandler {
+  return (session: Session, frame: object): Promise<Outcome<object>> => {
     const fields = isRecord(frame) ? frame : {};
     const groupId = fields.group_id;
     if (typeof groupId !== "string" || groupId === "") {
-      return failure("bad_request", "The commit_invalid frame has no group identifier.");
+      return Promise.resolve(failure("bad_request", "The commit_invalid frame has no group identifier."));
     }
-    const marked = await markGroupBroken(groups, groupId, session);
-    if (!marked.ok) return marked;
-    return success({ type: "commit_result", group_id: marked.value.id, epoch: marked.value.epoch, code: "conflict" });
+    return withGroupLock(groupId, async () => {
+      const found = await groups.read(groupId);
+      if (!found.ok) return found;
+      const record = found.value;
+      if (!isGroupMember(record, session)) return failure("forbidden", "The member of the session is not a member of the group.");
+      if (record.kind !== CHAT_KIND) {
+        if (record.broken) return success(brokenAnswer(record));
+        const marked = await groups.save({ ...record, broken: true });
+        return marked.ok ? success(brokenAnswer(record)) : marked;
+      }
+      if (chats === undefined) return failure("not_found", "There is no chat of this identifier.");
+      return reportChat(groups, chats, record, session);
+    });
   };
+}
+
+/** The answer to the report of a member of a group that is broken. */
+function brokenAnswer(record: GroupRecord): object {
+  return { type: "commit_result", group_id: record.id, epoch: record.epoch, code: "conflict" };
+}
+
+/**
+ * Records the report of a member of a chat: the leaf of the session becomes a
+ * leaf to replace, and the chat stays as it is.
+ *
+ * The caller holds the turn of the group and gives the record of the group
+ * that it read in that turn, so that the record of the chat is the record that
+ * the commit before it wrote, and a report that arrives while a commit removes
+ * the leaf is recorded after that commit.
+ */
+async function reportChat(groups: GroupStore, stores: ChatReportStores, record: GroupRecord, session: Session): Promise<Outcome<object>> {
+  if (record.broken) return success(brokenAnswer(record));
+  const chat = await stores.chats.read(record.id);
+  if (!chat.ok) return chat;
+
+  const leaf = session.member;
+  const now = stores.clock.now();
+  // The entry of a leaf that is to replace stays, and so does a report that is younger than the time of the limit.
+  const reported = chat.value.reported.filter((entry) => chat.value.replace.includes(entry.leaf) || now - entry.at < REPORT_SECONDS);
+  const known = reported.find((entry) => entry.leaf === leaf);
+  // A leaf that is known is no leaf to replace a second time, and a leaf that is not known becomes one. The entry of the leaf names the epoch of the group that it reports.
+  const entries =
+    known === undefined
+      ? [...reported, { leaf, at: now, epoch: record.epoch }]
+      : reported.map((entry) => (entry.leaf === leaf ? { ...entry, epoch: record.epoch } : entry));
+  const replace = known === undefined ? [...chat.value.replace, leaf] : chat.value.replace;
+  const next = { ...chat.value, replace, reported: entries };
+
+  // The leaves that reported the epoch of the group must not be the leaves of one account alone, or the report of the other account of a chat of two accounts would break the chat.
+  const reporters = record.members.filter(
+    (member) => member !== chat.value.lastCommit && entries.some((entry) => entry.leaf === member && entry.epoch === record.epoch),
+  );
+  const accounts = reporters.length === record.members.length - 1 ? await accountsOfLeaves(stores.devices, record, reporters) : null;
+  if (accounts !== null && !accounts.ok) return accounts;
+  if (accounts !== null && accounts.value.size > 1) {
+    const saved = await stores.chats.save(next);
+    if (!saved.ok) return saved;
+    const broken = await groups.save({ ...record, broken: true });
+    if (!broken.ok) return broken;
+    return success(brokenAnswer(record));
+  }
+
+  if (known === undefined || known.epoch !== record.epoch) {
+    const saved = await stores.chats.save(next);
+    if (!saved.ok) return saved;
+  }
+  return success({ type: "commit_result", group_id: record.id, epoch: record.epoch });
+}
+
+/** The accounts of the leaves of `leaves`, which are members of the group. */
+async function accountsOfLeaves(devices: DeviceStore, record: GroupRecord, leaves: string[]): Promise<Outcome<Set<string>>> {
+  const accounts = new Set<string>();
+  for (const account of record.accounts) {
+    const listed = await devices.list(account);
+    if (!listed.ok) return listed;
+    for (const device of listed.value) {
+      if (device.kind === CLIENT && leaves.includes(device.deviceId)) accounts.add(account);
+    }
+  }
+  return success(accounts);
 }
 
 /**
@@ -498,9 +674,8 @@ function isAcceptedCommit(answer: object): boolean {
  * it, or `null` if the proposals are not a list of proposals with a kind and a
  * leaf that are texts.
  *
- * The proposals are applied in their order, as `acceptCommit` applies them: a
- * leaf that a later proposal removes is no leaf that the commit adds, and a
- * leaf that a later proposal adds is no leaf that it removes.
+ * Every remove proposal is applied before every add proposal, as `acceptCommit` applies them: a leaf that a commit removes and adds again
+ * is a leaf of the group before and after the commit, and is in neither list.
  */
 function changedLeaves(proposals: unknown): ChangedLeaves | null {
   if (!Array.isArray(proposals)) return null;
@@ -508,15 +683,10 @@ function changedLeaves(proposals: unknown): ChangedLeaves | null {
   const removed = new Set<string>();
   for (const entry of proposals) {
     if (!isRecord(entry) || typeof entry.kind !== "string" || typeof entry.leaf !== "string") return null;
-    if (entry.kind === "add") {
-      added.add(entry.leaf);
-      removed.delete(entry.leaf);
-    } else if (entry.kind === "remove") {
-      removed.add(entry.leaf);
-      added.delete(entry.leaf);
-    }
+    if (entry.kind === "add") added.add(entry.leaf);
+    else if (entry.kind === "remove") removed.add(entry.leaf);
   }
-  return { added: [...added], removed: [...removed] };
+  return { added: [...added].filter((leaf) => !removed.has(leaf)), removed: [...removed].filter((leaf) => !added.has(leaf)) };
 }
 
 /**

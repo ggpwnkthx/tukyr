@@ -124,6 +124,11 @@
  * when the record cannot be written: a commit is accepted as a whole or it
  * leaves the group and the pool as they were.
  *
+ * Every remove proposal is applied before every add proposal, in the order
+ * of the protocol (section 12.4 of RFC 9420) and of the group engine of the
+ * client library: a leaf that a commit removes and adds again is a member of
+ * the new epoch, with a new key package.
+ *
  * A `CommitProposal` names neither the account nor the taker of its key
  * package, so `acceptCommit` looks for the key package in the taken lists of
  * the members of the group, over the accounts of the group and, for a service
@@ -200,8 +205,18 @@
  * removes a leaf without a device record removes the account that the
  * proposal names as well, unless the same commit adds that account.
  *
+ * A commit that removes a leaf and adds it again replaces the leaf of a
+ * device that reported a commit as invalid (CHT-34): the new leaf has the
+ * device identifier of the old one, and a welcome for the device. The gateway
+ * accepts such a commit only while the leaf is a leaf to replace, so that the
+ * admins of a chat replace a leaf one time, whatever the number of the admins
+ * that read the same `group_sync` frame. A commit that removes a leaf takes
+ * it out of the leaves to replace.
+ *
  * Every check runs before the first write. The record of the chat is written
- * before the record of the group, in the turn of the group, with the new
+ * before the record of the group, in the turn of the group, with the leaf of
+ * the session as the leaf that made the last commit, without the leaves that
+ * the commit removes and with the new
  * epoch and its committer in `epochs` if an add proposal carries a welcome. If
  * the record of the group is not written, the record of the chat is written
  * back as it was, and a stop between the two writes leaves the record of the
@@ -401,8 +416,10 @@ async function checkProposals(
  *
  * An add proposal sets the state of its key package to `used` in the pool and
  * appends its leaf to the members, a remove proposal takes its leaf out of
- * the members, and an update proposal changes nothing in the record. The
- * proposals are applied in their order. The record of the group is written
+ * the members, and an update proposal changes nothing in the record. Every
+ * remove proposal is applied before every add proposal, as the protocol
+ * applies them: a leaf that a commit removes and adds again is a member of
+ * the new epoch. The record of the group is written
  * after the key packages, and the function gives the record that it wrote.
  *
  * A commit is accepted as a whole: when a key package is not in the taken
@@ -431,20 +448,21 @@ export async function acceptCommit(
 
   let members = [...record.members];
   const marked: KeyPackage[] = [];
+  // The protocol applies the removals of a commit before its additions: a leaf that a commit removes and adds again is a member of the new epoch.
   for (const proposal of proposals) {
-    if (proposal.kind === "add") {
-      const item = await serialized(markings, proposal.keyPackage ?? "", () => markUsed(pool, record, proposal.keyPackage));
-      if (!item.ok) {
-        await restore(pool, marked);
-        return item;
-      }
-      marked.push(item.value);
-      // A leaf enters the members one time: a commit that names a leaf that
-      // is a member already keeps the list of the members as it is.
-      if (!members.includes(proposal.leaf)) members.push(proposal.leaf);
-    } else if (proposal.kind === "remove") {
-      members = members.filter((member) => member !== proposal.leaf);
+    if (proposal.kind === "remove") members = members.filter((member) => member !== proposal.leaf);
+  }
+  for (const proposal of proposals) {
+    if (proposal.kind !== "add") continue;
+    const item = await serialized(markings, proposal.keyPackage ?? "", () => markUsed(pool, record, proposal.keyPackage));
+    if (!item.ok) {
+      await restore(pool, marked);
+      return item;
     }
+    marked.push(item.value);
+    // A leaf enters the members one time: a commit that names a leaf that
+    // is a member already keeps the list of the members as it is.
+    if (!members.includes(proposal.leaf)) members.push(proposal.leaf);
   }
 
   const next: GroupRecord = { ...record, epoch: record.epoch + 1, members };
@@ -574,6 +592,13 @@ async function checkChat(
   if (!found.ok) return found;
   const chat = found.value;
 
+  // A commit that removes a leaf and adds it again replaces the leaf: the gateway accepts that only while the leaf is a leaf to replace.
+  const addedLeaves = new Set(commit.proposals.filter((proposal) => proposal.kind === "add").map((proposal) => proposal.leaf));
+  const removedLeaves = commit.proposals.filter((proposal) => proposal.kind === "remove").map((proposal) => proposal.leaf);
+  if (removedLeaves.some((leaf) => addedLeaves.has(leaf) && !chat.replace.includes(leaf))) {
+    return failure("forbidden", "The leaf is not a leaf to replace.");
+  }
+
   // The lists of the key packages that this commit reads, for the accounts of the proposals and for their checks.
   const lists = new Map<string, KeyPackage[]>();
   const added: string[] = [];
@@ -624,7 +649,13 @@ async function checkChat(
 
   const epoch = record.epoch + 1;
   const welcomed = checked.value.some((proposal) => proposal.kind === "add" && proposal.welcome !== undefined);
-  const stored: ChatRecord = welcomed ? { ...next.value, epochs: [...next.value.epochs, { epoch, committer: session.account }] } : next.value;
+  // The leaves that the commit removes are no leaves to replace, and the leaf of the session made the commit.
+  const stored: ChatRecord = {
+    ...next.value,
+    replace: next.value.replace.filter((leaf) => !removedLeaves.includes(leaf)),
+    lastCommit: session.member,
+    epochs: welcomed ? [...next.value.epochs, { epoch, committer: session.account }] : next.value.epochs,
+  };
 
   // The pending events of the commit go to the members that the group had before the commit, and the pending event of a welcome to its new member: both are found among the accounts of the group before and after the commit.
   const accounts = [...record.accounts, ...added.filter((account) => !record.accounts.includes(account))];

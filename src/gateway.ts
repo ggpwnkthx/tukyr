@@ -100,7 +100,9 @@
  * 7. A commit that added or removed a member sends the pending changes of its
  *    group, which name the new member, after its events. An accepted
  *    `chat_leave` frame sends the pending changes of the groups as well: the
- *    leaves of the account that left are removals of its chat.
+ *    leaves of the account that left are removals of its chat. An accepted
+ *    `commit_invalid` frame sends them too: the leaf of a member of a chat
+ *    that reports a commit is a removal of its chat.
  *
  * The frames of one session are handled one after the other, in the order in
  * which they arrived.
@@ -989,7 +991,9 @@ function registerRoutes(router: Router, parts: RouteParts): void {
  * the record store, so that the pending events of the commit and of its
  * welcomes are written. The handler of a `commit_invalid` frame marks the
  * group of the frame as broken, if the member of the session is a member of
- * the group. `sync` sends the pending changes of the groups, which
+ * the group, and keeps a chat whose member reports a commit: the leaf of the
+ * member becomes a leaf to replace. `sync` sends the pending changes of the
+ * groups after an accepted report, which
  * `syncingRouter` wires to the routes that change the devices and the key
  * packages.
  */
@@ -1008,7 +1012,7 @@ function createSessionFrames(
     grants: stores.grants,
     devices: stores.devices,
   }));
-  table.set("commit_invalid", commitInvalidHandler(stores.groups));
+  table.set("commit_invalid", commitInvalidHandler(stores.groups, { chats: stores.chats, devices: stores.devices, clock }));
   table.set("chat_roles", chatRolesHandler(stores.chats));
   table.set("chat_leave", chatLeaveHandler(stores.chats, stores.groups, stores.records, config.maxApplicationMessageChars));
   table.set("publish", publishFrameHandler(publishStores, publisher));
@@ -1143,6 +1147,8 @@ function createSessionHost(parts: SessionParts): SessionHost {
     // for the group as it was before the commit.
     if (type === "publish" || type === "commit") await deliverTouched();
     if (type === "commit") await sync.afterCommit(frame.value.fields, answer.value);
+    // A leaf to replace of a chat is a pending change of its group: the admins of the chat learn it at once.
+    if (type === "commit_invalid" && isCommitResult(answer.value)) await sync.sendPending();
     // An account that left a chat is no account of the group of the chat: the members learn of the leaves that they must remove.
     if (type === "chat_leave" && isChatUpdated(answer.value)) await sync.sendPending();
   }
@@ -1473,6 +1479,11 @@ async function importDataKey(value: string): Promise<Outcome<CryptoKey>> {
 /** Tells whether the answer of a frame is the `chat_updated` frame of a chat whose accounts changed. */
 function isChatUpdated(answer: object): boolean {
   return isRecord(answer) && answer.type === "chat_updated";
+}
+
+/** Tells whether the answer of a frame is a `commit_result` frame. */
+function isCommitResult(answer: object): boolean {
+  return isRecord(answer) && answer.type === "commit_result";
 }
 
 /** The reason of an outcome that is not a success, for a log line. */
