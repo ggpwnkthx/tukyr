@@ -342,7 +342,7 @@ test("CHT-16: the limit is 262144 bytes", async () => {
   });
 });
 
-test("CHT-17 CHT-37: only the committer stores the current tree", async () => {
+test("CHT-37 CHT-17: only the committer stores the current tree", async () => {
   const h = await start();
   const a1 = await h.member("a1");
   const a2 = await h.member("a2");

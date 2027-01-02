@@ -521,8 +521,9 @@ Expected: `9 pass`, `0 fail`; exit code 0.
 - Size: medium
 - Depends on: M6-S1-T11
 - Implements: CHT-34, CHT-35, CHT-36, CHT-37
+- Secondary: CHT-17
 - Read: docs/specs/chats/group-chats.md section 4.3 "Two checks of each rule"
-- Files: change `src/groups/sync.ts`; change `src/gateway.ts`; change `src/client/inbox.ts`; change `src/client/chats.ts`; create `tests/chat-recovery.test.ts`
+- Files: change `src/groups/sync.ts`; change `src/gateway.ts`; change `src/client/inbox.ts`; change `src/client/chats.ts`; create `tests/chat-recovery.test.ts`; change `tests/chat-tree.test.ts`
 - Gives: none
 - Uses: none
 
@@ -541,7 +542,7 @@ Expected: `9 pass`, `0 fail`; exit code 0.
 | --- | --- | --- |
 | `CHT-34: a report of one device does not stop a chat` | `tests/chat-recovery.test.ts` | After the frame of `a2`, `a1` and `a3` exchange `2` messages. |
 | `CHT-35 CHT-36: a stalled device joins again` | same | `a2` receives the message after the commit of the admin, and its request is not asked again. |
-| `CHT-17 CHT-37: only the committer stores the current tree` | `tests/chat-tree.test.ts` | The commit without a proposal of a member gives `forbidden`. |
+| `CHT-37 CHT-17: only the committer stores the current tree` | `tests/chat-tree.test.ts` | The commit without a proposal of a member gives `forbidden`. |
 
 **Acceptance**
 
