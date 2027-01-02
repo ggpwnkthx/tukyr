@@ -133,18 +133,18 @@
  *
  * ## The stop
  *
- * `stop` ends the periodic work, calls `stopGateway` with the server and
- * with the registry that `trackOpenSessions` wrapped, closes the sessions
- * that were still waiting for their first frame, and waits for the runs of
- * the periodic work that are under way and for the server to end. It waits
- * no longer than `FORCE_STOP_SECONDS` in all, and then closes the
- * connections that are still open.
- *
- * The server accepts no new connection from the moment the stop begins, and
- * its `stop` resolves when the requests that are in flight are finished,
- * without waiting for the WebSocket connections: the promise of the runtime
- * waits for every connection, and `stopGateway` closes the open sessions
- * after the `stop` of the server.
+ * `stop` ends the periodic work and takes no new frame of a session. The
+ * server accepts no new connection from the moment the stop begins, and its
+ * `stop` resolves when the requests that are in flight are finished, without
+ * waiting for the WebSocket connections: the promise of the runtime waits for
+ * every connection. The stop then waits for the frames that are under way and
+ * for their deliveries, calls `stopGateway` with the server and with the
+ * registry that `trackOpenSessions` wrapped, which closes the open sessions
+ * with code 1012, closes the sessions that were still waiting for their first
+ * frame, and waits for the runs of the periodic work that are under way and
+ * for the server to end. It waits no longer than `FORCE_STOP_SECONDS` in
+ * all, and then closes the connections that are still open: a frame that
+ * never ends holds the stop until that deadline and no longer (GTW-85).
  */
 
 import { join } from "node:path";
@@ -166,6 +166,7 @@ import { httpsOrigin, loadConfig, type Config, type ExchangeIssuer } from "./con
 import { commitHandler } from "./groups/commits.ts";
 import { openConfirmationLog, openEventLog, type ConfirmationLog, type EventLog } from "./groups/events.ts";
 import { createGroup, openGroupStore, type GroupStore } from "./groups/groups.ts";
+import { applyCommitJournals } from "./groups/journal.ts";
 import { keyPackageRoutes, openKeyPackagePool, serviceKeyPackages, type KeyPackagePool } from "./groups/keypackages.ts";
 import { droppingMessageCopies } from "./groups/messages.ts";
 import { commitInvalidHandler, createGroupSync, syncingDevices, syncingRouter, type GroupSync } from "./groups/sync.ts";
@@ -248,6 +249,11 @@ export interface GatewayOptions {
    * and a test shortens it. The clock still gives seconds.
    */
   secondMilliseconds?: number;
+  /**
+   * A function that each frame of a session passes before the gateway handles it, with the type of the frame. A test holds a frame
+   * with it, so that the stop of the gateway begins while the frame is under way (GTW-85). The frame is handled when the function answers.
+   */
+  frameGate?: (type: string) => Promise<void>;
 }
 
 /** The running gateway. */
@@ -394,6 +400,7 @@ interface SessionParts {
   stores: Stores;
   deliveryLimits: DeliveryLimits;
   sync: GroupSync;
+  frameGate: ((type: string) => Promise<void>) | undefined;
 }
 
 /** The live sessions of the gateway: what the server does with a socket. */
@@ -405,6 +412,10 @@ interface SessionHost {
   deliverOpen(): Promise<void>;
   /** Sends the pending events of the open sessions whose member got a pending event since the last call. */
   deliverTouched(): Promise<void>;
+  /** Takes no new frame of a session from now on. */
+  hold(): void;
+  /** Waits for the frames that are under way and for their deliveries until the deadline. */
+  settle(deadline: number): Promise<void>;
   /** Closes every session whose socket is attached. */
   closeRemaining(code: number): void;
 }
@@ -457,10 +468,15 @@ interface Deadline {
  * The result is a failure whose message names each setting that is missing or
  * not valid when `loadConfig` refuses the environment or when the
  * configuration asks for Web Push without its settings, or a failure that
- * names the step that could not open a store or listen. A token issuer whose
- * metadata cannot be read is no failure of the start: the gateway listens,
- * `/readyz` answers 503, and the periodic work reads the keys again until it
- * can (GTW-11).
+ * names the step that could not open a store, finish a commit or listen. A
+ * token issuer whose metadata cannot be read is no failure of the start: the
+ * gateway listens, `/readyz` answers 503, and the periodic work reads the keys
+ * again until it can (GTW-11).
+ *
+ * Every commit that a stop of the process left unfinished is finished as soon
+ * as the stores are open, before the first route, session, delivery or
+ * periodic work: no part of the gateway sees a group whose commit is not
+ * complete (GRP-36).
  */
 export async function startGateway(
   env: Record<string, string | undefined>,
@@ -494,6 +510,10 @@ export async function startGateway(
   const opened = await openStores(config, dataKey.value, clock);
   if (!opened.ok) return opened;
   const stores = opened.value;
+
+  // The journals of the commits that a stop left, before anything reads or writes a group.
+  const finished = await applyCommitJournals({ records: stores.records, groups: stores.groups, pool: stores.pool, chats: stores.chats });
+  if (!finished.ok) return finished;
 
   const registry = trackOpenSessions(createSessionRegistry());
   const revocations = guardedRevocations(stores.revocations, registry);
@@ -565,7 +585,17 @@ export async function startGateway(
   };
 
   const table = createSessionFrames(config, clock, stores, publishStores, publisher, sync);
-  const sessions = createSessionHost({ config, clock, secondMilliseconds, registry, table, stores, deliveryLimits, sync });
+  const sessions = createSessionHost({
+    config,
+    clock,
+    secondMilliseconds,
+    registry,
+    table,
+    stores,
+    deliveryLimits,
+    sync,
+    frameGate: options.frameGate,
+  });
 
   // The routes. The router that the server calls builds the request that
   // the modules see with the public origin.
@@ -649,6 +679,15 @@ export async function startGateway(
       const deadline = Date.now() + FORCE_STOP_SECONDS * 1000;
       periodic.stop();
       cancelWaits();
+      // The server takes no new connection and no new request, and the sessions take no new frame. The frames that are under way are
+      // finished with their deliveries before the sessions are closed (GTW-85).
+      sessions.hold();
+      try {
+        await server.stop();
+      } catch {
+        logEvent("error", "gateway_stop_failed", { reason: "The server of the gateway cannot be stopped." });
+      }
+      await sessions.settle(deadline);
       const outcome = await stopGateway(server, registry);
       if (!outcome.ok) logEvent("error", "gateway_stop_failed", { reason: reasonOf(outcome) });
       sessions.closeRemaining(CLOSE_RESTART);
@@ -1039,12 +1078,26 @@ function createSessionFrames(
  * read and the timers of a session.
  */
 function createSessionHost(parts: SessionParts): SessionHost {
-  const { config, clock, secondMilliseconds, registry, table, stores, deliveryLimits, sync } = parts;
+  const { config, clock, secondMilliseconds, registry, table, stores, deliveryLimits, sync, frameGate } = parts;
   const limits = sessionLimitsOf(config);
   const live = new Map<Session, LiveSession>();
   const openSessions = new Set<Session>();
   const chains = new Map<Session, Promise<void>>();
   const deliveries = new Map<Session, Promise<void>>();
+  /** The frames that are under way and the deliveries that are under way, whatever became of their sessions. */
+  const underWay = new Set<Promise<void>>();
+  /** Whether the stop of the gateway began: no new frame is taken. */
+  let holding = false;
+
+  /** Follows a run of a session, so that the stop of the gateway can wait for it. */
+  function track(run: Promise<void>): Promise<void> {
+    underWay.add(run);
+    const done = (): void => {
+      underWay.delete(run);
+    };
+    void run.then(done, done);
+    return run;
+  }
 
   /** Forgets a session: its heartbeat, its timers and its place in the registry. */
   function forget(session: Session): void {
@@ -1070,23 +1123,25 @@ function createSessionHost(parts: SessionParts): SessionHost {
   /** Sends the pending events of the member of a session on that session, one delivery of a session at a time. */
   function deliver(session: Session): Promise<void> {
     const previous = deliveries.get(session) ?? Promise.resolve();
-    const next = previous
-      .then(async () => {
-        if (session.state !== "open") return;
-        // The time of the call is given, so that an event is sent again only when its receipt is late.
-        const outcome = await deliverPendingEvents(
-          stores.records,
-          stores.confirmations,
-          session,
-          config.maxEventsInFlight,
-          clock.now(),
-          deliveryLimits,
-        );
-        if (!outcome.ok) logEvent("error", "delivery_failed", { reason: reasonOf(outcome) });
-      })
-      .catch((error: unknown) => {
-        logEvent("error", "delivery_failed", { reason: error instanceof Error ? error.message : String(error) });
-      });
+    const next = track(
+      previous
+        .then(async () => {
+          if (session.state !== "open") return;
+          // The time of the call is given, so that an event is sent again only when its receipt is late.
+          const outcome = await deliverPendingEvents(
+            stores.records,
+            stores.confirmations,
+            session,
+            config.maxEventsInFlight,
+            clock.now(),
+            deliveryLimits,
+          );
+          if (!outcome.ok) logEvent("error", "delivery_failed", { reason: reasonOf(outcome) });
+        })
+        .catch((error: unknown) => {
+          logEvent("error", "delivery_failed", { reason: error instanceof Error ? error.message : String(error) });
+        }),
+    );
     deliveries.set(session, next);
     return next;
   }
@@ -1125,6 +1180,7 @@ function createSessionHost(parts: SessionParts): SessionHost {
     if (session.state !== "open") return;
 
     const type = frame.value.type;
+    if (frameGate !== undefined) await frameGate(type);
     if (type === "authenticate") {
       const record = live.get(session);
       if (record === undefined) return;
@@ -1173,13 +1229,29 @@ function createSessionHost(parts: SessionParts): SessionHost {
   /** Handles the messages of a session one after the other, in the order in which they arrived. */
   function enqueue(session: Session, message: string | Uint8Array): void {
     const previous = chains.get(session) ?? Promise.resolve();
-    const next = previous
-      .then(() => handleFrame(session, message))
-      .catch((error: unknown) => {
-        logEvent("error", "session_frame_failed", { reason: error instanceof Error ? error.message : String(error) });
-        end(session, CLOSE_INTERNAL);
-      });
+    const next = track(
+      previous
+        .then(() => handleFrame(session, message))
+        .catch((error: unknown) => {
+          logEvent("error", "session_frame_failed", { reason: error instanceof Error ? error.message : String(error) });
+          end(session, CLOSE_INTERNAL);
+        }),
+    );
     chains.set(session, next);
+  }
+
+  /** Waits for the frames that are under way and for their deliveries, and no longer than until the deadline. */
+  async function settle(deadline: number): Promise<void> {
+    const remaining = deadline - Date.now();
+    if (underWay.size === 0 || remaining <= 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.allSettled([...underWay]),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, remaining);
+      }),
+    ]);
+    if (timer !== undefined) clearTimeout(timer);
   }
 
   async function deliverOpen(): Promise<void> {
@@ -1209,6 +1281,8 @@ function createSessionHost(parts: SessionParts): SessionHost {
     },
 
     message(ws: Bun.ServerWebSocket<Session>, message: string | Buffer): void {
+      // A frame that arrives after the stop began is not handled: the session is closed with the others.
+      if (holding) return;
       enqueue(ws.data, message);
     },
 
@@ -1218,6 +1292,12 @@ function createSessionHost(parts: SessionParts): SessionHost {
 
     deliverOpen,
     deliverTouched,
+
+    hold(): void {
+      holding = true;
+    },
+
+    settle,
 
     closeRemaining(code: number): void {
       // A session that waits for its first frame is no open session: it ends with the open sessions.

@@ -86,7 +86,10 @@
  * a group take their turn, so that a commit that ends an epoch gets its number
  * after every message of that epoch that the gateway accepted, and so that a
  * commit cannot write its record over the flag of a group that was marked
- * broken while the commit ran.
+ * broken while the commit ran. The turn of a group is also the place where a
+ * commit that could not be written to its end is finished: `guardGroupTurns`
+ * sets the function that runs before each operation of a group, and the
+ * journal of the commits (`src/groups/journal.ts`) sets it.
  */
 
 import type { ChatRecord, ChatStore } from "../chats/chats.ts";
@@ -146,6 +149,12 @@ const creations = new Map<string, Promise<void>>();
  * the group. An entry exists while an operation of that group runs.
  */
 const operations = new Map<string, Promise<void>>();
+
+/**
+ * The function that each turn of a group runs before its operation, or `null`
+ * while no store set one.
+ */
+let guard: ((id: string) => Promise<Outcome<void>>) | null = null;
 
 /**
  * Opens the store of the groups over a record store.
@@ -238,19 +247,39 @@ export function createGroup(
 }
 
 /**
+ * Sets the function that each turn of a group runs before its operation.
+ *
+ * The function is given the identifier of the group. A turn whose function
+ * fails does not run its operation and gives the failure of the function: the
+ * operation changes nothing and trusts nothing. The journal of the commits
+ * (`src/groups/journal.ts`) sets the function that finishes a commit whose
+ * writes could not be completed, so that no operation of a group runs between
+ * such a commit and its end.
+ */
+export function guardGroupTurns(check: (id: string) => Promise<Outcome<void>>): void {
+  guard = check;
+}
+
+/**
  * Runs an operation of one group, one operation of a group at a time.
  *
  * The entry of a group stays in the map while an operation of that group
  * runs, and a later operation waits for the operation before it. An operation
  * that ends with a failure does not keep the operations behind it from
- * running.
+ * running. The function that `guardGroupTurns` set runs first in each turn.
  *
  * The caller holds the turn of a group while it reads the record of the group
  * and writes it, or writes an event of it. It must not call this function
  * again for the same group before its operation is done.
  */
 export function withGroupLock<T>(id: string, run: () => Promise<Outcome<T>>): Promise<Outcome<T>> {
-  return serialized(operations, id, run);
+  return serialized(operations, id, async () => {
+    if (guard !== null) {
+      const ready = await guard(id);
+      if (!ready.ok) return ready;
+    }
+    return run();
+  });
 }
 
 /**
@@ -487,6 +516,11 @@ function parseGroup(value: string): GroupRecord | null {
   } catch {
     return null;
   }
+  return groupRecordOf(parsed);
+}
+
+/** The group record of a value that was read from a record, or `null` if the value is not a group record. */
+export function groupRecordOf(parsed: unknown): GroupRecord | null {
   if (!isRecord(parsed)) return null;
   const { id, kind, accounts, service, epoch, members, broken } = parsed;
   if (typeof id !== "string" || typeof kind !== "string") return null;
@@ -498,7 +532,7 @@ function parseGroup(value: string): GroupRecord | null {
 }
 
 /** Tells whether a record can be stored: its names are valid, its kind is known and its epoch is a whole number. */
-function isGroupRecord(record: GroupRecord): boolean {
+export function isGroupRecord(record: GroupRecord): boolean {
   return (
     isName(record.id) &&
     KINDS.has(record.kind) &&

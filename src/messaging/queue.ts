@@ -29,7 +29,11 @@
  * `addPendingGroupEvent` writes such an event. Without a `member` it writes
  * one event for each member of the record, which is what a commit does, and
  * with a `member` it writes one event for that member only, which is what a
- * welcome does for the new member.
+ * welcome does for the new member. `addPendingGroupEventOf` writes the event
+ * of one member whose account is known, and `memberAccounts` gives the
+ * account of each of the given members: the journal of a commit
+ * (`src/groups/journal.ts`) reads the accounts before it writes anything and
+ * writes the event of each member afterwards.
  *
  * `PendingEvent` keeps its shape for a commit and a welcome, so that a reader
  * of the queue reads the fields of every pending event in the same way: a
@@ -213,12 +217,33 @@ export async function addPendingGroupEvent(
 
   let written = 0;
   for (const [name, account] of accounts.value) {
-    const pending = { account, deviceId: name, groupId: event.groupId, number: event.number, kind: event.kind };
-    const outcome = await records.write(RECORD_KIND, eventKey(pending.account, pending.deviceId, pending.groupId, pending.number), JSON.stringify(pending));
+    const outcome = await addPendingGroupEventOf(records, account, name, event);
     if (!outcome.ok) return outcome;
     written += 1;
   }
   return success(written);
+}
+
+/**
+ * Writes the pending event of a commit or of a welcome for one member and
+ * gives the number of written events, which is 1.
+ *
+ * The `account` and the `member` are those of the member that gets the event.
+ * An event of a group and a number that is in the queue of the member is
+ * replaced by the call, as `addPendingGroupEvent` replaces it.
+ */
+export async function addPendingGroupEventOf(
+  records: RecordStore,
+  account: string,
+  member: string,
+  event: GroupEventToQueue,
+): Promise<Outcome<number>> {
+  if (!isName(account) || !isName(member) || !isName(event.groupId) || !isNumber(event.number) || !GROUP_EVENT_KINDS.has(event.kind)) {
+    return invalidGroupEvent();
+  }
+  const pending = { account, deviceId: member, groupId: event.groupId, number: event.number, kind: event.kind };
+  const outcome = await records.write(RECORD_KIND, eventKey(pending.account, pending.deviceId, pending.groupId, pending.number), JSON.stringify(pending));
+  return outcome.ok ? success(1) : outcome;
 }
 
 /**
@@ -253,7 +278,7 @@ export function isPendingGroupEvent(event: PendingEvent): event is PendingGroupE
  * account of its device record. A member whose name is empty or holds the
  * character `/` gives `failure("invalid", ...)`.
  */
-async function memberAccounts(records: RecordStore, record: GroupRecord, members: string[]): Promise<Outcome<Map<string, string>>> {
+export async function memberAccounts(records: RecordStore, record: GroupRecord, members: string[]): Promise<Outcome<Map<string, string>>> {
   for (const member of members) {
     if (!isName(member)) return invalidMember();
   }

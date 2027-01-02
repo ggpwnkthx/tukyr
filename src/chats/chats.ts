@@ -127,6 +127,11 @@ function parseChat(value: string): ChatRecord | null {
   } catch {
     return null;
   }
+  return chatRecordOf(parsed);
+}
+
+/** The chat record of a value that was read from a record, or `null` if the value is not such a record. */
+export function chatRecordOf(parsed: unknown): ChatRecord | null {
   if (!isRecord(parsed)) return null;
   const { groupId, accounts, admins, postPolicy, left, epochs, replace, reported } = parsed;
   if (typeof groupId !== "string" || typeof postPolicy !== "string") return null;
@@ -163,7 +168,7 @@ function parseChat(value: string): ChatRecord | null {
 }
 
 /** Tells whether a record can be stored: its names are valid and its parts fit each other. */
-function isChatRecord(record: ChatRecord): boolean {
+export function isChatRecord(record: ChatRecord): boolean {
   return (
     isName(record.groupId) &&
     isNameArray(record.accounts) &&
