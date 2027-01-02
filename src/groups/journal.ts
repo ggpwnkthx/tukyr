@@ -88,8 +88,9 @@
  * `applyCommitJournals` applies every journal that a stop left, before the
  * gateway listens (`src/gateway.ts`), so that no session, request, delivery
  * or periodic work sees a group whose commit is not finished. A journal that
- * cannot be applied stops the start of the gateway. A journal whose record is
- * not a journal is not applied and does not stop the start: it is written to
+ * cannot be applied does not stop the start: it stays, and the next turn of its
+ * group applies it before anything else. A journal whose record is not a
+ * journal is not applied and does not stop the start: it is written to
  * the log of the gateway without its content, and it stays in the data
  * directory. The group is then as the records of the data directory leave
  * it: nothing was changed if the journal was damaged before the first write
@@ -186,18 +187,26 @@ export async function applyCommitJournal(stores: CommitJournalStores, journal: C
     left.delete(groupId);
     return applied;
   }
-  left.set(groupId, stores);
-  logEvent("error", "commit_journal_left", { groupId, reason: reasonOf(applied) });
+  leave(stores, groupId, applied);
   return applied;
+}
+
+/** Notes that the journal of a group is not applied, so that the next turn of the group applies it. */
+function leave(stores: CommitJournalStores, groupId: string, outcome: Failure | Unknown): void {
+  left.set(groupId, stores);
+  logEvent("error", "commit_journal_left", { groupId, reason: reasonOf(outcome) });
 }
 
 /**
  * Applies every journal that is in the data directory, in the order of the
  * identifiers of the groups.
  *
- * The function is the start of the gateway. A journal whose record cannot be
- * read, or that cannot be applied, is a failure of the start. A record that is
- * not a journal is written to the log of the gateway and left as it is, and a
+ * The function runs at the start of the gateway. Only a list of the journals
+ * that cannot be read is a failure of the start. A journal that cannot be read
+ * or applied concerns one group: it is written to the log, it stays in the data
+ * directory, and the next turn of its group applies it before anything else, as
+ * after a write that failed in a running gateway. The other groups go on. A
+ * record that is not a journal is written to the log and left as it is, and a
  * journal whose group is gone is removed: nothing is left to finish for it.
  */
 export async function applyCommitJournals(stores: CommitJournalStores): Promise<Outcome<void>> {
@@ -207,18 +216,19 @@ export async function applyCommitJournals(stores: CommitJournalStores): Promise<
 
   for (const id of ids.value) {
     const read = await readCommitJournal(stores.records, id);
-    if (!read.ok) return unfinished("The journal of a commit cannot be read.", read);
+    if (!read.ok) {
+      leave(stores, id, read);
+      continue;
+    }
     if (read.value === null) continue;
 
     const group = await stores.groups.read(id);
     if (!group.ok) {
-      if (!isAbsent(group)) return unfinished("The record of the group of a commit cannot be read.", group);
-      const removed = await stores.records.remove(JOURNAL_KIND, id);
-      if (!removed.ok) return unfinished("The journal of a commit cannot be removed.", removed);
+      const ended = isAbsent(group) ? await stores.records.remove(JOURNAL_KIND, id) : group;
+      if (!ended.ok) leave(stores, id, ended);
       continue;
     }
-    const applied = await apply(stores, read.value);
-    if (!applied.ok) return unfinished("The journal of a commit cannot be applied.", applied);
+    await applyCommitJournal(stores, read.value);
   }
   return success(undefined);
 }
