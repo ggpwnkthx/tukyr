@@ -86,6 +86,8 @@ The gateway records one report of a leaf in 5 minutes, and it names a later repo
 The gateway cannot read a commit.
 Thus a member with bad intentions can still stop a chat before the leaf of an account that left is removed.
 The other members then create a new chat.
+The application names the account that did it, so that the members can leave that account out.
+The gateway alone enforces the post policy, because a client cannot know the order of a policy change and a message.
 
 ### 4.4 The introduction of a member
 
@@ -158,6 +160,9 @@ The welcome message carries the hash of the tree, thus the gateway cannot replac
 - **CHT-32** The client library must put the chat state into the encrypted part of each welcome message of a chat.
 - **CHT-33** When an account of a chat replaces its device, the client library of an admin must replace its leaf.
 - **CHT-35** If a device cannot process a commit of a chat, its client library must join again with a new welcome.
+- **CHT-38** The client library must tell the application of its removal, and a later welcome must be a new request.
+- **CHT-39** The client library must give an account that left a chat no right of an admin.
+- **CHT-40** If the client library refuses a commit, it must name the committer to the application.
 
 ## 6. Verification
 
@@ -197,3 +202,6 @@ The welcome message carries the hash of the tree, thus the gateway cannot replac
 | CHT-34, CHT-35 | Send a `commit_invalid` frame as `a2`. Make sure that `a1` and `a3` exchange messages, and that `a2` receives messages again after the commit of an admin. |
 | CHT-36 | Send a `commit_invalid` frame as the only admin. Make sure that the client library of a member replaces the leaf, and that the admin receives messages again. |
 | CHT-37 | Send a commit without a proposal as a member that is not an admin. Make sure that the answer is `forbidden` and that the epoch has no change. |
+| CHT-38 | Remove `a3` as `a1` and add `a3` again. Make sure that `a3` is told of the removal, gets a new message request and receives messages after it accepts. |
+| CHT-39 | Leave as the second admin. Make sure that the client library of `a1` refuses a commit and a chat state of that account. |
+| CHT-40 | Send a commit with a false list of proposals. Make sure that the event of the application names the account of the committer. |

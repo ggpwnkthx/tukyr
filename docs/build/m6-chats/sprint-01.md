@@ -3,9 +3,9 @@
 Milestone: M6 group chats
 Sprint: M6-S1
 Depends on: M5-S2
-Requirements: LIB 25, 42; CHT 1-37; MSG 48-51
+Requirements: LIB 25, 42; CHT 1-40; MSG 48-51
 Specifications: docs/specs/chats/group-chats.md, docs/specs/client/client-library.md, docs/specs/messaging/messaging.md
-Tasks: 12
+Tasks: 14
 New dependencies: none
 
 ## Goal
@@ -556,6 +556,79 @@ Expected: `2 pass`, `0 fail`; exit code 0.
 **Done when**
 - [ ] The rules of the other three kinds have no change.
 
+### M6-S1-T13 Repair the client faults of the review
+
+- Size: medium
+- Depends on: M6-S1-T12
+- Implements: CHT-38, CHT-39, CHT-40
+- Read: docs/specs/chats/group-chats.md section 4.3 "Two checks of each rule"
+- Files: change `src/client/mls.ts`; change `src/client/inbox.ts`; change `src/client/chats.ts`; change `src/client/chatstate.ts`; change `tests/client-chats.test.ts`; change `tests/client-chatstate.test.ts`
+- Gives: none
+- Uses: none
+
+**Goal.** A removed account can come back, and the last account of a chat can add other accounts.
+
+**Steps**
+1. Read an empty parent hash of a leaf as an empty value.
+2. If a commit removes the own account, tell the application, end the chat and take a later welcome as a new request.
+3. Give no account of `left` a right of an admin in the two client rules.
+4. Name the committer in the event for a refused commit, and give no event for a refused chat state.
+5. If another commit removed the leaf already, build the commit again and send the message.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `CHT-38: a removed account comes back` | `tests/client-chats.test.ts` | `a3` is told of the removal, gets a second request and receives `1` message. |
+| `CHT-39: an admin that left has no right` | `tests/client-chatstate.test.ts` | The rules refuse an admin that is in `left`. |
+| `CHT-40: the committer of a refused commit is named` | `tests/client-chats.test.ts` | The event names the account of the committer. |
+
+**Acceptance**
+
+```sh
+bun test tests/client-chats.test.ts
+bun run check
+```
+
+Expected: `11 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] Each finding of the review for the client has a check that fails without its repair.
+
+### M6-S1-T14 Repair the gateway faults of the review
+
+- Size: medium
+- Depends on: M6-S1-T12
+- Implements: none
+- Secondary: CHT-34
+- Read: docs/specs/chats/group-chats.md section 4.3 "Two checks of each rule"
+- Files: change `src/groups/commits.ts`; change `src/push/fallback.ts`; change `tests/chat-recovery.test.ts`; change `tests/blocks.test.ts`
+- Gives: none
+- Uses: none
+
+**Goal.** A stop of the gateway during a repair leaves a chat that can be repaired.
+
+**Steps**
+1. Keep a replaced leaf in `replace` until the record of the group is written.
+2. Send no push notification for a message of a blocked account that is no member any more.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `CHT-34: a stop keeps the leaf to replace` | `tests/chat-recovery.test.ts` | After a failed write of the group record, `replace` holds the leaf. |
+
+**Acceptance**
+
+```sh
+bun run check
+```
+
+Expected: exit code 0.
+
+**Done when**
+- [ ] The answers of the gateway have no change.
+
 ## Carried
 
 None.
@@ -571,7 +644,7 @@ bun run check
 bun test tests/chats.test.ts tests/chat-members.test.ts tests/chat-roles.test.ts tests/chat-publish.test.ts tests/chat-tree.test.ts tests/client-chatstate.test.ts tests/client-chats.test.ts tests/demo-m6-s1.test.ts tests/blocks.test.ts
 ```
 
-Expected: exit code 0; `37 pass`, `0 fail`.
+Expected: exit code 0; `41 pass`, `0 fail`.
 
 ## Demonstration
 
@@ -602,3 +675,5 @@ Sprint list: none
 | M6-S1-T10 | none | The project has no catalog of skills. |
 | M6-S1-T11 | none | The project has no catalog of skills. |
 | M6-S1-T12 | none | The project has no catalog of skills. |
+| M6-S1-T13 | none | The project has no catalog of skills. |
+| M6-S1-T14 | none | The project has no catalog of skills. |
