@@ -3,7 +3,7 @@
 Milestone: M6 group chats
 Sprint: M6-S1
 Depends on: M5-S2
-Requirements: LIB 25, 42; CHT 1-35; MSG 48-51
+Requirements: LIB 25, 42; CHT 1-37; MSG 48-51
 Specifications: docs/specs/chats/group-chats.md, docs/specs/client/client-library.md, docs/specs/messaging/messaging.md
 Tasks: 12
 New dependencies: none
@@ -520,7 +520,7 @@ Expected: `9 pass`, `0 fail`; exit code 0.
 
 - Size: medium
 - Depends on: M6-S1-T11
-- Implements: CHT-34, CHT-35
+- Implements: CHT-34, CHT-35, CHT-36, CHT-37
 - Read: docs/specs/chats/group-chats.md section 4.3 "Two checks of each rule"
 - Files: change `src/groups/sync.ts`; change `src/gateway.ts`; change `src/client/inbox.ts`; change `src/client/chats.ts`; create `tests/chat-recovery.test.ts`
 - Gives: none
@@ -532,14 +532,16 @@ Expected: `9 pass`, `0 fail`; exit code 0.
 1. For the kind `chat`, a `commit_invalid` frame does not mark the group as broken. Store the leaf of the sender as a leaf to replace, and remove it with the next commit that removes it.
 2. Name the leaf in the removals and its key package in the additions of the `group_sync` frame.
 3. An admin replaces the leaf with the step of M6-S1-T11.
-4. A device whose chat is stalled accepts a new welcome of that chat and keeps its decision, its stored messages and its timer.
+4. If the leaf of each admin is a leaf to replace, a member replaces it. The gateway refuses each other commit of a member without a removal of an account that left.
+5. A device whose chat is stalled accepts a new welcome of that chat and keeps its decision, its stored messages and its timer.
 
 **Tests**
 
 | Test name | File | Asserts |
 | --- | --- | --- |
 | `CHT-34: a report of one device does not stop a chat` | `tests/chat-recovery.test.ts` | After the frame of `a2`, `a1` and `a3` exchange `2` messages. |
-| `CHT-35: a stalled device joins again` | same | `a2` receives the message after the commit of the admin, and its request is not asked again. |
+| `CHT-35 CHT-36: a stalled device joins again` | same | `a2` receives the message after the commit of the admin, and its request is not asked again. |
+| `CHT-17 CHT-37: only the committer stores the current tree` | `tests/chat-tree.test.ts` | The commit without a proposal of a member gives `forbidden`. |
 
 **Acceptance**
 

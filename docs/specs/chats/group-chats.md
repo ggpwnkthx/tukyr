@@ -81,6 +81,11 @@ The gateway cannot prove that an account left, and a member that was not connect
 Thus the account that leaves tells it with encrypted content, which reaches each member before the commit that removes the leaf.
 A welcome message carries the chat state, so that a new member can check the next commit.
 One device that cannot process a commit does not stop the chat: an admin adds that device again.
+If no admin can process the commit, a member adds the device again, and no account joins or goes by that commit.
+The gateway records one report of a leaf in 5 minutes, and it names a later report when that time has passed.
+The gateway cannot read a commit.
+Thus a member with bad intentions can still stop a chat before the leaf of an account that left is removed.
+The other members then create a new chat.
 
 ### 4.4 The introduction of a member
 
@@ -116,6 +121,8 @@ The welcome message carries the hash of the tree, thus the gateway cannot replac
 - **CHT-10** The gateway must accept a commit of each member that removes the leaf of an account that left.
 - **CHT-30** The gateway must give the message of a `chat_leave` frame to each account that stays, under each post policy.
 - **CHT-34** After a `commit_invalid` frame for a chat, the gateway must keep the chat and name the sender as a removal.
+- **CHT-36** If the leaf of each admin is a removal, the gateway must let a member replace it for its account.
+- **CHT-37** The gateway must refuse a commit of a member that removes no account that left and replaces no leaf.
 
 ### Roles and post policy
 
@@ -188,3 +195,5 @@ The welcome message carries the hash of the tree, thus the gateway cannot replac
 | CHT-32 | Add `a5` as `a1` and remove `a3` as the second admin before `a1` sends the next frame. Make sure that `a5` knows the chat name and applies the commit. |
 | CHT-33 | Replace the device of `a3`. Make sure that an admin adds the new device without a call of the application, and that `a2` can send messages at each time. |
 | CHT-34, CHT-35 | Send a `commit_invalid` frame as `a2`. Make sure that `a1` and `a3` exchange messages, and that `a2` receives messages again after the commit of an admin. |
+| CHT-36 | Send a `commit_invalid` frame as the only admin. Make sure that the client library of a member replaces the leaf, and that the admin receives messages again. |
+| CHT-37 | Send a commit without a proposal as a member that is not an admin. Make sure that the answer is `forbidden` and that the epoch has no change. |
