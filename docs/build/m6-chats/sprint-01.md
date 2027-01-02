@@ -3,9 +3,9 @@
 Milestone: M6 group chats
 Sprint: M6-S1
 Depends on: M5-S2
-Requirements: LIB 25, 42; CHT 1-40; MSG 48-51
-Specifications: docs/specs/chats/group-chats.md, docs/specs/client/client-library.md, docs/specs/messaging/messaging.md
-Tasks: 14
+Requirements: LIB 25, 42; CHT 1-40; MSG 48-51; GRP 36-37; GTW 85
+Specifications: docs/specs/chats/group-chats.md, docs/specs/client/client-library.md, docs/specs/messaging/messaging.md, docs/specs/groups/groups.md, docs/specs/gateway/gateway.md
+Tasks: 15
 New dependencies: none
 
 ## Goal
@@ -629,6 +629,44 @@ Expected: exit code 0.
 **Done when**
 - [ ] The answers of the gateway have no change.
 
+### M6-S1-T15 Finish a commit after a stop
+
+- Size: medium
+- Depends on: M6-S1-T14
+- Implements: GRP-36, GRP-37, GTW-85
+- Read: docs/specs/groups/groups.md section 4.11 "A stop during a commit"
+- Files: create `src/groups/journal.ts`; change `src/groups/commits.ts`; change `src/groups/events.ts`; change `src/messaging/queue.ts`; change `src/gateway.ts`; create `tests/commit-stop.test.ts`
+- Gives: none
+- Uses: none
+
+**Goal.** No stop of the gateway leaves a group that cannot go on.
+
+**Steps**
+1. After the checks of a commit, write one record with its complete result: the records, the key packages, the events with their numbers and the receivers.
+2. Apply the result with writes that give the same state when they run again, and remove the record at the end.
+3. At the start, finish each result that is left before the gateway accepts a session or a request.
+4. If a write fails and the process goes on, finish the result in the turn of the group before the next change of that group.
+5. On a stop signal, take no new frame and wait for the frames under way until the deadline of the stop.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `GRP-36 GRP-37: a stop after each write of a commit` | `tests/commit-stop.test.ts` | For each write, each member gets the commit `1` time, and the next commit has the next epoch. |
+| `GTW-85: a stop signal waits for a frame` | same | After the restart, the other member gets the event of the commit. |
+
+**Acceptance**
+
+```sh
+bun test tests/commit-stop.test.ts
+bun run check
+```
+
+Expected: `2 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] The answers of the gateway have no change.
+
 ## Carried
 
 None.
@@ -644,7 +682,7 @@ bun run check
 bun test tests/chats.test.ts tests/chat-members.test.ts tests/chat-roles.test.ts tests/chat-publish.test.ts tests/chat-tree.test.ts tests/client-chatstate.test.ts tests/client-chats.test.ts tests/demo-m6-s1.test.ts tests/blocks.test.ts
 ```
 
-Expected: exit code 0; `41 pass`, `0 fail`.
+Expected: exit code 0; `43 pass`, `0 fail`.
 
 ## Demonstration
 
@@ -677,3 +715,4 @@ Sprint list: none
 | M6-S1-T12 | none | The project has no catalog of skills. |
 | M6-S1-T13 | none | The project has no catalog of skills. |
 | M6-S1-T14 | none | The project has no catalog of skills. |
+| M6-S1-T15 | none | The project has no catalog of skills. |

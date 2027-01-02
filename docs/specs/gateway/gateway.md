@@ -321,6 +321,7 @@ Table 3: The refusals of the exchange
 
 - **GTW-14** On a stop signal, the gateway must finish the in-flight requests before it stops.
 - **GTW-15** On a stop signal, the gateway must close every open session with code 1012.
+- **GTW-85** On a stop signal, the gateway must finish each session frame that it began to handle before it stops.
 - **GTW-16** The gateway must read the time for expiry, retries and rate limits from one replaceable clock.
 
 ### The data directory
@@ -423,6 +424,7 @@ Table 3: The refusals of the exchange
 | GTW-13 | Open a session for account `a1` and device `d1`. Read `/metrics`. Make sure that the answer does not contain `a1` or `d1`. |
 | GTW-14 | Start a publish request and send a stop signal to the gateway during the request. Make sure that the publish request gets status 202 and the gateway then stops. |
 | GTW-15 | Start the gateway with one open session. Send a stop signal. Make sure that the session closes with code 1012. |
+| GTW-85 | Send a commit in a session and send a stop signal during the commit. Start the gateway again. Make sure that each member gets the event of the commit. |
 | GTW-16 | Replace the clock with a clock that is one hour ahead. Publish a message with a time to live of 1 second. Make sure that the message expires at once. |
 | GTW-17, GTW-18 | Create a group, add a member with a commit and publish a message. Restart the gateway. Make sure that the group has epoch 1, two members and one pending event. |
 | GTW-19 | Publish a message in the device group of `a1`. Let the device send a receipt. Read the data directory. Make sure that no file contains the application message of the publish request. |
