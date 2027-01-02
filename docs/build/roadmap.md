@@ -27,9 +27,9 @@ How to read a sprint entry:
 | M3-S2 | Web application | 42 |
 | M4-S1 | Token exchange and bound sign-in | 64 |
 | M5-S1 | Identity keys and invite links | 41 |
-| M5-S2 | Private conversations | 38 |
+| M5-S2 | Private conversations | 44 |
 | M6-S1 | Group chats | 29 |
-| Total | 10 sprints | 418 |
+| Total | 10 sprints | 424 |
 
 ## M1 gateway
 
@@ -191,7 +191,7 @@ Expected result: `message request from a2`, `a2 received: hello from a1`, `a1 re
 ### M5-S2 Private conversations
 
 - Goal: Two applications exchange encrypted and disappearing text messages through the client library.
-- Requirements: IDN 4, 12, 35, 40-41; LIB 1, 3-24, 26-35
+- Requirements: IDN 4, 12, 35, 40-41; LIB 1, 3-24, 26-41
 - Specifications: docs/specs/identity/identity.md, docs/specs/client/client-library.md
 - Depends on: M5-S1
 - Deliveries:

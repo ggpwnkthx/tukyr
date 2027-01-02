@@ -105,6 +105,9 @@ It cannot stop a person who keeps a copy of a message.
 - **LIB-7** The client library must send a new `authenticate` frame at least 60 seconds before its connection token expires.
 - **LIB-8** After a closed session, the client library must connect again after 1 second and double the delay up to 60 seconds.
 - **LIB-9** The client library must publish new key packages when the gateway holds fewer than 3 available key packages of its device.
+- **LIB-39** If a frame gets no answer in 30 seconds, the client library must end the session and connect again.
+- **LIB-38** If the gateway registered the device before, the client library must start without a connection to the gateway.
+- **LIB-41** After the application closes the client library, the library must run no timer and give no event.
 
 ### Messages
 
@@ -125,6 +128,7 @@ It cannot stop a person who keeps a copy of a message.
 - **LIB-21** The client library must send no content to the redeemer before the person accepts the message request.
 - **LIB-22** The client library must add a pending member of a group only after the check of its device certificate.
 - **LIB-23** If a conversation is broken, the client library must create a new conversation with the same contact.
+- **LIB-40** The client library must remove a device from a conversation only in a commit that adds its replacement.
 
 ### Blocking
 
@@ -132,6 +136,8 @@ It cannot stop a person who keeps a copy of a message.
 - **LIB-25** The client library must discard each message of a blocked account in a chat.
 - **LIB-26** The client library must decline the redemption of an invite by a blocked account.
 - **LIB-27** The client library must not send a notice of the block to the blocked account.
+- **LIB-36** When the person unblocks an accepted contact, the client library must restore the grant for that account.
+- **LIB-37** The client library must give the application no message of a blocked account in a conversation.
 
 ### Disappearing messages
 
@@ -157,6 +163,9 @@ It cannot stop a person who keeps a copy of a message.
 | LIB-7 | Advance the clock to 61 seconds before the expiry. Make sure that the library sends an `authenticate` frame and that the session stays open. |
 | LIB-8 | Close the session eight times. Make sure that the delays are 1, 2, 4, 8, 16, 32, 60 and 60 seconds. |
 | LIB-9 | Take three of five key packages. Make sure that the directory again holds five key packages. |
+| LIB-39 | Keep the answer of a frame and send heartbeats. Make sure that the session ends after 30 seconds and a new session opens. |
+| LIB-38 | Start a registered device without a network, send a text and connect the network. Make sure that the text arrives one time. |
+| LIB-41 | Close the client library in each state of a wait. Make sure that its process ends in 2 seconds. |
 | LIB-10 | Send a text of 16384 bytes and a text of 16385 bytes. Make sure that the first is sent and the second is refused. |
 | LIB-11 | Send texts of 1 byte and of 100 bytes. Make sure that the two application messages have the same size. |
 | LIB-12 | Send a message and read its `publish` frame. Make sure that the frame holds no display text. |
@@ -171,10 +180,13 @@ It cannot stop a person who keeps a copy of a message.
 | LIB-21 | Redeem an invite and send no decision. Make sure that the library of the creator sends no `publish` frame. |
 | LIB-22 | Register a second device for account `a2` without a certificate of the pinned key. Make sure that the client of `a1` sends no commit for that device. |
 | LIB-23 | Mark a conversation as broken and send a message. Make sure that the message arrives in a new group. |
+| LIB-40 | Report the removal of a device of `a2` without a new device. Make sure that the conversation of `a1` keeps the device. |
 | LIB-24 | Block account `a2`. Make sure that `a1` has no grant for `a2` and that a message of `a2` gets an error. |
 | LIB-25 | Block account `a2` in a chat of three accounts and let `a2` send a message. Make sure that the application of `a1` receives nothing and the third account receives the message. |
 | LIB-26 | Block `a2` and let `a2` redeem a new invite. Make sure that the state of the invite is `declined` and the application receives no message request. |
 | LIB-27 | Block `a2` and record each frame. Make sure that no frame goes to a group of `a2`. |
+| LIB-36 | Block and unblock `a2`. Make sure that a new message of `a2` arrives in the same conversation. |
+| LIB-37 | Accept a message of `a2` at the gateway and block `a2` before its delivery. Make sure that the application receives nothing. |
 | LIB-28 | Set the timers 4, 5, 2419200 and 2419201 seconds. Make sure that the first and the last are refused. |
 | LIB-29 | Set a timer of 60 seconds and send a message. Make sure that the content holds the timer 60. |
 | LIB-30 | Send a message with a timer of 60 seconds. Advance the clock by 60 seconds after the acceptance. Make sure that the storage of the sender does not hold the message. |
