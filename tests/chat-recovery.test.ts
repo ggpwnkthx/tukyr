@@ -17,10 +17,21 @@
 import { afterEach, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { openChatStore } from "../src/chats/chats.ts";
 import { openChats, type Chats } from "../src/client/chats.ts";
 import type { Content } from "../src/client/content.ts";
 import { openConversations, type Conversations, type Invitations } from "../src/client/conversations.ts";
 import type { ClientEvent } from "../src/client/inbox.ts";
+import { commitHandler } from "../src/groups/commits.ts";
+import { openEventLog } from "../src/groups/events.ts";
+import { openGroupStore, type GroupStore } from "../src/groups/groups.ts";
+import { openKeyPackagePool } from "../src/groups/keypackages.ts";
+import { openGrantStore } from "../src/messaging/grants.ts";
+import type { FrameHandler } from "../src/session/frames.ts";
+import type { Session } from "../src/session/handshake.ts";
+import { openDeviceStore } from "../src/store/devices.ts";
+import { openRecordStore } from "../src/store/records.ts";
+import { TEST_DATA_KEY } from "./fixtures/env.ts";
 import { entryOf, localClient, startHarness, textOf, value, waitFor, type Client, type Harness } from "./fixtures/client-messages.ts";
 
 /** The chats and the conversations of each client of a test. */
@@ -180,6 +191,46 @@ async function joined(admin: Client, member: Client, chat: string, epoch: number
 async function holds(client: Client, chat: string, epoch: number): Promise<boolean> {
   const entry = await entryOf(client, chat);
   return entry !== null && entry.pending === null && !entry.stalled && entry.state !== null && entry.state.epoch === epoch;
+}
+
+/** The session of a client for a handler that a test calls beside the gateway. */
+function sessionOf(client: Client): Session {
+  return {
+    id: `session-${client.account}-${client.deviceId}`,
+    state: "open",
+    account: client.account,
+    member: client.deviceId,
+    send: () => undefined,
+    close: () => undefined,
+  };
+}
+
+/**
+ * The handler of a `commit` frame over the records of the gateway of a test, whose write of the record of the group does
+ * not happen: the process stops in that write, so that neither the key packages nor the record of the chat are written back.
+ */
+async function stoppingAtGroupWrite(harness: Harness): Promise<FrameHandler> {
+  const dataKey = await crypto.subtle.importKey("raw", new Uint8Array(Buffer.from(TEST_DATA_KEY, "base64url")), { name: "AES-GCM" }, false, [
+    "encrypt",
+    "decrypt",
+  ]);
+  const records = value(await openRecordStore(join(harness.dir, "data"), dataKey));
+  const devices = value(await openDeviceStore(records, dataKey));
+  const groups = openGroupStore(records);
+  const stopping: GroupStore = {
+    create: (record) => groups.create(record),
+    read: (id) => groups.read(id),
+    save: () => {
+      throw new Error("The gateway stops before the record of the group is written.");
+    },
+    remove: (id) => groups.remove(id),
+    find: (key) => groups.find(key),
+  };
+  return commitHandler(stopping, openKeyPackagePool(records), openEventLog(records), records, {
+    chats: openChatStore(records),
+    grants: openGrantStore(records),
+    devices,
+  });
 }
 
 /** The content that sets the timer of a chat. */
@@ -369,4 +420,59 @@ test("CHT-35 CHT-36: a stalled device joins again", async () => {
   value(await chatsOf(a1).send(chat, "after the member"));
   await until(harness, all, () => textsOf(a2).length === 3 && textsOf(a3).length === 3, "the message after the member");
   expect(textsOf(a1)).toEqual(["before the stall", "after the join", "after the member"]);
+});
+
+test("CHT-34: a stop keeps the leaf to replace", async () => {
+  const harness = await start();
+  const a1 = await client(harness, "a1");
+  const a2 = await client(harness, "a2");
+  const a3 = await client(harness, "a3");
+  const all = [a1, a2, a3];
+  await know(harness, a1, a2);
+  await know(harness, a1, a3);
+  const chat = value(await chatsOf(a1).create("a chat"));
+  await add(harness, all, a1, a2, chat);
+  await add(harness, all, a1, a3, chat);
+  value(await chatsOf(a2).members.decide(chat, true));
+  value(await chatsOf(a3).members.decide(chat, true));
+
+  // a2 reports a commit that it cannot process, and the admin replaces its leaf. The frame of the commit does not reach the gateway, and the admin loses its session.
+  const commits = a1.connection.count("commit");
+  a1.connection.dropNext("commit");
+  const reported = await a2.connection.send({ type: "commit_invalid", group_id: chat });
+  expect(reported.ok).toBe(true);
+  expect(reported.ok && reported.value).toEqual({ type: "commit_result", group_id: chat, epoch: 2 });
+  await waitFor(() => a1.connection.count("commit") === commits + 1, "the commit of the admin that replaces the leaf");
+  const sent = a1.connection.frames.filter((candidate) => textOf(candidate, "type") === "commit").at(-1);
+  if (sent === undefined) throw new Error("The admin sent no commit.");
+  const frame: unknown = JSON.parse(JSON.stringify(sent));
+  if (typeof frame !== "object" || frame === null) throw new Error("The frame of the commit is not an object.");
+  a1.stop();
+
+  // The gateway stops in the write of the record of the group, after the record of the chat was written. The chat is at its epoch, and the leaf of a2 is a leaf to replace.
+  const stopped = await stoppingAtGroupWrite(harness);
+  const outcome = stopped(sessionOf(a1), frame);
+  await outcome.then(
+    () => {
+      throw new Error("The handler wrote the record of the group.");
+    },
+    () => undefined,
+  );
+  expect(replaceOf(harness, chat)).toEqual(["a2-d1"]);
+  expect(await holds(a3, chat, 2)).toBe(true);
+
+  // The gateway over the same records: the admin opens its session again and sends its commit again. The key package of the stopped commit is used, and the leaf is still a leaf to replace: a key package that a2 publishes makes the admin replace the leaf.
+  await reopen(harness, a1);
+  await waitFor(async () => {
+    const entry = await entryOf(a1, chat);
+    return entry !== null && (entry.pending === null || entry.state?.epoch === 3);
+  }, "the answer to the commit that the admin sent again");
+  await harness.publish(a2, "kp-after-the-stop");
+  await until(harness, all, () => joined(a1, a2, chat, 3), "the new commit of the admin and the new welcome of a2");
+  expect(replaceOf(harness, chat)).toEqual([]);
+
+  // The chat goes on: the message of the admin reaches a2 and a3.
+  value(await chatsOf(a1).send(chat, "after the stop"));
+  await until(harness, all, () => textsOf(a2).length === 1 && textsOf(a3).length === 1, "the message after the stop");
+  expect(textsOf(a1)).toEqual(["after the stop"]);
 });

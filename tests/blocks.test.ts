@@ -126,8 +126,8 @@ interface Harness {
   call(method: string, path: string, caller: Member | null, body?: unknown): Promise<Response>;
   /** Registers the device of a member, a client device of the platform `webpush` with one key package. */
   register(member: Member): Promise<Response>;
-  /** Publishes the key package that binds the signature key of a member to its device. */
-  keyPackage(member: Member): Promise<Response>;
+  /** Publishes the key package that binds the signature key of a member to its device, under the identifier `kp-<device>` or under another one. */
+  keyPackage(member: Member, id?: string): Promise<Response>;
   /** Opens a session with the origin of the allowlist. */
   connect(): Promise<Live>;
   /** Sends the `authenticate` frame of a member and gives the `authenticated` frame. */
@@ -274,9 +274,9 @@ async function harness(): Promise<Harness> {
       key_packages: [`kp-${person.deviceId}`],
     });
 
-  const keyPackage = async (person: Member): Promise<Response> => {
+  const keyPackage = async (person: Member, id = `kp-${person.deviceId}`): Promise<Response> => {
     const body = {
-      id: `kp-${person.deviceId}`,
+      id,
       device_id: person.deviceId,
       protocol_version: "mls10",
       cipher_suite: "0x0001",
@@ -511,9 +511,11 @@ test("MSG-50 MSG-51: a block stops only the push notification", async () => {
   expect(h.pushes).toEqual(notifications);
 
   // The events of both recipients waited for their devices: each device receives the welcome and the two messages, in the same order.
+  const blockedSession = await h.connect();
+  const openSession = await h.connect();
   const pairs = [
-    { ...withBlock, recipient: blocked, session: await h.connect() },
-    { ...withoutBlock, recipient: open, session: await h.connect() },
+    { ...withBlock, recipient: blocked, session: blockedSession },
+    { ...withoutBlock, recipient: open, session: openSession },
   ];
   const received: unknown[][] = [];
   for (const { group, recipient, session } of pairs) {
@@ -545,6 +547,62 @@ test("MSG-50 MSG-51: a block stops only the push notification", async () => {
   await waitFor(() => h.pushes.length >= 3, "the alert of the late receipt of the account that did not block");
   h.release();
   expect(h.pushes).toEqual([...notifications, `https://push.test/${open.deviceId}`]);
+
+  // The sender starts a chat with both recipients and makes the account that blocked it an admin. It sends a message in the chat, and the
+  // admin removes it before the receipt of the message is late.
+  const chat = groupId();
+  const from = live.frames.length;
+  live.send({ type: "create_group", kind: "chat", accounts: [sender.account], service: null, group_id: chat });
+  await live.next("group_created");
+  for (const person of [blocked, open]) {
+    // The key packages of the conversations are used: each device publishes another one for the chat.
+    const id = `kp-chat-${person.deviceId}`;
+    expect((await h.keyPackage(person, id)).status).toBe(201);
+    const taken = await h.call("POST", `/v1/accounts/${person.account}/key-packages/${id}/take`, sender, { device_id: sender.deviceId });
+    expect(taken.status).toBe(200);
+  }
+  live.send({
+    type: "commit",
+    group_id: chat,
+    epoch: 0,
+    sender: sender.deviceId,
+    proposals: [blocked, open].map((person) => ({
+      kind: "add",
+      leaf: person.deviceId,
+      key_package: `kp-chat-${person.deviceId}`,
+      account: person.account,
+      welcome: WELCOME,
+    })),
+    payload: COMMIT,
+  });
+  await live.next("commit_result");
+  live.send({ type: "chat_roles", group_id: chat, admins: [sender.account, blocked.account], post_policy: "everyone" });
+  await live.next("chat_updated");
+  live.send({ type: "publish", request_id: "request-chat", epoch: 1, group_id: chat, channel: "chat", topic: "alerts", message: MESSAGE });
+  await live.next("published");
+  for (const session of [live, blockedSession, openSession]) await session.next("event", 4);
+  blockedSession.send({
+    type: "commit",
+    group_id: chat,
+    epoch: 1,
+    sender: blocked.deviceId,
+    proposals: [{ kind: "remove", leaf: sender.deviceId, key_package: null, account: sender.account }],
+    payload: COMMIT,
+  });
+  expect(await blockedSession.next("commit_result")).toEqual({ type: "commit_result", group_id: chat, epoch: 2 });
+  await blockedSession.next("event", 5);
+
+  // The sender is no member of the chat any more when the receipt of the message is late: the block holds all the same. The push service
+  // received no request for the device of the account that blocked the sender, and one request for the device of the account that did not.
+  h.clock.advance(31);
+  await waitFor(() => h.pushes.length >= 4, "the alert of the chat for the account that did not block");
+  h.release();
+  expect(h.pushes).toEqual([...notifications, `https://push.test/${open.deviceId}`, `https://push.test/${open.deviceId}`]);
+
+  // The block changed nothing for the sender: it got the answer to its publish frame and the events of its commit and of its message.
+  expect(live.frames.slice(from).filter((frame) => frame.type === "published").map((frame) => frame.request_id)).toEqual(["request-chat"]);
+  const events = live.frames.slice(from).filter((frame) => frame.group_id === chat && frame.type === "event");
+  expect([...new Set(events.map((frame) => frame.number))]).toEqual([1, 4]);
 
   // No session was closed, a block changes no grant, and no line of the log names the account or the sender of the block.
   expect([live, ...pairs.map(({ session }) => session)].map((session) => session.code)).toEqual([null, null, null]);

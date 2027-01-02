@@ -206,6 +206,12 @@
  * message goes, which is when the last pending event of the message leaves
  * the queue.
  *
+ * The record holds the account of the sender as well: the push fallback reads
+ * it for the block of the sender (MSG-50), which must hold when the sender is
+ * no member of the group any more. A record that was written before the key
+ * existed has none and is read like a record whose account of the sender is
+ * found in the records of the group.
+ *
  * ## The route over the services
  *
  * `publishRoutes` takes its steps from a `PublishServices`: `check` reads the
@@ -399,6 +405,15 @@ export interface MessageRecord {
    * message without a display text.
    */
   displayText?: string | null;
+  /**
+   * The account of the sender of the message, which the push fallback reads
+   * for the block of the sender (MSG-50).
+   *
+   * The member is optional: a record that was written before this member
+   * existed has no such key, and a reader takes a missing key for an account
+   * that it must find in the records of the group.
+   */
+  senderAccount?: string;
 }
 
 /**
@@ -1550,6 +1565,7 @@ async function acceptInGroup(
   const message: MessageRecord = {
     id: messageId(now),
     sender,
+    senderAccount: account,
     recipient: request.recipient,
     channel: request.channel,
     groupId: group.id,
@@ -1615,6 +1631,7 @@ async function acceptChatInGroup(
   const message: MessageRecord = {
     id: messageId(now),
     sender,
+    senderAccount: account,
     recipient: "",
     channel: CHAT_CHANNEL,
     groupId: group.id,
