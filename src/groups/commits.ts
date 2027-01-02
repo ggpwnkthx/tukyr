@@ -40,7 +40,9 @@
  * taken one account at a time, so a proposal that names its account is
  * checked against the list of that account. A proposal without the key is
  * checked against the list of each account of the group and, for a service
- * group, of its service.
+ * group, of its service. A remove proposal may carry the key `account` as
+ * well, the account of the leaf that it removes; the checks of a chat read
+ * it.
  *
  * ## The welcome of an add proposal
  *
@@ -122,11 +124,35 @@
  * when the record cannot be written: a commit is accepted as a whole or it
  * leaves the group and the pool as they were.
  *
+ * Every remove proposal is applied before every add proposal, in the order
+ * of the protocol (section 12.4 of RFC 9420) and of the group engine of the
+ * client library: a leaf that a commit removes and adds again is a member of
+ * the new epoch, with a new key package.
+ *
+ * ## The commits of a chat
+ *
+ * The gateway cannot read the payload of a commit, so a commit of a member of
+ * a chat that is no admin is accepted only for a reason that its proposals
+ * tell: it removes leaves of accounts that left the chat, or it replaces
+ * leaves to replace. A commit without a proposal has no such reason and is
+ * refused, whatever its payload holds.
+ *
+ * An admin replaces a leaf to replace: a commit that removes a leaf and adds
+ * a key package with the same leaf is accepted only while the leaf is a leaf
+ * to replace. A member that is no admin replaces leaves to replace only while
+ * the leaf of every admin is a leaf to replace, because nobody else can
+ * repair the chat then. Its commit removes leaves to replace and adds a
+ * device of the account of each of them: no account joins the chat or goes
+ * by it, and an account that is in the chat needs no grant for that. The
+ * chat is never broken by a report (CHT-34).
+ *
  * A `CommitProposal` names neither the account nor the taker of its key
- * package, so `acceptCommit` looks for the key package in the taken lists of
- * the members of the group, over the accounts of the group and, for a service
- * group, its service. `checkCommit` has checked that the committer, a member
- * of the group, holds it.
+ * package. `acceptCommit` looks for the key package in the taken list of the
+ * account that the add proposal of the frame names for it and of the member
+ * that commits, and then in the taken lists of the members of the group, over
+ * the accounts of the group and, for a service group, its service.
+ * `checkCommit` has checked that the committer, a member of the group, holds
+ * it.
  *
  * ## The handler of the `commit` frame
  *
@@ -176,13 +202,89 @@
  * epoch that the gateway accepted. The marking of one key package runs one
  * after the other as well, so that two commits of two groups cannot both use
  * a key package that the committer has taken.
+ *
+ * ## The commit of a chat
+ *
+ * A commit of a group of the kind `chat` is checked against the record of its
+ * chat as well, with `checkChatCommit` of `src/chats/members.ts`: only an
+ * admin adds an account, an added account has a grant for the committer, a
+ * chat has at most 100 accounts and a member removes the leaf of an account
+ * that left. The accounts of the proposals are read before the checks of the
+ * chat: the account of the key package of an add proposal, which the
+ * committer has taken, and the account of the device record of the leaf of a
+ * remove proposal. An add proposal whose key package is not in the taken list
+ * of the committer gives the same failure as in every other group. A leaf
+ * whose account is not an account of the chat, because the device record is
+ * gone, is removed by an admin only.
+ *
+ * A remove proposal may name the account of its leaf, because the gateway
+ * does not know the owner of a leaf whose device record is gone. The account
+ * of a leaf that has a device record is the account of that record, and a
+ * proposal that names another account gives `forbidden`. An admin that
+ * removes a leaf without a device record removes the account that the
+ * proposal names as well, unless the same commit adds that account.
+ *
+ * A commit that removes a leaf and adds it again replaces the leaf of a
+ * device that reported a commit as invalid (CHT-34): the new leaf has the
+ * device identifier of the old one, and a welcome for the device. The gateway
+ * accepts such a commit only while the leaf is a leaf to replace, so that the
+ * admins of a chat replace a leaf one time, whatever the number of the admins
+ * that read the same `group_sync` frame. A commit that removes a leaf takes
+ * it out of the leaves to replace, and it does so only after the record of
+ * the group is written.
+ *
+ * Every check runs before the first write, and a commit writes in the turn of
+ * the group: the record of the chat, the record of the group, and the record
+ * of the chat again.
+ *
+ * The first record of the chat holds the accounts, the admins and the
+ * accounts that left after the commit, and the new epoch with its committer
+ * in `epochs` if an add proposal carries a welcome. An entry of the same
+ * epoch is replaced, so that a commit whose record of the group was never
+ * written cannot refuse the tree of its epoch to the commit that takes that
+ * epoch. The first record keeps the leaves to replace and the reports as they
+ * were, and an account that left the chat and whose leaf the commit removes
+ * stays in `left`.
+ *
+ * If the record of the group is not written, the record of the chat is
+ * written back as it was. A stop between the first record of the chat and the
+ * record of the group leaves the record of the chat with the accounts of a
+ * commit whose group is still at its epoch, and with every leaf to replace:
+ * the committer can send the commit again, and the record of the group is
+ * then written with the accounts of the chat. A key package that was set to
+ * `used` before the stop is in no taken list any more, and the committer
+ * takes another key package of the device.
+ *
+ * The second record of the chat is written after the record of the group: the
+ * leaves that the commit removes are no leaves to replace, no report that one
+ * of them sent before the commit is remembered, and an account that left the
+ * chat goes out of `left`. A failure of this write is written to the log and
+ * changes no answer: a leaf that stays a leaf to replace can cost one more
+ * replacement, and it stops no chat and removes no account.
+ *
+ * A stop after the record of the group and before its events are numbered
+ * leaves the group at its new epoch while no member knows the commit: the
+ * events are numbered after the record of the group, as in every group.
+ *
+ * The record of the group of a chat holds the accounts of the chat that did
+ * not leave it. The checks of the proposals and the acceptance run on the
+ * record that holds the accounts of the chat that did not leave it after the
+ * commit, so the checks of the members of the other kinds have no change. An
+ * add proposal of a chat names its account when the account is not an account
+ * of the chat yet.
+ *
+ * A handler without the stores of the chats accepts no commit of a chat.
  */
 
+import type { ChatRecord, ChatStore } from "../chats/chats.ts";
+import { checkChatCommit, isChatAdmin } from "../chats/members.ts";
 import { logEvent } from "../logger.ts";
+import type { GrantStore } from "../messaging/grants.ts";
 import { addPendingGroupEvent, pendingGroupEvent } from "../messaging/queue.ts";
 import { failure, success, type Failure, type Outcome, type Unknown } from "../result.ts";
 import type { FrameHandler } from "../session/frames.ts";
 import type { Session } from "../session/handshake.ts";
+import type { DeviceStore } from "../store/devices.ts";
 import type { RecordStore } from "../store/records.ts";
 import type { EventLog, GroupEvent } from "./events.ts";
 import { isGroupMember, withGroupLock, type GroupRecord, type GroupStore } from "./groups.ts";
@@ -197,14 +299,25 @@ export interface CommitProposal {
   welcome?: string;
 }
 
+/** The member that commits, and the accounts that its add proposals name for their key packages. */
+export interface CommitTaker {
+  /** The leaf of the member of the session, which took the key packages of the commit. */
+  member: string;
+  /** The account that each add proposal names for its key package, by identifier of the key package. */
+  accounts: ReadonlyMap<string, string>;
+}
+
 /** The member of the session of a service: the word `service:`, a colon and the account of its token. */
 const SERVICE_MEMBER = "service:";
 
 /** The kinds of the proposals of a commit. */
 const PROPOSAL_KINDS: ReadonlySet<string> = new Set(["add", "remove", "update"]);
 
-/** The kinds of groups (Table 1 of the specification of groups). */
-const GROUP_KINDS: ReadonlySet<string> = new Set(["device", "service", "conversation"]);
+/** The kinds of groups (Table 1 of the specification of groups) and the chat. */
+const GROUP_KINDS: ReadonlySet<string> = new Set(["device", "service", "conversation", "chat"]);
+
+/** The kind of the groups that have a record of a chat. */
+const CHAT_KIND = "chat";
 
 /** The characters of a base64url text: letters, digits, `_` and `-`, without padding. */
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
@@ -215,7 +328,7 @@ interface ReadProposal {
   leaf: string;
   /** The identifier of the key package of an add proposal, and `null` for every other proposal. */
   keyPackage: string | null;
-  /** The account of the key package of an add proposal, when the proposal names it. */
+  /** The account of the key package of an add proposal or of the leaf of a remove proposal, when the proposal names it. */
   account: string | null;
   /** The base64url text of the welcome of an add proposal, and `null` for a proposal without one. */
   welcome: string | null;
@@ -227,6 +340,28 @@ interface CommitFrame {
   epoch: number;
   sender: string;
   proposals: ReadonlyArray<ReadProposal>;
+}
+
+/** The stores that the checks of a commit of a chat read. */
+export interface ChatCommitStores {
+  chats: ChatStore;
+  grants: GrantStore;
+  devices: DeviceStore;
+}
+
+/** A commit of a chat that passed every check. */
+interface CheckedChatCommit {
+  /** The record of the chat as it is before the commit. */
+  chat: ChatRecord;
+  /** The record of the chat that the commit writes before the record of the group. */
+  next: ChatRecord;
+  /** The record of the chat that the commit writes after the record of the group. */
+  settled: ChatRecord;
+  /** The record of the group that the commit is applied to: it holds the accounts of `next`. */
+  record: GroupRecord;
+  /** The record of the group whose members and accounts get the pending events of the commit. */
+  before: GroupRecord;
+  proposals: CommitProposal[];
 }
 
 /**
@@ -255,8 +390,14 @@ export async function checkCommit(
 
   const found = await groups.read(commit.groupId);
   if (!found.ok) return found;
-  const record = found.value;
+  return checkProposals(pool, session, commit, found.value, new Map());
+}
 
+/**
+ * Checks the epoch of a commit and the member of its session against the
+ * record of its group.
+ */
+function checkCommitter(session: Session, commit: CommitFrame, record: GroupRecord): Outcome<void> {
   if (record.broken) return brokenGroup();
   if (commit.epoch !== record.epoch) {
     return failure("conflict", "The epoch of the commit is not the epoch of the group.");
@@ -270,10 +411,26 @@ export async function checkCommit(
   if (!isGroupMember(record, session)) {
     return failure("forbidden", "The member of the session is not a member of the group.");
   }
+  return success(undefined);
+}
 
-  // The lists of the accounts that this commit has read. The map lives for
-  // one call of the function: the next commit reads the pool again.
-  const lists = new Map<string, KeyPackage[]>();
+/**
+ * Checks the proposals of a commit against the record of its group and the
+ * key packages that the member of the session has taken.
+ *
+ * `lists` holds the lists of the key packages that the commit has read: it
+ * lives for one commit, and the next commit reads the pool again.
+ */
+async function checkProposals(
+  pool: KeyPackagePool,
+  session: Session,
+  commit: CommitFrame,
+  record: GroupRecord,
+  lists: Map<string, KeyPackage[]>,
+): Promise<Outcome<CommitProposal[]>> {
+  const committer = checkCommitter(session, commit, record);
+  if (!committer.ok) return committer;
+
   const proposals: CommitProposal[] = [];
   for (const proposal of commit.proposals) {
     if (proposal.kind === "add") {
@@ -311,8 +468,10 @@ export async function checkCommit(
  *
  * An add proposal sets the state of its key package to `used` in the pool and
  * appends its leaf to the members, a remove proposal takes its leaf out of
- * the members, and an update proposal changes nothing in the record. The
- * proposals are applied in their order. The record of the group is written
+ * the members, and an update proposal changes nothing in the record. Every
+ * remove proposal is applied before every add proposal, as the protocol
+ * applies them: a leaf that a commit removes and adds again is a member of
+ * the new epoch. The record of the group is written
  * after the key packages, and the function gives the record that it wrote.
  *
  * A commit is accepted as a whole: when a key package is not in the taken
@@ -325,6 +484,13 @@ export async function checkCommit(
  * record that the check read. Two calls that use the same key package run one
  * after the other, so that a key package enters one group only.
  *
+ * `taker` is the member that commits with the accounts that the add proposals
+ * of the frame name for their key packages, which the check read from the
+ * session and the frame: the key package of such a proposal is looked up in
+ * the taken list of that account for that member first. A call without it
+ * looks for the key package in the taken lists of the members of the record
+ * alone.
+ *
  * The function trusts the record it is given: it reads no record of the
  * store. A caller that accepts a commit of a group holds the turn of the
  * group, so that the record it read is the record it writes back, and the
@@ -336,25 +502,27 @@ export async function acceptCommit(
   pool: KeyPackagePool,
   record: GroupRecord,
   proposals: CommitProposal[],
+  taker?: CommitTaker,
 ): Promise<Outcome<GroupRecord>> {
   if (record.broken) return brokenGroup();
 
   let members = [...record.members];
   const marked: KeyPackage[] = [];
+  // The protocol applies the removals of a commit before its additions: a leaf that a commit removes and adds again is a member of the new epoch.
   for (const proposal of proposals) {
-    if (proposal.kind === "add") {
-      const item = await serialized(markings, proposal.keyPackage ?? "", () => markUsed(pool, record, proposal.keyPackage));
-      if (!item.ok) {
-        await restore(pool, marked);
-        return item;
-      }
-      marked.push(item.value);
-      // A leaf enters the members one time: a commit that names a leaf that
-      // is a member already keeps the list of the members as it is.
-      if (!members.includes(proposal.leaf)) members.push(proposal.leaf);
-    } else if (proposal.kind === "remove") {
-      members = members.filter((member) => member !== proposal.leaf);
+    if (proposal.kind === "remove") members = members.filter((member) => member !== proposal.leaf);
+  }
+  for (const proposal of proposals) {
+    if (proposal.kind !== "add") continue;
+    const item = await serialized(markings, proposal.keyPackage ?? "", () => markUsed(pool, record, proposal, taker));
+    if (!item.ok) {
+      await restore(pool, marked);
+      return item;
     }
+    marked.push(item.value);
+    // A leaf enters the members one time: a commit that names a leaf that
+    // is a member already keeps the list of the members as it is.
+    if (!members.includes(proposal.leaf)) members.push(proposal.leaf);
   }
 
   const next: GroupRecord = { ...record, epoch: record.epoch + 1, members };
@@ -398,35 +566,299 @@ export async function acceptCommit(
  * The commits of one group take the turn of the group: the second commit of
  * an epoch reads the record that the first one wrote.
  */
-export function commitHandler(groups: GroupStore, pool: KeyPackagePool, log?: EventLog, records?: RecordStore): FrameHandler {
+export function commitHandler(
+  groups: GroupStore,
+  pool: KeyPackagePool,
+  log?: EventLog,
+  records?: RecordStore,
+  chats?: ChatCommitStores,
+): FrameHandler {
   return (session: Session, frame: object): Promise<Outcome<object>> => {
     const fields = isRecord(frame) ? frame : {};
     const groupId = typeof fields.group_id === "string" ? fields.group_id : "";
+    const taker: CommitTaker = { member: session.member, accounts: namedAccounts(frame) };
     return withGroupLock(groupId, async () => {
       const known = await groups.read(groupId);
       if (!known.ok) return known;
 
-      const checked = await checkCommit(groups, pool, session, frame);
-      if (!checked.ok) {
-        if (checked.kind === "failure" && checked.reason !== "protocol") {
-          return success({ type: "commit_result", group_id: known.value.id, epoch: known.value.epoch, code: checked.reason });
-        }
-        return checked;
+      // The answer to an accepted commit and the events of the commit. The commit is accepted: the record of the group is at its new epoch, and the answer says so whatever becomes of its events.
+      const finish = async (accepted: GroupRecord, before: GroupRecord, proposals: CommitProposal[]): Promise<Outcome<object>> => {
+        const answer = { type: "commit_result", group_id: accepted.id, epoch: accepted.epoch };
+        if (log === undefined) return success(answer);
+
+        const payload = typeof fields.payload === "string" ? fields.payload : "";
+        const numbered = await numberEvents(log, accepted, session.member, payload, proposals);
+        if (records !== undefined) await queueEvents(records, before, numbered);
+        return success(answer);
+      };
+
+      if (known.value.kind === CHAT_KIND) {
+        const checkedChat = await checkChat(pool, chats, session, frame, known.value);
+        if (!checkedChat.ok) return refused(known.value, checkedChat);
+        const acceptedChat = await acceptChatCommit(groups, pool, chats, checkedChat.value, taker);
+        if (!acceptedChat.ok) return acceptedChat;
+        return finish(acceptedChat.value, checkedChat.value.before, checkedChat.value.proposals);
       }
 
-      const accepted = await acceptCommit(groups, pool, known.value, checked.value);
+      const checked = await checkCommit(groups, pool, session, frame);
+      if (!checked.ok) return refused(known.value, checked);
+
+      const accepted = await acceptCommit(groups, pool, known.value, checked.value, taker);
       if (!accepted.ok) return accepted;
-
-      // The commit is accepted: the record of the group is at its new epoch, and the answer says so whatever becomes of its events.
-      const answer = { type: "commit_result", group_id: accepted.value.id, epoch: accepted.value.epoch };
-      if (log === undefined) return success(answer);
-
-      const payload = typeof fields.payload === "string" ? fields.payload : "";
-      const numbered = await numberEvents(log, accepted.value, session.member, payload, checked.value);
-      if (records !== undefined) await queueEvents(records, known.value, numbered);
-      return success(answer);
+      return finish(accepted.value, known.value, checked.value);
     });
   };
+}
+
+/**
+ * The answer to a commit whose check failed: a `commit_result` frame with the
+ * epoch of the group and the code of the failure, or the failure of a
+ * malformed frame, which the table turns into an `error` frame.
+ */
+function refused(record: GroupRecord, outcome: Failure | Unknown): Outcome<object> {
+  if (outcome.kind === "failure" && outcome.reason !== "protocol") {
+    return success({ type: "commit_result", group_id: record.id, epoch: record.epoch, code: outcome.reason });
+  }
+  return outcome;
+}
+
+/**
+ * Checks a commit of a chat against the record of its group, the record of
+ * its chat and the grants of the accounts that it adds.
+ *
+ * The function reads the record of the chat, the key packages that the
+ * committer has taken, the device records of the leaves that the commit
+ * removes and the grants of the accounts that the commit adds. It writes
+ * nothing: a commit that fails a check leaves the chat, the group and the pool
+ * as they were.
+ *
+ * The caller holds the turn of the group.
+ */
+async function checkChat(
+  pool: KeyPackagePool,
+  stores: ChatCommitStores | undefined,
+  session: Session,
+  frame: object,
+  record: GroupRecord,
+): Promise<Outcome<CheckedChatCommit>> {
+  const read = readCommitFrame(frame);
+  if (!read.ok) return read;
+  const commit = read.value;
+
+  const committer = checkCommitter(session, commit, record);
+  if (!committer.ok) return committer;
+
+  if (stores === undefined) return failure("not_found", "There is no chat of this identifier.");
+  const found = await stores.chats.read(record.id);
+  if (!found.ok) return found;
+  const chat = found.value;
+
+  // A commit that removes a leaf and adds it again replaces the leaf: the gateway accepts that only while the leaf is a leaf to replace.
+  const addedLeaves = new Set(commit.proposals.filter((proposal) => proposal.kind === "add").map((proposal) => proposal.leaf));
+  const removedLeaves = commit.proposals.filter((proposal) => proposal.kind === "remove").map((proposal) => proposal.leaf);
+  if (removedLeaves.some((leaf) => addedLeaves.has(leaf) && !chat.replace.includes(leaf))) {
+    return failure("forbidden", "The leaf is not a leaf to replace.");
+  }
+
+  // The lists of the key packages that this commit reads, for the accounts of the proposals and for their checks.
+  const lists = new Map<string, KeyPackage[]>();
+  const added: string[] = [];
+  const leaves: string[] = [];
+  for (const proposal of commit.proposals) {
+    if (proposal.kind === "add") {
+      const item = await takenKeyPackage(pool, session.member, proposal, record, lists);
+      if (!item.ok) return item;
+      if (item.value === null) {
+        return failure("forbidden", "The key package is not in the taken list of the committer.");
+      }
+      added.push(item.value.account);
+    } else if (proposal.kind === "remove") {
+      leaves.push(proposal.leaf);
+    }
+  }
+
+  const owners = await leafAccounts(stores.devices, chat.accounts, leaves);
+  if (!owners.ok) return owners;
+  // A leaf without a device record has no account that the gateway knows. A member removes it only for an account that left: its
+  // proposal names that account, and each client checks the account of the leaf in the ratchet tree.
+  const unknownLeaf = commit.proposals.some(
+    (proposal) =>
+      proposal.kind === "remove" && !owners.value.has(proposal.leaf) && (proposal.account === null || !chat.left.includes(proposal.account)),
+  );
+  if (unknownLeaf && !isChatAdmin(chat, session.account)) {
+    return failure("forbidden", "Only an admin changes the members of a chat.");
+  }
+  // The account of a leaf that has a device record is the account of that record, and a proposal that names another account is refused. The leaf of a proposal without a device record belongs to no account that the gateway knows, so the account that the proposal names leaves the chat with its leaf, unless the same commit adds it.
+  const removed = new Set(owners.value.values());
+  for (const proposal of commit.proposals) {
+    if (proposal.kind !== "remove" || proposal.account === null) continue;
+    const owner = owners.value.get(proposal.leaf);
+    if (owner !== undefined) {
+      if (proposal.account !== owner) return failure("forbidden", "The account of the leaf is not the account of its device.");
+    } else if (!added.includes(proposal.account)) {
+      removed.add(proposal.account);
+    }
+  }
+
+  // A member that is no admin commits only for a reason that the proposals tell: it removes leaves of the accounts that left, or it
+  // replaces leaves to replace while the leaf of every admin is a leaf to replace. A commit without a proposal has no reason, and the
+  // gateway cannot read its payload.
+  const admin = isChatAdmin(chat, session.account);
+  const repair = !admin && added.length > 0 ? await checkRepair(stores.devices, chat, record, commit, added, owners.value) : null;
+  if (repair !== null && !repair.ok) return repair;
+  if (!admin && repair === null && removed.size === 0) {
+    return failure("forbidden", "A member commits only the removal of the leaves of an account that left or the replacement of a leaf to replace.");
+  }
+  const next = await checkChatCommit(chat, session.account, repair === null ? added : [], repair === null ? [...removed] : [], stores.grants);
+  if (!next.ok) return next;
+
+  // The record of the group gets the accounts of the chat that did not leave it after the commit.
+  const wanted: GroupRecord = { ...record, accounts: next.value.accounts.filter((account) => !next.value.left.includes(account)) };
+  const checked = await checkProposals(pool, session, commit, wanted, lists);
+  if (!checked.ok) return checked;
+
+  const epoch = record.epoch + 1;
+  const welcomed = checked.value.some((proposal) => proposal.kind === "add" && proposal.welcome !== undefined);
+  // An entry of the epoch of the commit is replaced: a commit whose record of the group was never written must not refuse the tree of its
+  // epoch to the commit that takes that epoch.
+  const epochs = welcomed ? [...next.value.epochs.filter((entry) => entry.epoch !== epoch), { epoch, committer: session.account }] : next.value.epochs;
+  // The first record of the chat keeps the leaves to replace and the reports as they were, because the record of the group is not written
+  // yet: a leaf that the commit replaces is a leaf to replace as long as the group holds the old epoch. An account that left the chat and
+  // whose leaf the commit removes stays in `left`, so that the committer can send its commit again.
+  const first: ChatRecord = {
+    ...next.value,
+    left: [...next.value.left, ...chat.left.filter((account) => !next.value.accounts.includes(account))],
+    replace: chat.replace,
+    reported: chat.reported,
+    epochs,
+  };
+  // The leaves that the commit removes are no leaves to replace, and no report that one of them sent before the commit is remembered.
+  const settled: ChatRecord = {
+    ...next.value,
+    replace: next.value.replace.filter((leaf) => !removedLeaves.includes(leaf)),
+    reported: next.value.reported.map((entry) => (removedLeaves.includes(entry.leaf) ? { ...entry, again: false } : entry)),
+    epochs,
+  };
+
+  // The pending events of the commit go to the members that the group had before the commit, and the pending event of a welcome to its new member: both are found among the accounts of the group before and after the commit.
+  const accounts = [...record.accounts, ...added.filter((account) => !record.accounts.includes(account))];
+  return success({ chat, next: first, settled, record: wanted, before: { ...record, accounts }, proposals: checked.value });
+}
+
+/**
+ * Applies a commit of a chat that passed every check: it writes the record of
+ * the chat, then the record of the group, then the record of the chat again,
+ * and gives the record of the group at its new epoch.
+ *
+ * The first record of the chat holds the accounts of the commit and keeps the
+ * leaves to replace. If the record of the group is not written, the record of
+ * the chat is written back as it was and the function gives the failure of
+ * the write of the group.
+ *
+ * The second record of the chat takes the leaves that the commit removes out
+ * of the leaves to replace. A failure of its write is written to the log and
+ * changes no answer, because the commit is accepted: the leaves stay leaves
+ * to replace, which can cost one more replacement and stops no chat.
+ *
+ * The caller holds the turn of the group.
+ */
+async function acceptChatCommit(
+  groups: GroupStore,
+  pool: KeyPackagePool,
+  stores: ChatCommitStores | undefined,
+  checked: CheckedChatCommit,
+  taker?: CommitTaker,
+): Promise<Outcome<GroupRecord>> {
+  if (stores === undefined) return failure("not_found", "There is no chat of this identifier.");
+  const saved = await stores.chats.save(checked.next);
+  if (!saved.ok) return saved;
+  const accepted = await acceptCommit(groups, pool, checked.record, checked.proposals, taker);
+  if (!accepted.ok) {
+    const restored = await stores.chats.save(checked.chat);
+    if (!restored.ok) logEvent("error", "chat_record_not_restored", { groupId: checked.record.id, reason: reasonOf(restored) });
+    return accepted;
+  }
+  const settled = await stores.chats.save(checked.settled);
+  if (!settled.ok) logEvent("error", "chat_record_not_settled", { groupId: checked.record.id, reason: reasonOf(settled) });
+  return accepted;
+}
+
+/**
+ * Checks the commit of a member of a chat that is no admin and that adds key
+ * packages: it replaces leaves to replace, and nothing else.
+ *
+ * The leaf of every admin of the chat must be a leaf to replace, because an
+ * admin whose leaf is no leaf to replace replaces it. Each leaf that the
+ * commit removes is a leaf to replace of an account that is in the chat and
+ * that did not leave it, each account that loses a leaf gets a key package of
+ * that account, and no proposal of another kind is in the commit.
+ *
+ * `added` holds the accounts of the key packages of the commit and `owners`
+ * the accounts of the leaves that it removes.
+ */
+async function checkRepair(
+  devices: DeviceStore,
+  chat: ChatRecord,
+  record: GroupRecord,
+  commit: CommitFrame,
+  added: string[],
+  owners: Map<string, string>,
+): Promise<Outcome<void>> {
+  const leaves: string[] = [];
+  for (const account of chat.admins) {
+    const listed = await devices.list(account);
+    if (!listed.ok) return listed;
+    for (const device of listed.value) {
+      if (record.members.includes(device.deviceId)) leaves.push(device.deviceId);
+    }
+  }
+  if (!leaves.every((leaf) => chat.replace.includes(leaf))) return noRepair();
+
+  const removed: string[] = [];
+  for (const proposal of commit.proposals) {
+    if (proposal.kind === "add") continue;
+    const owner = owners.get(proposal.leaf);
+    if (proposal.kind !== "remove" || owner === undefined || !chat.replace.includes(proposal.leaf) || chat.left.includes(owner)) return noRepair();
+    removed.push(owner);
+  }
+  if (removed.length !== added.length) return noRepair();
+  const rest = [...added];
+  for (const account of removed) {
+    const index = rest.indexOf(account);
+    if (index === -1) return noRepair();
+    rest.splice(index, 1);
+  }
+  return success(undefined);
+}
+
+/** The failure of a commit of a member that is no repair of its chat. */
+function noRepair(): Failure {
+  return failure("forbidden", "A member replaces a leaf to replace with a device of its account, and only while the leaf of every admin is a leaf to replace.");
+}
+
+/**
+ * Reads the account of each leaf that a commit removes: the account of the
+ * chat whose device record is the record of the leaf.
+ *
+ * A leaf whose device record is the record of no account of the chat is not
+ * in the answer. A device record that cannot be read gives the failure of the
+ * store.
+ */
+async function leafAccounts(devices: DeviceStore, accounts: string[], leaves: string[]): Promise<Outcome<Map<string, string>>> {
+  const owners = new Map<string, string>();
+  for (const leaf of leaves) {
+    if (owners.has(leaf)) continue;
+    for (const account of accounts) {
+      const device = await devices.read(`${account}/${leaf}`);
+      if (device.ok) {
+        if (device.value.deviceId === leaf && device.value.account === account) owners.set(leaf, account);
+        break;
+      }
+      if (device.kind === "failure" && device.reason === "not_found") continue;
+      return device;
+    }
+  }
+  return success(owners);
 }
 
 /** The events of an accepted commit that the log numbered, in the order of their numbers. */
@@ -514,7 +946,12 @@ async function queueEvent(records: RecordStore, before: GroupRecord, event: Grou
  * text of a commit and no text of a welcome.
  */
 function report(step: string, groupId: string, number: number | null, kind: string, outcome: Failure | Unknown): void {
-  logEvent("error", "group_event_not_queued", { step, groupId, number, kind, reason: outcome.kind === "failure" ? outcome.reason : outcome.cause });
+  logEvent("error", "group_event_not_queued", { step, groupId, number, kind, reason: reasonOf(outcome) });
+}
+
+/** The reason of an outcome that is not a success. */
+function reasonOf(outcome: Failure | Unknown): string {
+  return outcome.kind === "failure" ? outcome.reason : outcome.cause;
 }
 
 /** The markings of each key package that run at this moment, by the identifier of the key package. */
@@ -546,28 +983,62 @@ function settled(): undefined {
 /**
  * Sets the state of the key package of an add proposal to `used`.
  *
- * The function looks for the key package in the taken lists of the members of
- * the group, over the accounts of the group and, for a service group, of its
- * service, and it reads each list from the pool. It gives the key package as
- * it was in the state `taken`, or the failure of the pool, or
+ * The key package of a proposal that names its account is in the taken list
+ * of that account for the member that commits, and in no other list: the
+ * function reads that list first. It then looks for the key package in the
+ * taken lists of the members of the group, over the accounts of the group and,
+ * for a service group, of its service, and it reads each list from the pool.
+ * It gives the key package as it was in the state `taken`, or the failure of
+ * the pool, or
  * `failure("forbidden", "The key package is not in the taken list of the committer.")`
  * when no member of the group has taken a key package of that identifier.
  */
-async function markUsed(pool: KeyPackagePool, record: GroupRecord, id: string | null): Promise<Outcome<KeyPackage>> {
-  if (id !== null) {
-    for (const account of accountsOf(record)) {
-      for (const member of record.members) {
-        const listed = await pool.taken(account, member);
-        if (!listed.ok) return listed;
-        const item = listed.value.find((entry) => entry.id === id);
-        if (item === undefined) continue;
-        const marked = await pool.setState({ ...item, state: "used" });
-        if (!marked.ok) return marked;
-        return success(item);
-      }
-    }
+async function markUsed(pool: KeyPackagePool, record: GroupRecord, proposal: CommitProposal, taker?: CommitTaker): Promise<Outcome<KeyPackage>> {
+  const id = proposal.keyPackage;
+  if (id === null) return notTaken();
+  const lists: [string, string][] = [];
+  if (taker !== undefined) {
+    const named = taker.accounts.get(id);
+    if (named !== undefined) lists.push([named, taker.member]);
   }
+  for (const account of accountsOf(record)) {
+    for (const member of record.members) lists.push([account, member]);
+  }
+  for (const [account, member] of lists) {
+    const listed = await pool.taken(account, member);
+    if (!listed.ok) return listed;
+    const item = listed.value.find((entry) => entry.id === id);
+    if (item === undefined) continue;
+    const marked = await pool.setState({ ...item, state: "used" });
+    if (!marked.ok) return marked;
+    return success(item);
+  }
+  return notTaken();
+}
+
+/** The failure of a key package that is in no taken list of the members of the group. */
+function notTaken(): Outcome<KeyPackage> {
   return failure("forbidden", "The key package is not in the taken list of the committer.");
+}
+
+/**
+ * The accounts that the add proposals of a frame name for their key packages,
+ * by identifier of the key package.
+ *
+ * A proposal that names no account, and a frame whose proposals are not a
+ * list of objects, name no account: the acceptance then looks for their key
+ * packages in the taken lists of the members of the group alone.
+ */
+function namedAccounts(frame: object): Map<string, string> {
+  const named = new Map<string, string>();
+  const fields = isRecord(frame) ? frame : {};
+  if (!Array.isArray(fields.proposals)) return named;
+  for (const entry of fields.proposals) {
+    if (!isRecord(entry)) continue;
+    const { kind, key_package: keyPackage, account } = entry;
+    if (kind === "add" && typeof keyPackage === "string" && typeof account === "string") named.set(keyPackage, account);
+  }
+  return named;
 }
 
 /**
@@ -628,6 +1099,11 @@ function readCommitFrame(frame: object): Outcome<CommitFrame> {
  * An add proposal may carry the key `welcome`, whose value must be a base64url
  * text that is not empty: a key with any other value makes the proposal not a
  * proposal, and the frame malformed.
+ *
+ * A remove proposal may carry the key `account`, whose value must be a name:
+ * a key with any other value makes the proposal not a proposal, and the frame
+ * malformed. An update proposal carries no account, and its key `account` is
+ * not read.
  */
 function readProposal(value: unknown): ReadProposal | null {
   if (!isRecord(value)) return null;
@@ -652,7 +1128,11 @@ function readProposal(value: unknown): ReadProposal | null {
   // other proposal carries a key package, and no other proposal carries a
   // welcome, whose key is not read here.
   if (keyPackage !== null) return null;
-  return { kind, leaf, keyPackage: null, account: null, welcome: null };
+  // The account of the leaf of a remove proposal is optional: a proposal
+  // without it names no account, like an add proposal without an account.
+  if (kind !== "remove" || account === undefined || account === null) return { kind, leaf, keyPackage: null, account: null, welcome: null };
+  if (typeof account !== "string" || !isName(account)) return null;
+  return { kind, leaf, keyPackage: null, account, welcome: null };
 }
 
 /**

@@ -84,6 +84,10 @@
  *
  * ## The late receipt
  *
+ * A member without a session has no receipt that can be late: it gets its
+ * message alert at once, whatever the sessions of the other members of its
+ * group are.
+ *
  * A member with an open session receives the message on its session and gets
  * a message alert only when a receipt is late: the receipt log of
  * `src/messaging/delivery.ts` holds a send for a pending message of the member
@@ -119,6 +123,32 @@
  * answer of the store of the revocations, ends the function before it sends
  * anything.
  *
+ * ## The block of a sender
+ *
+ * An account that blocked the account of a sender gets no push notification
+ * for a message of that sender (MSG-50). The block is read from the optional
+ * `blocks` store of the request functions, for the account of the device and
+ * for the account of the sender of the message that the alert names, in the
+ * turn of the request and before the alert is sent. A blocked message gets no
+ * record of a request, and its event waits for the device as before.
+ *
+ * The account of the sender is the account that the record of the message
+ * keeps. A record that was written before the account was kept has none: the
+ * account is then the account of the member that the record names, which
+ * `accountOfMember` of `src/messaging/queue.ts` finds as it finds the account
+ * of a pending event.
+ *
+ * A sender whose account is not known, because the record of the message does
+ * not keep it and the member is no member of the group any more, gets no push
+ * notification at a device whose account blocked any sender. A device whose
+ * account blocked no sender gets the alert of such a message as before. A
+ * store that cannot tell whether the sender is blocked, or whether the account
+ * of the device blocked any sender, sends no push notification for the
+ * message.
+ *
+ * The block changes nothing else: the request functions read no other record
+ * and give no other answer because of a block.
+ *
  * ## The limits
  *
  * Two limits of the configuration reach the fallback: the seconds after the
@@ -141,9 +171,10 @@ import { DEFAULT_EVENT_RESEND_SECONDS, DEFAULT_MAX_DISPLAY_TEXT_CHARACTERS } fro
 import { openEventLog } from "../groups/events.ts";
 import type { GroupRecord } from "../groups/groups.ts";
 import { logEvent } from "../logger.ts";
+import type { BlockStore } from "../messaging/blocks.ts";
 import { openReceiptLog } from "../messaging/delivery.ts";
 import type { MessageRecord } from "../messaging/publish.ts";
-import { pendingEventOf, pendingEventsOf, type PendingEvent } from "../messaging/queue.ts";
+import { accountOfMember, pendingEventIds, pendingEventOf, pendingEventsOf, pendingEventsOfIds, type PendingEvent } from "../messaging/queue.ts";
 import { failure, success, unknown, type Failure, type Outcome, type Unknown } from "../result.ts";
 import type { SessionRegistry } from "../session/registry.ts";
 import type { DeviceRecord, DeviceStore } from "../store/devices.ts";
@@ -256,10 +287,14 @@ interface Served {
   device: DeviceRecord;
 }
 
-/** What the fallback reads of the record of a message: its display text and its expiry time. */
+/** What the fallback reads of the record of a message: its display text, its expiry time and its sender. */
 interface StoredMessage {
   displayText: string | null;
   expiresAt: number;
+  /** The member that sent the message. */
+  sender: string;
+  /** The account of the sender, and `null` for a record that was written before the account was kept. */
+  senderAccount: string | null;
 }
 
 /** What one call of `requestLateAlerts` reads once for each group and for each account. */
@@ -281,6 +316,8 @@ interface LateCall {
   served: Set<string>;
   /** The limits of the call. */
   limits: AlertLimits;
+  /** The blocks of the accounts, or `undefined` when the call reads no block. */
+  blocks: BlockStore | undefined;
 }
 
 /** The requests of one alert that run at this moment, by record store and by identifier of the request. */
@@ -320,7 +357,8 @@ const running = new WeakMap<RecordStore, Map<string, Promise<void>>>();
  * `failure("invalid", "The message is not a message of the group.")`.
  *
  * The `limits` are the seconds of a late receipt and the characters of a
- * display text, which default to 30 seconds and 128 characters.
+ * display text, which default to 30 seconds and 128 characters. The `blocks`
+ * are the blocks of the accounts, which default to no block.
  */
 export async function requestMessageAlerts(
   records: RecordStore,
@@ -332,6 +370,7 @@ export async function requestMessageAlerts(
   message: MessageRecord,
   group: GroupRecord,
   limits: AlertLimits = DEFAULT_ALERT_LIMITS,
+  blocks?: BlockStore,
 ): Promise<Outcome<number>> {
   if (message.groupId !== group.id) return mismatch();
 
@@ -353,6 +392,8 @@ export async function requestMessageAlerts(
   const revoked = new Map<string, boolean>();
   const allowed: Served[] = [];
   for (const entry of served) {
+    // A device without a token and a device whose platform has no adapter get no alert: the queue of such a member is not read.
+    if (entry.device.token === null || !adapters.has(entry.device.platform)) continue;
     const accountRevoked = await isRevoked(revocations, revoked, entry.device.account);
     if (!accountRevoked.ok) return accountRevoked;
     if (!accountRevoked.value) allowed.push(entry);
@@ -370,7 +411,18 @@ export async function requestMessageAlerts(
     late = due.value;
   }
 
-  const outcomes = await Promise.all(allowed.map((entry) => messageAlert(records, adapters, entry, group.id, message.topic, numbers.value, late, now, limits)));
+  // The queue is listed one time for all the members.
+  const ids = await pendingEventIds(records);
+  if (!ids.ok) return ids;
+
+  const outcomes = await Promise.all(
+    allowed.map((entry) => {
+      // Only a member with an open session receives the messages on its session. A member without a session has no receipt that
+      // can be late, so it gets its alert at once whatever the sessions of the other members are.
+      const open = registry.ofDevice(entry.device.account, entry.member).length > 0;
+      return messageAlert(records, adapters, entry, group, message.topic, numbers.value, open ? late : null, now, limits, blocks, ids.value);
+    }),
+  );
   return settle(outcomes);
 }
 
@@ -383,6 +435,8 @@ export async function requestMessageAlerts(
  * device token, a device whose platform has no adapter and a device of a
  * revoked account get none. A store of the revocations that cannot tell whether
  * the recipient is revoked gives its failure.
+ *
+ * A message of a chat has no recipient and gets no offline alert.
  *
  * A device outside the group cannot receive the message on a session, so an
  * open session does not keep the offline alert from it (MSG-38). The registry
@@ -406,7 +460,8 @@ export async function requestMessageAlerts(
  * `failure("invalid", "The message is not a message of the group.")`.
  *
  * The `limits` are the seconds of a late receipt and the characters of a
- * display text, which default to 30 seconds and 128 characters.
+ * display text, which default to 30 seconds and 128 characters. The `blocks`
+ * are the blocks of the accounts, which default to no block.
  */
 export async function requestOfflineAlerts(
   records: RecordStore,
@@ -418,8 +473,11 @@ export async function requestOfflineAlerts(
   group: GroupRecord,
   clock?: Clock,
   limits: AlertLimits = DEFAULT_ALERT_LIMITS,
+  blocks?: BlockStore,
 ): Promise<Outcome<number>> {
   if (message.groupId !== group.id) return mismatch();
+  // A message of a chat has no recipient: no device of a recipient is outside the group of the message.
+  if (message.recipient === "") return success(0);
 
   const recipientRevoked = await revocations.isRevoked(message.recipient);
   if (!recipientRevoked.ok) return recipientRevoked;
@@ -431,7 +489,7 @@ export async function requestOfflineAlerts(
   const members = new Set(group.members);
   const now = (clock ?? systemClock()).now();
   const outside = listed.value.filter((device) => !members.has(device.deviceId));
-  const outcomes = await Promise.all(outside.map((device) => offlineAlert(records, adapters, device, message, group.id, now, limits)));
+  const outcomes = await Promise.all(outside.map((device) => offlineAlert(records, adapters, device, message, group, now, limits, blocks)));
   return settle(outcomes);
 }
 
@@ -471,7 +529,8 @@ export async function requestOfflineAlerts(
  * failure of the receipt log ends the function before it sends anything.
  *
  * The `limits` are the seconds of a late receipt and the characters of a
- * display text, which default to 30 seconds and 128 characters.
+ * display text, which default to 30 seconds and 128 characters. The `blocks`
+ * are the blocks of the accounts, which default to no block.
  */
 export async function requestLateAlerts(
   records: RecordStore,
@@ -481,6 +540,7 @@ export async function requestLateAlerts(
   clock: Clock,
   readGroup: (id: string) => Promise<Outcome<GroupRecord>>,
   limits: AlertLimits = DEFAULT_ALERT_LIMITS,
+  blocks?: BlockStore,
 ): Promise<Outcome<number>> {
   const now = clock.now();
   const late = await openReceiptLog(records, limits.resendSeconds).late(now);
@@ -499,6 +559,7 @@ export async function requestLateAlerts(
     revoked: new Map(),
     served: new Set(),
     limits,
+    blocks,
   };
   const outcomes = await Promise.all(late.value.map((id) => lateAlert(call, id)));
   return settle(outcomes);
@@ -556,7 +617,8 @@ export async function removeStaleAlertRequests(records: RecordStore, clock: Cloc
  * `logEvent`. The alerts that were requested before a failure stay recorded.
  *
  * The `limits` are the seconds of a late receipt and the characters of a
- * display text, which default to 30 seconds and 128 characters.
+ * display text, which default to 30 seconds and 128 characters. The `blocks`
+ * are the blocks of the accounts, which default to no block.
  */
 export function createAlertPublisher(
   records: RecordStore,
@@ -567,6 +629,7 @@ export function createAlertPublisher(
   clock: Clock,
   readGroup: (id: string) => Promise<Outcome<GroupRecord>>,
   limits: AlertLimits = DEFAULT_ALERT_LIMITS,
+  blocks?: BlockStore,
 ): (message: MessageRecord) => Promise<void> {
   return async (message: MessageRecord): Promise<void> => {
     try {
@@ -574,8 +637,8 @@ export function createAlertPublisher(
       if (!group.ok) return;
 
       const [messageAlerts, offlineAlerts] = await Promise.all([
-        requestMessageAlerts(records, registry, devices, adapters, revocations, clock, message, group.value, limits),
-        requestOfflineAlerts(records, registry, devices, adapters, revocations, message, group.value, clock, limits),
+        requestMessageAlerts(records, registry, devices, adapters, revocations, clock, message, group.value, limits, blocks),
+        requestOfflineAlerts(records, registry, devices, adapters, revocations, message, group.value, clock, limits, blocks),
       ]);
       report(message, MESSAGE_ALERT, messageAlerts);
       report(message, OFFLINE_ALERT, offlineAlerts);
@@ -597,26 +660,30 @@ export function createAlertPublisher(
  * The alert names the newest pending message of the member in the group and
  * on the topic. A member with an open session, whose late events are the
  * `late` set, gets the alert only when a pending message of the group and the
- * topic is late.
+ * topic is late. The `late` set is `null` for a member without a session,
+ * which gets the alert at once. The pending events of the member are read
+ * from the `ids` of the queue that the caller listed for all the members.
  */
 async function messageAlert(
   records: RecordStore,
   adapters: Map<string, PushSender>,
   { member, device }: Served,
-  groupId: string,
+  group: GroupRecord,
   topic: string,
   numbers: Set<number>,
   late: Set<string> | null,
   now: number,
   limits: AlertLimits,
+  blocks: BlockStore | undefined,
+  ids: readonly string[],
 ): Promise<Outcome<boolean>> {
   try {
-    const waiting = await waitingEvents(records, device.account, member, groupId, topic, now);
+    const waiting = await waitingEvents(records, device.account, member, group.id, topic, now, ids);
     if (!waiting.ok) return waiting;
 
     const newest = newestMessage(waiting.value, numbers);
     if (newest === null) return success(false);
-    if (late !== null && !waiting.value.some((event) => numbers.has(event.number) && late.has(eventId(device.account, member, groupId, event.number)))) {
+    if (late !== null && !waiting.value.some((event) => numbers.has(event.number) && late.has(eventId(device.account, member, group.id, event.number)))) {
       // The receipts of the member are not late: it receives the messages on its session.
       return success(false);
     }
@@ -624,7 +691,7 @@ async function messageAlert(
     const alert: Alert = {
       kind: MESSAGE_ALERT,
       device,
-      groupId,
+      groupId: group.id,
       messageId: newest.messageId,
       topic: newest.topic,
       sequence: newest.sequence,
@@ -634,7 +701,7 @@ async function messageAlert(
         topic: newest.topic,
       },
     };
-    return await requestAlert(records, adapters, alert, now, limits.maxDisplayTextCharacters);
+    return await requestAlert(records, adapters, alert, now, limits.maxDisplayTextCharacters, blocks, group);
   } catch {
     return unknown(THREW);
   }
@@ -646,15 +713,16 @@ async function offlineAlert(
   adapters: Map<string, PushSender>,
   device: DeviceRecord,
   message: MessageRecord,
-  groupId: string,
+  group: GroupRecord,
   now: number,
   limits: AlertLimits,
+  blocks: BlockStore | undefined,
 ): Promise<Outcome<boolean>> {
   try {
     const alert: Alert = {
       kind: OFFLINE_ALERT,
       device,
-      groupId,
+      groupId: group.id,
       messageId: message.id,
       topic: null,
       sequence: null,
@@ -664,7 +732,7 @@ async function offlineAlert(
         topic: null,
       },
     };
-    return await requestAlert(records, adapters, alert, now, limits.maxDisplayTextCharacters);
+    return await requestAlert(records, adapters, alert, now, limits.maxDisplayTextCharacters, blocks, group);
   } catch {
     return unknown(THREW);
   }
@@ -687,7 +755,7 @@ async function lateAlert(call: LateCall, id: string): Promise<Outcome<boolean>> 
     if (parts.length !== 4 || account === undefined || member === undefined || groupId === undefined || number === undefined) return success(false);
     if (!/^\d+$/.test(number) || member.startsWith(SERVICE_MEMBER)) return success(false);
 
-    const { records, devices, adapters, revocations, readGroup, now, limits } = call;
+    const { records, devices, adapters, revocations, readGroup, now, limits, blocks } = call;
     const pending = await pendingEventOf(records, account, member, groupId, Number(number));
     if (!pending.ok) {
       // A receipt, the expiry or the removal of the device took the event out of the queue after the receipt log listed it.
@@ -738,7 +806,7 @@ async function lateAlert(call: LateCall, id: string): Promise<Outcome<boolean>> 
         topic: newest.topic,
       },
     };
-    return await requestAlert(records, adapters, alert, now, limits.maxDisplayTextCharacters);
+    return await requestAlert(records, adapters, alert, now, limits.maxDisplayTextCharacters, blocks, record);
   } catch {
     return unknown(THREW);
   }
@@ -762,6 +830,18 @@ async function lateAlert(call: LateCall, id: string): Promise<Outcome<boolean>> 
  *
  * The payload takes a display text of at most `maxDisplayTextCharacters`
  * characters.
+ *
+ * An account that blocked the account of the sender of the message gets no
+ * push notification for it (MSG-50): the `blocks` store is asked in the turn
+ * of the request, after the record of the message was read, and a blocked
+ * message leaves no record of a request. The account of the sender is the
+ * account that the record of the message keeps, so that the block holds when
+ * the sender is no member of the group any more. A record that does not keep
+ * it is a record of a message that was written before the account was kept:
+ * the account is found in the records of the group, and when it is not found
+ * the device gets no push notification if its account blocked any sender. A
+ * store that gives no success sends no push notification for the message and
+ * gives its failure.
  */
 async function requestAlert(
   records: RecordStore,
@@ -769,6 +849,8 @@ async function requestAlert(
   alert: Alert,
   requestedAt: number,
   maxDisplayTextCharacters: number,
+  blocks: BlockStore | undefined,
+  group: GroupRecord,
 ): Promise<Outcome<boolean>> {
   const { device } = alert;
   // A device without a token gets no push notification (PSH-14).
@@ -786,6 +868,28 @@ async function requestAlert(
     if (!stored.ok) return stored;
     // The message is gone or expired: nothing waits, and the request gets no record.
     if (stored.value === null || stored.value.expiresAt < requestedAt) return success(false);
+
+    if (blocks !== undefined) {
+      // The account of the sender is the account that the record of the message keeps. A record without it is a record
+      // of a message that was written before the account was kept, and the account of its sender is found in the
+      // records of the group: a sender that is no member of the group any more has no account that is known.
+      let sender = stored.value.senderAccount;
+      if (sender === null) {
+        const found = await accountOfMember(records, group, stored.value.sender);
+        if (!found.ok) return found;
+        sender = found.value;
+      }
+      if (sender !== null) {
+        const blocked = await blocks.has(device.account, sender);
+        if (!blocked.ok) return blocked;
+        if (blocked.value) return success(false);
+      } else {
+        // The account of the sender is not known: a device whose account blocked any sender gets no push notification for the message.
+        const blockedAny = await blocks.hasAny(device.account);
+        if (!blockedAny.ok) return blockedAny;
+        if (blockedAny.value) return success(false);
+      }
+    }
 
     const result = await send(adapter, device, payloadOf(alert, stored.value.displayText, maxDisplayTextCharacters), alert.options);
     const request: AlertRequest = {
@@ -907,7 +1011,10 @@ async function isRevoked(
  * message did not expire before `now`, in the order of the queue.
  *
  * A message that expired before `now` is not a message that waits. A member
- * without such event gives an empty list.
+ * without such event gives an empty list. With the `ids` of the queue that
+ * `pendingEventIds` gave, only the records of the member in the group are
+ * read; without them the function lists the queue and reads the records of
+ * the member in every group.
  */
 async function waitingEvents(
   records: RecordStore,
@@ -916,8 +1023,9 @@ async function waitingEvents(
   groupId: string,
   topic: string,
   now: number,
+  ids?: readonly string[],
 ): Promise<Outcome<PendingEvent[]>> {
-  const pending = await pendingEventsOf(records, account, member);
+  const pending = ids === undefined ? await pendingEventsOf(records, account, member) : await pendingEventsOfIds(records, ids, account, member, groupId);
   if (!pending.ok) {
     if (pending.kind === "failure" && pending.reason === "not_found") return success([]);
     return pending;
@@ -1068,7 +1176,7 @@ function parseAlertRequest(value: string): { groupId: string; messageId: string 
   return isName(groupId) && isName(messageId) ? { groupId, messageId } : null;
 }
 
-/** The display text and the expiry time of a record of a message, or `null` if the record is not the record of a message. */
+/** The display text, the expiry time and the sender of a record of a message, or `null` if the record is not the record of a message. */
 function parseStoredMessage(value: string): StoredMessage | null {
   let parsed: unknown;
   try {
@@ -1077,11 +1185,13 @@ function parseStoredMessage(value: string): StoredMessage | null {
     return null;
   }
   if (!isRecord(parsed)) return null;
-  const { displayText, expiresAt } = parsed;
+  const { displayText, expiresAt, sender, senderAccount } = parsed;
   if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return null;
+  if (typeof sender !== "string" || sender === "") return null;
   if (displayText !== undefined && displayText !== null && typeof displayText !== "string") return null;
+  if (senderAccount !== undefined && (typeof senderAccount !== "string" || !isName(senderAccount))) return null;
   // A record without the key, which is a record of a message of today or of a message whose sender gave no display text.
-  return { displayText: typeof displayText === "string" ? displayText : null, expiresAt };
+  return { displayText: typeof displayText === "string" ? displayText : null, expiresAt, sender, senderAccount: typeof senderAccount === "string" ? senderAccount : null };
 }
 
 /** A name that is a whole segment of the identifier of a record. */

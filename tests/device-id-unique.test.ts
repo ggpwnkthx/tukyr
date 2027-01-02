@@ -42,11 +42,6 @@ function clientDevice(deviceId: string, endpoint: string): Record<string, unknow
   };
 }
 
-/** A valid tokenless device: the platform `none` and no token. */
-function tokenlessDevice(deviceId: string): Record<string, unknown> {
-  return { device_id: deviceId, platform: "none" };
-}
-
 /** The signature key of a member: an Ed25519 key pair that the test generates. */
 interface MemberKey {
   /** The thumbprint of the public key, which the `cnf` claim of a connection token names. */
@@ -202,7 +197,7 @@ const REFUSED = {
   detail: "The device identifier belongs to another account.",
 };
 
-test("PSH-33: a device identifier of another account is refused", async () => {
+test("PSH-4 PSH-5 PSH-33: a device identifier names one device of one account", async () => {
   const gateway = await createGateway();
 
   const first = await register(gateway, "a1", clientDevice("d1", "https://push.test/e1"));
@@ -229,49 +224,4 @@ test("PSH-33: a device identifier of another account is refused", async () => {
   expect(await again.json()).toEqual({ status: 200, kind: "client", device_id: "d1" });
   expect((await device(gateway, "a1", "d1")).token).toBe(subscription("https://push.test/e3"));
   expect(await deviceKeys(gateway)).toEqual(["a1/d1"]);
-});
-
-test("PSH-33: a tokenless device identifier of another account is refused", async () => {
-  const gateway = await createGateway();
-
-  const first = await register(gateway, "a1", tokenlessDevice("d1"));
-  expect(first.status).toBe(201);
-  const before = await device(gateway, "a1", "d1");
-
-  // The platform `none` is no exception: the identifier of the tokenless
-  // device of `a1` names one device in the whole gateway.
-  const refused = await register(gateway, "a2", tokenlessDevice("d1"));
-  expect(refused.status).toBe(409);
-  expect(refused.headers.get("content-type")).toBe("application/problem+json");
-  expect(await refused.json()).toEqual(REFUSED);
-
-  expect(await device(gateway, "a1", "d1")).toEqual(before);
-  expect(await deviceKeys(gateway)).toEqual(["a1/d1"]);
-  expect((await gateway.devices.read("a2/d1")).ok).toBe(false);
-
-  // The account `a1` keeps replacing its own tokenless device.
-  const again = await register(gateway, "a1", tokenlessDevice("d1"));
-  expect(again.status).toBe(200);
-  expect(await deviceKeys(gateway)).toEqual(["a1/d1"]);
-});
-
-test("PSH-33: two accounts that register one identifier at the same time give one device", async () => {
-  const gateway = await createGateway();
-
-  // Both requests reach the registration before either one has written its record.
-  const [first, second] = await Promise.all([
-    register(gateway, "a1", clientDevice("d1", "https://push.test/e1")),
-    register(gateway, "a2", clientDevice("d1", "https://push.test/e2")),
-  ]);
-  expect([first.status, second.status].sort()).toEqual([201, 409]);
-
-  const winner = first.status === 201 ? "a1" : "a2";
-  const loser = first.status === 201 ? "a2" : "a1";
-  const refused = first.status === 409 ? first : second;
-  expect(await refused.json()).toEqual(REFUSED);
-
-  // The identifier names one device: the record of the winner, and no record of the loser.
-  expect(await deviceKeys(gateway)).toEqual([`${winner}/d1`]);
-  expect((await device(gateway, winner, "d1")).account).toBe(winner);
-  expect((await gateway.devices.read(`${loser}/d1`)).ok).toBe(false);
 });

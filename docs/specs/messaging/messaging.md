@@ -120,6 +120,11 @@ A sender can send to an account if the state of its grant is `granted` or `repli
 When the gateway accepts a message from an account to another account, it sets the grant that the recipient has for the sender to `replied`.
 The state `replied` holds between two accounts, and a service keeps the rule or the grant that it has.
 
+An account can block another account with an HTTP `PUT` request to the path `/v1/accounts/{account}/blocks/{sender}`.
+It removes the block with an HTTP `DELETE` request to the same path.
+A block changes no grant and no answer to the blocked sender, and it only stops the push notifications.
+Thus the blocked sender cannot see the block.
+
 ### 4.5 Topic settings
 
 Topic settings are the lifetime of one account and topic.
@@ -252,6 +257,10 @@ A publish request that a member sends over HTTP gets the same status for the sam
 - **MSG-14** The gateway must answer a grant request without a valid credential of the account with status 401.
 - **MSG-15** The gateway must answer the path `/v1/accounts/{account}/grants` with the grants of the account.
 - **MSG-16** When the gateway accepts a message between two accounts, it must set the grant of the sender to `replied`.
+- **MSG-48** The gateway must accept a block at the path `/v1/accounts/{account}/blocks/{sender}` with the methods `PUT` and `DELETE`.
+- **MSG-49** The gateway must answer a block request without a valid credential of the account with status 401.
+- **MSG-50** The gateway must send no push notification for an event of a sender that the recipient blocked.
+- **MSG-51** The gateway must give a blocked sender the same answers as a sender without a block.
 
 ### Idempotency
 
@@ -321,6 +330,8 @@ A publish request that a member sends over HTTP gets the same status for the sam
 | MSG-46 | Let service `p1` publish a message to account `a1` under a rule. Read the grants of `a1`. Make sure that `a1` holds no grant for `p1` and that a publish request from `d1` to `p1` without a rule gets status 403. |
 | MSG-13, MSG-14, MSG-15 | Send a `PUT` request to `/v1/accounts/a1/grants/a2` with the token of `a1`. Make sure that the answer has status 200. Send a `GET` request to `/v1/accounts/a1/grants`. Make sure that the answer holds the grant of `a2` with the state `granted`. Send the `PUT` request without a credential. Make sure that the answer has status 401. Send a `DELETE` request to the same path. Make sure that the grant is gone. |
 | MSG-16 | Send a publish request from device `d1` of account `a1` to account `a2` with a grant. Read the grants of `a2`. Make sure that the grant of `a1` has the state `replied`. |
+| MSG-48, MSG-49 | Send a `PUT` and a `DELETE` request to `/v1/accounts/a1/blocks/a2` with the token of `a1`. Make sure that the statuses are 200 and 204. Send the requests with the token of `a2`. Make sure that the status is 401. |
+| MSG-50, MSG-51 | Block `a2` as `a1`, close the session of `a1` and send a message of `a2`. Make sure that the answer is the answer without a block, that the event waits for `a1`, and that the push service received no request. |
 | MSG-17, MSG-18, MSG-19 | Send a publish request with the idempotency key `k1` and an application message. Send the same request again. Make sure that both answers hold the same `message_id`. Send the key `k1` with another application message. Make sure that the answer has status 409. Advance the clock by 1 hour, send the first request again and make sure that the answer holds a new `message_id`. |
 | MSG-20, MSG-21 | Send a `PUT` request to `/v1/accounts/a1/topics/alerts` with a valid operator credential and the body `{"ttl_seconds":3600}`. Make sure that the answer has status 200. Send the same request without a credential. Make sure that the answer has status 401. |
 | MSG-22 | Send a `PUT` request for topic settings with the body `{"ttl_seconds":604801}`. Make sure that the gateway answers with status 400. |

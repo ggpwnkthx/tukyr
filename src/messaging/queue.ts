@@ -246,8 +246,12 @@ export function isPendingGroupEvent(event: PendingEvent): event is PendingGroupE
  * client device gets the one account of a group of one account. In a group of
  * two accounts the account of the member is the account of its device record,
  * and a member whose device is not a device of an account of the group is not
- * in the result. A member whose name is empty or holds the character `/` gives
- * `failure("invalid", ...)`.
+ * in the result. A chat is like a group of two accounts whatever the number
+ * of its accounts: the record of the group of a chat holds the accounts that
+ * did not leave it, and the leaf of an account that left is still a member
+ * until a commit removes it, so the account of a leaf of a chat is always the
+ * account of its device record. A member whose name is empty or holds the
+ * character `/` gives `failure("invalid", ...)`.
  */
 async function memberAccounts(records: RecordStore, record: GroupRecord, members: string[]): Promise<Outcome<Map<string, string>>> {
   for (const member of members) {
@@ -261,7 +265,7 @@ async function memberAccounts(records: RecordStore, record: GroupRecord, members
     if (member.startsWith(SERVICE_MEMBER)) {
       const named = member.slice(SERVICE_MEMBER.length);
       account = isName(named) ? named : null;
-    } else if (record.accounts.length === 1) {
+    } else if (record.accounts.length === 1 && record.kind !== "chat") {
       account = record.accounts[0] ?? null;
     } else {
       if (devices === null) {
@@ -275,6 +279,72 @@ async function memberAccounts(records: RecordStore, record: GroupRecord, members
     accounts.set(member, account);
   }
   return success(accounts);
+}
+
+/**
+ * Gives the account of one member of a group, or `null` when the group holds
+ * no account for the member.
+ *
+ * The account is found as `addPendingEvent` finds it: a service gets the
+ * account of its name, a client device gets the one account of a group of one
+ * account, and in a group of several accounts the account of the device of
+ * the member. A member whose account cannot be found, a device that was
+ * removed from a group of several accounts, gives `null`. A member whose name
+ * is empty or holds the character `/` gives `failure("invalid", ...)`.
+ *
+ * The function reads the names of the records of the devices and no record of
+ * a device, and it writes nothing.
+ */
+export async function accountOfMember(records: RecordStore, record: GroupRecord, member: string): Promise<Outcome<string | null>> {
+  const accounts = await memberAccounts(records, record, [member]);
+  if (!accounts.ok) return accounts;
+  return success(accounts.value.get(member) ?? null);
+}
+
+/**
+ * Lists the identifiers of the records of the pending events.
+ *
+ * A caller that reads the pending events of several members lists the queue
+ * one time with this function and reads the events of each member with
+ * `pendingEventsOfIds`, so that the members share one listing.
+ */
+export async function pendingEventIds(records: RecordStore): Promise<Outcome<string[]>> {
+  return records.list(RECORD_KIND);
+}
+
+/**
+ * Reads the pending events of one member in one group, in the order of the
+ * event numbers, from the identifiers that `pendingEventIds` gave.
+ *
+ * Only the records of the member in the group are read. A record that went
+ * between the listing and its read is no pending event of the member any
+ * more. A record that cannot be read, that is not a pending event or whose
+ * identifier is not the identifier of its event gives the failure of the
+ * store or `corrupt`.
+ */
+export async function pendingEventsOfIds(
+  records: RecordStore,
+  ids: readonly string[],
+  account: string,
+  deviceId: string,
+  groupId: string,
+): Promise<Outcome<PendingEvent[]>> {
+  const prefix = `${account}/${deviceId}/${groupId}/`;
+  const events: PendingEvent[] = [];
+  for (const id of ids) {
+    if (!id.startsWith(prefix)) continue;
+    const read = await records.read(RECORD_KIND, id);
+    if (!read.ok) {
+      // A receipt or the expiry removed the record after the listing.
+      if (read.kind === "failure" && read.reason === "not_found") continue;
+      return read;
+    }
+    const event = parsePendingEvent(read.value);
+    if (event === null || eventKey(event.account, event.deviceId, event.groupId, event.number) !== id) return corruptEvent();
+    events.push(event);
+  }
+  events.sort((first, second) => first.number - second.number);
+  return success(events);
 }
 
 /**

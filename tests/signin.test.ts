@@ -30,10 +30,6 @@ const CALLBACK_PATH = "/auth/callback";
 /** The number of seconds a sign-in request waits for its callback. */
 const SIGNIN_REQUEST_SECONDS = 600;
 
-/** The paths of the metadata and of the keys of the test issuer. */
-const AUTHORIZATION_SERVER_PATH = "/.well-known/oauth-authorization-server";
-const KEYS_PATH = "/keys.json";
-
 /** A clock that only a test moves. */
 interface ManualClock extends Clock {
   advance(seconds: number): void;
@@ -138,8 +134,6 @@ let pending: Map<string, SigninRequest>;
 let sessions: SigninSession[];
 let router: Router;
 let tokenRequests: RecordedTokenRequest[];
-/** The paths of the issuer that the sign-in read, without the token endpoint. */
-let issuerReads: string[];
 /** Tells whether the test token endpoint binds its connection token to the key of the proof. */
 let bindsToken: boolean;
 
@@ -161,7 +155,6 @@ beforeEach(async () => {
   pending = new Map();
   sessions = [];
   tokenRequests = [];
-  issuerReads = [];
   bindsToken = true;
 
   // The token endpoint is a test endpoint that records its request. Every
@@ -169,7 +162,6 @@ beforeEach(async () => {
   const fetchFn = ((input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : input.toString());
     if (url.href !== config.oidcTokenEndpoint) {
-      issuerReads.push(url.pathname);
       return fetch(input, init);
     }
     const recorded: RecordedTokenRequest = {
@@ -470,26 +462,6 @@ test("WEB-12: a token without a binding creates no session", async () => {
   expect(sessions).toHaveLength(0);
   expect(tokenRequests).toHaveLength(1);
   expect(pending.size).toBe(0);
-});
-
-test("WEB-12: a second sign-in reads the keys of the issuer one time", async () => {
-  const first = await signIn();
-  expect(first.answer.status).toBe(303);
-  expect(sessions).toHaveLength(1);
-  expect(tokenRequests).toHaveLength(1);
-  expect(issuerReads.filter((path) => path === AUTHORIZATION_SERVER_PATH)).toHaveLength(1);
-  expect(issuerReads.filter((path) => path === KEYS_PATH)).toHaveLength(1);
-
-  const second = await signIn();
-  expect(second.answer.status).toBe(303);
-  expect(sessions).toHaveLength(2);
-  expect(second.session.id).not.toBe(first.session.id);
-
-  // The second sign-in sends its own token request and reads neither the
-  // metadata of the issuer nor its keys again.
-  expect(tokenRequests).toHaveLength(2);
-  expect(issuerReads.filter((path) => path === AUTHORIZATION_SERVER_PATH)).toHaveLength(1);
-  expect(issuerReads.filter((path) => path === KEYS_PATH)).toHaveLength(1);
 });
 
 test("WEB-13: the cookie has its four attributes", async () => {

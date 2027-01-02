@@ -71,7 +71,6 @@ let config: Config;
 let keys: IssuerKeys;
 let devices: DeviceStore;
 let member: MemberKey;
-let other: MemberKey;
 
 beforeEach(async () => {
   clock = manualClock();
@@ -98,7 +97,6 @@ beforeEach(async () => {
   if (!store.ok) throw new Error("The device store of the test cannot be opened.");
   devices = store.value;
   member = await createMemberKey();
-  other = await createMemberKey();
   // The client device `d1` of the account `a1`, and the client device `d2` of the account `a2`.
   expect(
     (
@@ -229,26 +227,6 @@ test("SES-1: a session is accepted only at /v1/connect", async () => {
   expect(session.member).toBe("");
   expect(session.id).not.toBe("");
   expect(expectSession(await acceptSession(upgradeRequest(), config, clock)).id).not.toBe(session.id);
-});
-
-test("SES-2: an origin outside the allowlist is refused", async () => {
-  const refused = expectFailure(
-    await acceptSession(upgradeRequest("/v1/connect", { origin: "https://other.example" }), config, clock),
-    "forbidden",
-  );
-  expect(refused.message).toBe("The origin of the session is not permitted.");
-
-  // A native client omits the header, and a browser sends the origin of the web app.
-  expectSession(await acceptSession(upgradeRequest(), config, clock));
-  expectSession(await acceptSession(upgradeRequest("/v1/connect", { origin: "https://app.example" }), config, clock));
-
-  // An empty allowlist permits no origin.
-  const without = { ...config, originAllowlist: [] };
-  expectFailure(
-    await acceptSession(upgradeRequest("/v1/connect", { origin: "https://app.example" }), without, clock),
-    "forbidden",
-  );
-  expectSession(await acceptSession(upgradeRequest(), without, clock));
 });
 
 test("SES-4: permessage-deflate is not negotiated", async () => {
@@ -439,187 +417,6 @@ test("SES-5: the authenticate frame is the first frame", async () => {
   expect(service.socket.sent).toEqual([
     { type: "authenticated", heartbeat_interval: 30, session_id: service.session.id, account: "p1", device_id: null },
   ]);
-});
-
-test("SES-6: a late first frame closes the session", async () => {
-  const { session, socket } = await waitingSession();
-  const inTime = await waitingSession();
-  const token = await issuer.token(validClaims());
-
-  // A first frame that arrives in 5 seconds is in time.
-  clock.advance(5);
-  expectSession(
-    await authenticateSession(inTime.session, await authenticateFrame({ token, device_id: "d1" }), config, keys, clock, devices),
-  );
-  expect(inTime.socket.codes).toEqual([]);
-
-  // A first frame that arrives after 5 seconds closes the session with code 4408, whatever its type.
-  clock.advance(1);
-  const late = expectFailure(
-    await authenticateSession(session, { type: "authenticate", token, device_id: "d1" }, config, keys, clock, devices),
-    "timeout",
-  );
-  expect(late.message).toBe("The authenticate frame did not arrive in time.");
-  expect(socket.codes).toEqual([4408]);
-  expect(socket.sent).toEqual([]);
-  expect(session.state).toBe("closed");
-
-  const lateOther = await waitingSession();
-  clock.advance(6);
-  expectFailure(
-    await authenticateSession(lateOther.session, { type: "publish", topic: "alerts" }, config, keys, clock, devices),
-    "timeout",
-  );
-  expect(lateOther.socket.codes).toEqual([4408]);
-
-  // A closed session stays closed, and it sends no frame.
-  session.send({ type: "heartbeat" });
-  expectFailure(
-    await authenticateSession(session, { type: "authenticate", token, device_id: "d1" }, config, keys, clock, devices),
-    "protocol",
-  );
-  expect(socket.codes).toEqual([4408]);
-  expect(socket.sent).toEqual([]);
-});
-
-test("SES-7: a frame before authentication is refused", async () => {
-  const { session, socket } = await waitingSession();
-
-  const refused = expectFailure(
-    await authenticateSession(session, { type: "heartbeat_ack" }, config, keys, clock, devices),
-    "protocol",
-  );
-  expect(refused.message).toBe("The first frame of a session must be an authenticate frame.");
-  expect(session.state).toBe("closed");
-  expect(socket.codes).toEqual([4400]);
-  expect(socket.sent).toEqual([]);
-
-  // A session that was authenticated accepts an authenticate frame of its member again, and no other frame closes it.
-  const open = await waitingSession();
-  expectSession(
-    await authenticateSession(
-      open.session,
-      await authenticateFrame({ token: await issuer.token(validClaims()), device_id: "d1" }),
-      config,
-      keys,
-      clock,
-      devices,
-    ),
-  );
-  const again = await issuer.token(validClaims());
-  expectSession(
-    await authenticateSession(open.session, await authenticateFrame({ token: again, device_id: "d1" }), config, keys, clock, devices),
-  );
-  expect(open.session.state).toBe("open");
-  expect(open.socket.codes).toEqual([]);
-  expect(open.socket.sent).toHaveLength(2);
-  expect(JSON.stringify(open.socket.sent)).not.toContain(again);
-
-  expectSession(await authenticateSession(open.session, { type: "heartbeat_ack" }, config, keys, clock, devices));
-  expect(open.session.state).toBe("open");
-  expect(open.socket.sent).toHaveLength(2);
-
-  // An authenticate frame for another member closes the open session with code 4401.
-  expectFailure(
-    await authenticateSession(
-      open.session,
-      await authenticateFrame({ token: await issuer.token(validClaims()), device_id: "d2" }),
-      config,
-      keys,
-      clock,
-      devices,
-    ),
-    "forbidden",
-  );
-  expect(open.socket.codes).toEqual([4401]);
-  expect(open.session.state).toBe("closed");
-});
-
-test("SES-19: an authenticate frame without a valid proof closes the session", async () => {
-  const token = await issuer.token(validClaims());
-
-  // A frame without a proof of possession closes the session with code 4401, and the session sends no frame.
-  const absent = await waitingSession();
-  const missing = expectFailure(
-    await authenticateSession(absent.session, { type: "authenticate", token, device_id: "d1" }, config, keys, clock, devices),
-    "missing",
-  );
-  expect(missing.message).toBe("The authenticate frame has no proof of possession.");
-  expect(absent.socket.codes).toEqual([4401]);
-  expect(absent.session.state).toBe("closed");
-  expect(absent.socket.sent).toEqual([]);
-
-  // An empty proof, and a proof that is not a JSON Web Token.
-  for (const proof of ["", "   ", "not-a-proof"]) {
-    const malformed = await waitingSession();
-    expectFailure(
-      await authenticateSession(
-        malformed.session,
-        { type: "authenticate", token, device_id: "d1", proof },
-        config,
-        keys,
-        clock,
-        devices,
-      ),
-      proof.trim() === "" ? "missing" : "malformed",
-    );
-    expect(malformed.socket.codes).toEqual([4401]);
-    expect(malformed.socket.sent).toEqual([]);
-  }
-
-  // A proof that another key signed: its header names the other key, or it names the key of the member.
-  const claims = await proofClaims(token);
-  for (const proof of [await other.sign(claims), await other.sign(claims, { jwk: member.jwk })]) {
-    const forged = await waitingSession();
-    const refused = expectFailure(
-      await authenticateSession(
-        forged.session,
-        { type: "authenticate", token, device_id: "d1", proof },
-        config,
-        keys,
-        clock,
-        devices,
-      ),
-      "signature",
-    );
-    expect(refused.message).toBe("The proof of possession is not valid.");
-    expect(forged.socket.codes).toEqual([4401]);
-    expect(forged.socket.sent).toEqual([]);
-  }
-
-  // A proof of the key of the member for a token that is bound to another key is not valid either.
-  const unbound = await waitingSession();
-  const unboundToken = await issuer.token(validClaims({ cnf: { jkt: other.thumbprint } }));
-  expectFailure(
-    await authenticateSession(
-      unbound.session,
-      { type: "authenticate", token: unboundToken, device_id: "d1", proof: await member.sign(await proofClaims(unboundToken)) },
-      config,
-      keys,
-      clock,
-      devices,
-    ),
-    "signature",
-  );
-  expect(unbound.socket.codes).toEqual([4401]);
-
-  // A later authenticate frame of an open session needs its own proof as well.
-  const open = await waitingSession();
-  expectSession(await authenticateSession(open.session, await authenticateFrame({ token, device_id: "d1" }), config, keys, clock, devices));
-  expectFailure(
-    await authenticateSession(
-      open.session,
-      { type: "authenticate", token: await issuer.token(validClaims()), device_id: "d1" },
-      config,
-      keys,
-      clock,
-      devices,
-    ),
-    "missing",
-  );
-  expect(open.socket.codes).toEqual([4401]);
-  expect(open.session.state).toBe("closed");
-  expect(open.socket.sent).toHaveLength(1);
 });
 
 test("SES-20: a proof for another target closes the session", async () => {

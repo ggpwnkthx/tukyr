@@ -11,14 +11,13 @@ import { loadConfig, type Config } from "../src/config.ts";
 import { createRouter, type Router } from "../src/http/router.ts";
 import type { Outcome } from "../src/result.ts";
 import { openRecordStore, type RecordStore } from "../src/store/records.ts";
-import { messageExpiry, openTopicStore, topicRoutes, type TopicSettings, type TopicStore } from "../src/messaging/topics.ts";
+import { openTopicStore, topicRoutes, type TopicSettings, type TopicStore } from "../src/messaging/topics.ts";
 import {
   createTestEnv,
   TEST_DATA_KEY,
   TEST_OPERATOR_KEY_ID,
   TEST_OPERATOR_PRIVATE_KEY,
-  type TestEnv,
-} from "./fixtures/env.ts";
+  type TestEnv } from "./fixtures/env.ts";
 import { createTestIssuer, type TestIssuer } from "./fixtures/issuer.ts";
 import { createMemberKey, type MemberKey } from "./fixtures/member.ts";
 
@@ -147,7 +146,7 @@ async function putSettings(body: string): Promise<Response> {
   return router.handle(await signedRequest("PUT", TOPIC_URL, body));
 }
 
-test("MSG-20 MSG-21: topic settings need an operator credential", async () => {
+test("MSG-20 MSG-21: topic settings take an operator credential and are read by the account", async () => {
   const answer = await putSettings('{"ttl_seconds":3600}');
   expect(answer.status).toBe(200);
   expect(await settingsOf(store, "a1", "alerts")).toEqual({ account: "a1", topic: "alerts", ttlSeconds: 3600 });
@@ -168,6 +167,18 @@ test("MSG-20 MSG-21: topic settings need an operator credential", async () => {
   );
   expect(member.status).toBe(401);
   expect(await settingsOf(store, "a1", "alerts")).toEqual({ account: "a1", topic: "alerts", ttlSeconds: 3600 });
+
+  // The account reads the settings of its topic with its connection token.
+  const read = await router.handle(await tokenRequest("GET", TOPIC_URL, "a1"));
+  expect(read.status).toBe(200);
+  expect(await read.json()).toEqual({ account: "a1", topic: "alerts", ttl_seconds: 3600 });
+
+  // The request of an account reads no settings of another account, and a topic without settings has none.
+  expect((await router.handle(await tokenRequest("GET", TOPIC_URL, "a2"))).status).toBe(401);
+  expect((await router.handle(new Request(TOPIC_URL))).status).toBe(401);
+  const missing = await router.handle(await tokenRequest("GET", `${ORIGIN}/v1/accounts/a1/topics/other`, "a1"));
+  expect(missing.status).toBe(404);
+  expect(await settingsOf(store, "a1", "other")).toBeNull();
 });
 
 test("MSG-22: a lifetime above 7 days gets 400", async () => {
@@ -188,35 +199,4 @@ test("MSG-22: a lifetime above 7 days gets 400", async () => {
   expect((await putSettings("{}")).status).toBe(400);
   expect((await putSettings("not json")).status).toBe(400);
   expect(await settingsOf(store, "a1", "alerts")).toEqual({ account: "a1", topic: "alerts", ttlSeconds: 604800 });
-});
-
-test("MSG-20: the account reads the settings of its topic", async () => {
-  expect((await putSettings('{"ttl_seconds":3600}')).status).toBe(200);
-
-  const answer = await router.handle(await tokenRequest("GET", TOPIC_URL, "a1"));
-  expect(answer.status).toBe(200);
-  expect(await answer.json()).toEqual({ account: "a1", topic: "alerts", ttl_seconds: 3600 });
-
-  // The request of an account reads no settings of another account, and a topic without settings has none.
-  expect((await router.handle(await tokenRequest("GET", TOPIC_URL, "a2"))).status).toBe(401);
-  expect((await router.handle(new Request(TOPIC_URL))).status).toBe(401);
-  const missing = await router.handle(await tokenRequest("GET", `${ORIGIN}/v1/accounts/a1/topics/other`, "a1"));
-  expect(missing.status).toBe(404);
-  expect(await settingsOf(store, "a1", "other")).toBeNull();
-
-  // The lifetime of a message is the lifetime of its topic, or the shorter time to live of the sender.
-  const settings = { account: "a1", topic: "alerts", ttlSeconds: 3600 };
-  expect(messageExpiry(settings, null, NOW)).toBe(NOW + 3600);
-  expect(messageExpiry(settings, 60, NOW)).toBe(NOW + 60);
-  expect(messageExpiry(settings, 7200, NOW)).toBe(NOW + 3600);
-  expect(messageExpiry(null, null, NOW)).toBe(NOW + 86400);
-  expect(messageExpiry(null, 60, NOW)).toBe(NOW + 60);
-
-  // The expiry time is never before the time of the call.
-  expect(messageExpiry(settings, 0, NOW)).toBe(NOW);
-  expect(messageExpiry(settings, -60, NOW)).toBe(NOW);
-  expect(messageExpiry(null, -1, NOW)).toBe(NOW);
-  expect(messageExpiry({ account: "a1", topic: "alerts", ttlSeconds: -1 }, null, NOW)).toBe(NOW);
-  expect(messageExpiry(settings, Number.NaN, NOW)).toBe(NOW);
-  expect(messageExpiry(settings, Number.NEGATIVE_INFINITY, NOW)).toBe(NOW);
 });

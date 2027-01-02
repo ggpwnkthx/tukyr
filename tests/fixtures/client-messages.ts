@@ -101,6 +101,8 @@ export interface FaultConnection extends Connection {
   readonly sent: object[];
   /** Every answer that the session gave to a frame of the client, in the order of the answers. */
   readonly answers: object[];
+  /** The number of frames that the session sent and that have no answer yet. */
+  unanswered(): number;
   /** The number of frames of a type that the client gave to `send`. */
   count(type: string): number;
   /** The number of frames of a type that reached the session. */
@@ -179,6 +181,8 @@ export interface ClientOptions {
 export interface Harness {
   clock: ManualClock;
   gateway: GatewayHandle;
+  /** The temporary directory of the gateway: its data directory is `data` in it. */
+  dir: string;
   /** The address of the server on the loopback interface. */
   base: string;
   /** The lines that the gateway and its modules wrote to the log. */
@@ -364,6 +368,7 @@ export function wrapConnection(real: Connection): FaultConnection {
   const frames: object[] = [];
   const sent: object[] = [];
   const answers: object[] = [];
+  let unanswered = 0;
   const faults = new Map<string, { kind: "drop" | "lose" | "hold"; release: Promise<void>; after: boolean }>();
   const kept = new Set<number>();
   const held = new Map<number, Promise<void>>();
@@ -377,6 +382,7 @@ export function wrapConnection(real: Connection): FaultConnection {
     frames,
     sent,
     answers,
+    unanswered: () => unanswered,
     received,
     incoming,
     count: (type: string) => frames.filter((frame) => textOf(frame, "type") === type).length,
@@ -423,7 +429,10 @@ export function wrapConnection(real: Connection): FaultConnection {
       if (fault !== undefined && type !== null) faults.delete(type);
       if (fault?.kind === "drop") return unknown("The frame is lost.");
       sent.push(frame);
-      const answer = real.send(frame);
+      unanswered += 1;
+      const answer = real.send(frame).finally(() => {
+        unanswered -= 1;
+      });
       if (fault?.kind === "lose") {
         if (fault.after) await answer;
         else void answer;
@@ -521,17 +530,6 @@ export async function otherIdentityKey(): Promise<string> {
   return toBase64Url(new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey)));
 }
 
-/**
- * The generation of the key that the device of the first client encrypts its next message with.
- *
- * The state of a group of two leaves holds the ratchet of the leaf 0 under the node 0 and the ratchet of the leaf 1 under the node 1, and a state of a new epoch holds none before its first message: the generation of that message is 0.
- */
-export function generationOf(state: GroupState): number {
-  const client = decode(clientStateDecoder, fromBase64Url(state.bytes) ?? new Uint8Array());
-  if (client === undefined) throw new Error("The state of the test is no state of the protocol package.");
-  return client.secretTree.leafNodes[state.leaves.indexOf("d1")]?.application.generation ?? 0;
-}
-
 /** The parts of a client that a test builds without a session of the gateway. */
 export interface LocalClient {
   identity: Identity;
@@ -601,11 +599,6 @@ export function isGroupKey(key: string): boolean {
 /** The name of a message of the storage of a client. */
 export function isMessageKey(key: string): boolean {
   return key.startsWith("message/");
-}
-
-/** The name of a record of the outbox of a client. */
-export function isOutgoingKey(key: string): boolean {
-  return key.startsWith("outgoing/");
 }
 
 /** Starts a gateway and the clients of a test. */
@@ -841,6 +834,7 @@ export async function startHarness(overrides: Record<string, string | undefined>
   const harness: Harness = {
     clock,
     gateway,
+    dir: environment.dir,
     base,
     logs: () => logged.mock.calls.map((args: unknown[]) => args.map(String).join(" ")),
     requests: (method: string, path: string) => seen.filter((request) => request.method === method && request.path === path).length,

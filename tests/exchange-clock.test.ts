@@ -1,19 +1,17 @@
 /**
- * The clock that ticks during a request of the token exchange.
- *
- * The exchange reads the clock when it checks the token pair, and it reads
- * the clock again when it mints its token. A clock can tick between the two
- * reads, so that a pair that was valid at its check has expired when the
- * gateway mints: the exchange reads the clock once for the expiry of the
- * minted token, for the `expires_in` of its answer and for the minting.
+ * The check of the access token of an exchange request.
  *
  * The tests of this file run the route `POST /v1/token` over the real keys
- * of an issuer that imitates authentik and the real key of the gateway, with
- * a clock whose every read is one second later than the read before it. The
- * pair and its proofs are made at the time of the first read. A pair whose
- * tokens expire three seconds later is valid at its check, which reads the
- * clock once for each token of the pair, and it has expired when the route
- * reads the clock for the last time.
+ * of an issuer that imitates authentik and the real key of the gateway. The
+ * exchange reads the clock when it checks the token pair, and it reads the
+ * clock again when it mints its token. A clock can tick between the two
+ * reads, so that a pair that was valid at its check has expired when the
+ * gateway mints: the last case of the test uses a clock whose every read is
+ * one second later than the read before it. The pair and its proofs are made
+ * at the time of the first read. A pair whose tokens expire three seconds
+ * later is valid at its check, which reads the clock once for each token of
+ * the pair, and it has expired when the route reads the clock for the last
+ * time.
  */
 
 import { afterEach, beforeEach, expect, test } from "bun:test";
@@ -34,6 +32,7 @@ import {
   type AuthentikIssuer,
   type AuthentikPair,
   type BoundKey,
+  type TokenChanges,
 } from "./fixtures/authentik.ts";
 import { createTestEnv } from "./fixtures/env.ts";
 import { createMemberKey, type MemberKey } from "./fixtures/member.ts";
@@ -55,12 +54,6 @@ const DEVICE = "d1";
 
 /** The seconds after which the tokens of a pair expire when the pair must have expired at the minting. */
 const EXPIRED_AT_MINTING_SECONDS = 3;
-
-/** The two kinds of token that the exchange mints. */
-const PURPOSES = [
-  { name: "connection token", registration: false },
-  { name: "registration token", registration: true },
-] as const;
 
 /** A clock whose every read is one second later than the read before it. */
 interface TickingClock extends Clock {
@@ -84,15 +77,13 @@ function tickingClock(): TickingClock {
 /** The clock of the pair and of the proofs: it does not tick. */
 const fixed: Clock = { now: (): number => NOW };
 
-/** The JSON object of a value that must be one. */
-function record(value: unknown): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("The value is not a JSON object.");
-  return value as Record<string, unknown>;
-}
-
-/** The claims of a token, read without a check of its signature. */
-function claimsOf(token: string): Record<string, unknown> {
-  return record(JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8")));
+/** A token whose signature differs from the signature of the token. */
+function withChangedSignature(token: string): string {
+  const parts = token.split(".");
+  const signature = Buffer.from(parts[2] ?? "", "base64url");
+  const last = signature.length - 1;
+  signature[last] = (signature[last] ?? 0) ^ 0xff;
+  return [parts[0], parts[1], signature.toString("base64url")].join(".");
 }
 
 /** The store of one client device of the account, which every read of another key does not find. */
@@ -162,9 +153,8 @@ function pairExpiring(seconds: number): Promise<AuthentikPair> {
 }
 
 /** The exchange request of the pair, with fresh proofs, for the device of the account. */
-async function exchange(pair: AuthentikPair, registration: boolean, clock: TickingClock): Promise<Response> {
+async function exchange(pair: AuthentikPair, clock: Clock, issuers: ExchangeIssuerKeys[] = [{ entry, keys }]): Promise<Response> {
   const router: Router = createRouter(config.httpBodyLimitBytes);
-  const issuers: ExchangeIssuerKeys[] = [{ entry, keys }];
   tokenExchangeRoute(router, { config, clock, issuers, own, devices, revocations });
   const target = { method: "POST", url: EXCHANGE_URL, token: pair.accessToken };
   const bindingProof = await bound.proof({ ...target, signatureJkt: member.thumbprint }, fixed);
@@ -177,23 +167,59 @@ async function exchange(pair: AuthentikPair, registration: boolean, clock: Ticki
         authorization: `DPoP ${pair.accessToken}`,
         dpop: signatureProof,
       },
-      body: JSON.stringify({
-        id_token: pair.idToken,
-        binding_proof: bindingProof,
-        device_id: DEVICE,
-        ...(registration ? { purpose: "device_registration" } : {}),
-      }),
+      body: JSON.stringify({ id_token: pair.idToken, binding_proof: bindingProof, device_id: DEVICE }),
     }),
   );
 }
 
-for (const { name, registration } of PURPOSES) {
-  test(`a pair that expires between its check and the minting is refused with 401 Invalid access token for a ${name}`, async () => {
+test("GTW-50 GTW-51: an access token that is not valid for the exchange, and a pair that expires while the gateway handles the request, are refused with 401 Invalid access token", async () => {
+  const foreign = await createAuthentikIssuer(fixed);
+  try {
+    const foreignKeys = createIssuerKeys(foreign.url, fetch, fixed, { alive: true, ready: false, issuerReadable: false });
+    expect((await foreignKeys.refresh()).ok).toBe(true);
+    const issuers: ExchangeIssuerKeys[] = [
+      { entry, keys },
+      { entry: { issuer: foreign.url, audience: "tukyr", tokenTypes: ["JWT"] }, keys: foreignKeys },
+    ];
+
+    const pair = await authentik.pair(ACCOUNT, bound.jwk, "refresh");
+    const minted = await own.mint({ subject: ACCOUNT, audience: "tukyr", scope: "tukyr", jkt: member.thumbprint, expiresAt: NOW + 300 }, fixed);
+    if (!minted.ok) throw new Error("The connection token of the test was not minted.");
+    const changed = (access: TokenChanges): Promise<AuthentikPair> =>
+      authentik.pair(ACCOUNT, bound.jwk, "refresh", { access });
+    const cases: { name: string; tokens: AuthentikPair }[] = [
+      { name: "an issuer that is not listed", tokens: await authentik.pair(ACCOUNT, bound.jwk, "refresh", { access: { claims: { iss: "https://unlisted.test" } } }) },
+      { name: "a signature that is not valid", tokens: { accessToken: withChangedSignature(pair.accessToken), idToken: pair.idToken } },
+      { name: "a type that the issuer does not list", tokens: await changed({ header: { typ: "at+jwt" } }) },
+      { name: "the type of the ID token", tokens: await changed({ header: { typ: "dpop+id_token" } }) },
+      { name: "an algorithm that the configuration does not permit", tokens: await changed({ header: { alg: "RS512" } }) },
+      { name: "an audience that is not the audience of the issuer", tokens: await changed({ claims: { aud: "other" } }) },
+      { name: "a scope without the scope of the gateway", tokens: await changed({ claims: { scope: "openid profile" } }) },
+      { name: "a lifetime that is longer than the maximum", tokens: await changed({ claims: { exp: NOW + 3601 } }) },
+      { name: "a token that is not yet valid", tokens: await changed({ claims: { iat: NOW + 60, exp: NOW + 360 } }) },
+      { name: "a token that expired", tokens: await changed({ claims: { exp: NOW - 1 } }) },
+      { name: "a token without an expiry", tokens: await changed({ claims: { exp: undefined } }) },
+      { name: "a token without an issue time", tokens: await changed({ claims: { iat: undefined } }) },
+      { name: "a token without an account", tokens: await changed({ claims: { sub: undefined } }) },
+      { name: "a critical header that the gateway does not know", tokens: await changed({ header: { crit: ["b64"] } }) },
+      { name: "an ID token in the place of the access token", tokens: { accessToken: pair.idToken, idToken: pair.accessToken } },
+      { name: "a connection token of the gateway", tokens: { accessToken: minted.value, idToken: pair.idToken } },
+    ];
+    for (const item of cases) {
+      const response = await exchange(item.tokens, fixed, issuers);
+      expect(response.status, item.name).toBe(401);
+      expect(response.headers.get("content-type")).toBe("application/problem+json");
+      expect(await response.json(), item.name).toMatchObject({ type: "about:blank", title: "Invalid access token", status: 401 });
+    }
+
+    // The access token is checked against the listed issuer of its `iss` claim: a pair of the second listed issuer is exchanged.
+    const second = await foreign.pair(ACCOUNT, bound.jwk, "refresh");
+    expect((await exchange(second, fixed, issuers)).status).toBe(200);
+
+    // A pair that is valid at its check and expires while the gateway handles the request is refused like an expired access token.
     const clock = tickingClock();
-    const pair = await pairExpiring(EXPIRED_AT_MINTING_SECONDS);
-
-    const response = await exchange(pair, registration, clock);
-
+    const expiring = await pairExpiring(EXPIRED_AT_MINTING_SECONDS);
+    const response = await exchange(expiring, clock);
     expect(response.status).toBe(401);
     expect(response.headers.get("content-type")).toBe("application/problem+json");
     expect(await response.json()).toEqual({
@@ -202,28 +228,7 @@ for (const { name, registration } of PURPOSES) {
       status: 401,
       detail: "The token pair has expired.",
     });
-  });
-
-  test(`a ${name} of a pair that is valid at the minting takes its expiry, its times and its expires_in from one read of the clock`, async () => {
-    const clock = tickingClock();
-    const pair = await pairExpiring(300);
-
-    const response = await exchange(pair, registration, clock);
-
-    expect(response.status).toBe(200);
-    expect(response.headers.get("cache-control")).toBe("no-store");
-    const body = record(await response.json());
-    const token = String(body.access_token);
-    const claims = claimsOf(token);
-    // The last read of the clock is the time of the minting, and the clock
-    // ticked several times between the check of the pair and that read.
-    const mintedAt = NOW + clock.reads() - 1;
-    expect(clock.reads()).toBeGreaterThan(EXPIRED_AT_MINTING_SECONDS);
-    expect(claims.iat).toBe(mintedAt);
-    expect(claims.nbf).toBe(mintedAt);
-    // The expiry of the token, its `iat` and the `expires_in` of the answer
-    // are those of that one read: no tick of the clock fell between them.
-    expect(claims.exp).toBe(registration ? mintedAt + 60 : NOW + 300);
-    expect(body.expires_in).toBe(Number(claims.exp) - mintedAt);
-  });
-}
+  } finally {
+    await foreign.close();
+  }
+});

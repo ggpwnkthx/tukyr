@@ -27,6 +27,24 @@
  *   the outbox got a `conflict` and no newer commit came within 30 seconds.
  *   The gateway tells nobody that a group is broken, so the mark lets the
  *   caller start a new conversation. Every commit that is applied clears it.
+ *   A chat that is stalled is not broken: its device cannot follow it, and a
+ *   welcome for a later epoch brings it back. A commit that replaced the leaf
+ *   of the device sets the mark of a chat.
+ * - `removed` says that a commit which the rule accepted left the own account
+ *   without a leaf: the group is over for this device, and a welcome of a chat
+ *   for a later epoch is a new invitation. An entry that was stored before the
+ *   mark existed counts as one without it.
+ *
+ * `sequence` is the number of the last message of the group that the inbox
+ * processed, whatever its topic, and `sequences` holds the number that the
+ * messages of each topic reached. An entry that was stored before `sequences`
+ * existed holds no such number: its `sequence` then counts for the topic of
+ * the next message.
+ *
+ * The kind of an entry is `chat` for a chat. The accounts of such an entry
+ * follow the accounts of its state, and the ratchet tree that the outbox made
+ * for a welcome of the chat is stored under `chat-tree/<groupId>/<epoch>`
+ * until the chats stored it at the gateway.
  *
  * ## The turn of a group
  *
@@ -59,7 +77,7 @@ import type { SealedStore } from "./store.ts";
 
 /** The state of one group on one device, with what the library keeps beside it. */
 export interface GroupEntry {
-  /** The kind of the group: `device`, `service` or `conversation`. */
+  /** The kind of the group: `device`, `service`, `conversation` or `chat`. */
   kind: string;
   /** The accounts of the group. */
   accounts: string[];
@@ -67,8 +85,13 @@ export interface GroupEntry {
   state: GroupState | null;
   /** The number of the last event of the group that the inbox processed. */
   number: number;
-  /** The sequence number of the last message of the group that the inbox processed, or `null`. */
+  /** The sequence number of the last message of the group that the inbox processed, whatever its topic, or `null`. */
   sequence: number | null;
+  /**
+   * The sequence number that the messages of each topic of the group reached, or nothing for an entry that was stored before
+   * the numbers were kept for each topic: its `sequence` then counts for the topic of the next message.
+   */
+  sequences?: Record<string, number>;
   /** The commit that the outbox made and whose answer is not known yet, or `null`. */
   pending: PendingCommit | null;
   /** The messages that the outbox encrypted and that the gateway did not send back yet. */
@@ -79,6 +102,11 @@ export interface GroupEntry {
   timer: number | null;
   /** Whether the group is broken: a commit was refused, or a `conflict` brought no newer commit within 30 seconds. */
   stalled: boolean;
+  /**
+   * Whether a commit that the rule accepted left the own account without a leaf: the group is over for this device, and a welcome of a
+   * chat for a later epoch is a new invitation. An entry that was stored before the mark existed has none.
+   */
+  removed?: boolean;
 }
 
 /** A commit that was made and whose answer is not known yet. */
@@ -132,6 +160,9 @@ const MESSAGE_PREFIX = "message/";
 /** The prefix of the name under which the encrypted storage holds what the outbox knows of a message. */
 const OUTGOING_PREFIX = "outgoing/";
 
+/** The prefix of the name under which the encrypted storage holds the ratchet tree of a welcome of a chat. */
+const TREE_PREFIX = "chat-tree/";
+
 /** The largest number of characters of the identifier of a group. */
 const GROUP_ID_MAX_CHARACTERS = 255;
 
@@ -155,6 +186,11 @@ export function messageKey(messageId: string): string {
 /** The name under which the encrypted storage holds what the outbox knows of a message. */
 export function outgoingKey(messageId: string): string {
   return `${OUTGOING_PREFIX}${messageId}`;
+}
+
+/** The name under which the encrypted storage holds the ratchet tree of the epoch of a welcome of a chat. */
+export function chatTreeKey(groupId: string, epoch: number): string {
+  return `${TREE_PREFIX}${groupId}/${epoch}`;
 }
 
 /**
@@ -313,10 +349,20 @@ function parseEntry(text: string, groupId: string): GroupEntry | null {
     return null;
   }
   if (!isRecord(value)) return null;
-  const { kind, accounts, state, number, sequence, pending, outgoing, undelivered, timer, stalled } = value;
+  const { kind, accounts, state, number, sequence, pending, outgoing, undelivered, timer, stalled, removed, sequences } = value;
   if (!isText(kind) || !isTexts(accounts) || !isWhole(number)) return null;
   if (stalled !== undefined && typeof stalled !== "boolean") return null;
+  if (removed !== undefined && typeof removed !== "boolean") return null;
   if (sequence !== null && !isWhole(sequence)) return null;
+  let readSequences: Record<string, number> | undefined;
+  if (sequences !== undefined) {
+    if (!isRecord(sequences)) return null;
+    readSequences = {};
+    for (const [topic, last] of Object.entries(sequences)) {
+      if (!isWhole(last)) return null;
+      readSequences[topic] = last;
+    }
+  }
   if (timer !== null && !isWhole(timer)) return null;
   if (!Array.isArray(outgoing) || !Array.isArray(undelivered)) return null;
 
@@ -344,11 +390,13 @@ function parseEntry(text: string, groupId: string): GroupEntry | null {
     state: readState,
     number,
     sequence,
+    sequences: readSequences,
     pending: readPending,
     outgoing: readOutgoing,
     undelivered: readEvents,
     timer,
     stalled: stalled === true,
+    removed: removed === true,
   };
 }
 

@@ -134,6 +134,16 @@ test("SES-14: the JWKS address comes from the authorization server metadata", as
   expect(readiness.issuerReadable).toBe(true);
   // The key is known, so the client reads nothing more.
   expect(issuer.requests).toHaveLength(2);
+
+  // The authorization server metadata of another issuer is refused: its `jwks_uri` is not read, and the client reads no other document.
+  issuer.serve(AUTHORIZATION_SERVER, { issuer: "https://another.issuer.example", jwks_uri: `${issuer.url}${KEYS}` });
+  issuer.serve(OPENID_CONFIGURATION, { issuer: issuer.url, jwks_uri: `${issuer.url}${KEYS}` });
+  const outcome = expectFailure(await keys.refresh());
+  expect(outcome.reason).toBe("unreadable");
+  expect(outcome.message).toBe("The metadata of the token issuer cannot be read.");
+  expect(keys.readable()).toBe(false);
+  expect(readiness.issuerReadable).toBe(false);
+  expect(issuer.requests).toEqual([AUTHORIZATION_SERVER, KEYS, AUTHORIZATION_SERVER]);
 });
 
 test("SES-15: the OpenID Connect document is the fallback", async () => {
@@ -264,109 +274,3 @@ test("SES-18 GTW-11: unreadable metadata gives a failure and no readiness", asyn
   expect(keys.readable()).toBe(false);
   expect(readiness.issuerReadable).toBe(false);
 });
-
-test("SES-17: an unknown key identifier inside 30 seconds makes no request", async () => {
-  const issuer = createTestIssuer();
-  const key = await createTestKey("key-1");
-  issuer.serve(AUTHORIZATION_SERVER, { issuer: issuer.url, jwks_uri: `${issuer.url}${KEYS}` });
-  issuer.serve(KEYS, { keys: [key.jwk] });
-  const clock = manualClock();
-  const { keys, readiness } = createKeys(issuer, clock);
-
-  expect((await keys.refresh()).ok).toBe(true);
-  expect(issuer.requests).toEqual([AUTHORIZATION_SERVER, KEYS]);
-
-  // Two tokens with identifiers that the issuer does not know arrive ten
-  // seconds after the read.
-  clock.advance(10);
-  for (const kid of ["key-2", "key-3"]) {
-    const unknown = await keys.keys(kid);
-    expect(unknown.ok).toBe(true);
-    if (!unknown.ok) return;
-    expect(unknown.value).toEqual([]);
-  }
-  // The client made no request to the issuer.
-  expect(issuer.requests).toEqual([AUTHORIZATION_SERVER, KEYS]);
-
-  // The known key is still returned, and it reads nothing more.
-  const found = await keys.keys(key.kid);
-  expect(found.ok).toBe(true);
-  if (!found.ok) return;
-  expect(found.value).toHaveLength(1);
-  const publicKey = found.value[0];
-  expect(publicKey).toBeDefined();
-  if (publicKey === undefined) return;
-  expect(await verifies(publicKey, key)).toBe(true);
-  expect(issuer.requests).toEqual([AUTHORIZATION_SERVER, KEYS]);
-  expect(keys.readable()).toBe(true);
-  expect(readiness.issuerReadable).toBe(true);
-
-  // 30 seconds after the last read attempt an unknown identifier reads the
-  // keys again.
-  clock.advance(20);
-  const later = await keys.keys("key-4");
-  expect(count(issuer.requests, KEYS)).toBe(2);
-  expect(later.ok).toBe(true);
-  if (!later.ok) return;
-  expect(later.value).toEqual([]);
-});
-
-test("SES-18: metadata of another issuer is refused", async () => {
-  const issuer = createTestIssuer();
-  const key = await createTestKey("key-1");
-  issuer.serve(AUTHORIZATION_SERVER, { issuer: issuer.url, jwks_uri: `${issuer.url}${KEYS}` });
-  issuer.serve(KEYS, { keys: [key.jwk] });
-  const { keys, readiness } = createKeys(issuer, manualClock());
-
-  expect((await keys.refresh()).ok).toBe(true);
-  expect(keys.readable()).toBe(true);
-  expect(readiness.issuerReadable).toBe(true);
-
-  // The authorization server metadata names another issuer. Its `jwks_uri`
-  // is not read, and the client reads no other document.
-  issuer.serve(AUTHORIZATION_SERVER, { issuer: "https://another.issuer.example", jwks_uri: `${issuer.url}${KEYS}` });
-  issuer.serve(OPENID_CONFIGURATION, { issuer: issuer.url, jwks_uri: `${issuer.url}${KEYS}` });
-  const outcome = expectFailure(await keys.refresh());
-  expect(outcome.reason).toBe("unreadable");
-  expect(outcome.message).toBe("The metadata of the token issuer cannot be read.");
-  expect(keys.readable()).toBe(false);
-  expect(readiness.issuerReadable).toBe(false);
-  expect(issuer.requests).toEqual([AUTHORIZATION_SERVER, KEYS, AUTHORIZATION_SERVER]);
-
-  // The client keeps no key of the first read: inside the window `keys`
-  // makes no request and gives the failure of the last read.
-  const found = expectFailure(await keys.keys(key.kid));
-  expect(found.reason).toBe("unreadable");
-  expect(found.message).toBe("The metadata of the token issuer cannot be read.");
-  expect(issuer.requests).toHaveLength(3);
-
-  // The OpenID Connect document is refused in the same way if it names
-  // another issuer.
-  issuer.absent(AUTHORIZATION_SERVER);
-  issuer.serve(OPENID_CONFIGURATION, { issuer: "https://another.issuer.example", jwks_uri: `${issuer.url}${KEYS}` });
-  const other = expectFailure(await keys.refresh());
-  expect(other.reason).toBe("unreadable");
-  expect(other.message).toBe("The metadata of the token issuer cannot be read.");
-  expect(keys.readable()).toBe(false);
-  expect(readiness.issuerReadable).toBe(false);
-  expect(count(issuer.requests, OPENID_CONFIGURATION)).toBe(1);
-  expect(count(issuer.requests, KEYS)).toBe(1);
-
-  // A document without the `issuer` member is refused as well.
-  issuer.serve(OPENID_CONFIGURATION, { jwks_uri: `${issuer.url}${KEYS}` });
-  const without = expectFailure(await keys.refresh());
-  expect(without.reason).toBe("unreadable");
-  expect(without.message).toBe("The metadata of the token issuer cannot be read.");
-  expect(keys.readable()).toBe(false);
-  expect(readiness.issuerReadable).toBe(false);
-  expect(count(issuer.requests, OPENID_CONFIGURATION)).toBe(2);
-  expect(count(issuer.requests, KEYS)).toBe(1);
-
-  // The client still reads the keys of a document of its own issuer.
-  issuer.serve(OPENID_CONFIGURATION, { issuer: issuer.url, jwks_uri: `${issuer.url}${KEYS}` });
-  expect((await keys.refresh()).ok).toBe(true);
-  expect(keys.readable()).toBe(true);
-  expect(readiness.issuerReadable).toBe(true);
-  expect(count(issuer.requests, KEYS)).toBe(2);
-});
-

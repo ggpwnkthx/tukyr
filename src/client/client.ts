@@ -17,12 +17,13 @@
  * 1. the inbox and the outbox, which take the frames of the session;
  * 2. the conversations, which give the inbox its rule of a welcome and take
  *    the frames of the pending changes of a group;
- * 3. the timers, which replace `send` of the outbox and `write` of the
+ * 3. the chats, which give the inbox its rule of a chat;
+ * 4. the timers, which replace `send` of the outbox and `write` of the
  *    storage;
- * 4. the first sweep of the timers, which deletes the messages whose timer
+ * 5. the first sweep of the timers, which deletes the messages whose timer
  *    ended while the application was stopped, before any event of
  *    `undelivered` goes to the application;
- * 5. the session.
+ * 6. the session.
  *
  * The first start of a device, which is the start of a device that the
  * gateway never registered, gives the client when the gateway accepted the
@@ -74,8 +75,8 @@
  * ## The end
  *
  * `close` ends the client. It ends the registration that runs in the
- * background, the timers and the inbox, then the conversations and the
- * outbox, and at last the connection and the connection tokens. No timer of
+ * background, the chats, the timers and the inbox, then the conversations and
+ * the outbox, and at last the connection and the connection tokens. No timer of
  * the runtime runs any more, no request of the library and no exchange of a
  * token is under way, and the socket is closed. The order lets no part start
  * a message, a request or a commit after the part that carries it is closed.
@@ -86,9 +87,23 @@
  * after `close`. What is stored stays stored as it is: the next start sends
  * a message that was waiting again, one time. A second `close` does nothing.
  *
- * The library tells the application about a message that the timers deleted
- * with an event of the kind `deleted` through `emit`, which names the group
- * and the message.
+ * ## The events of the application
+ *
+ * The library tells the application through `emit`. An event of a message
+ * has the kind of its content, `undecryptable` or `invalid_content`. Beside
+ * them there are these events:
+ *
+ * | Kind | Meaning |
+ * | --- | --- |
+ * | `deleted` | The timers deleted a message. The event names the group and the message. |
+ * | `registration_refused` | The gateway refused the registration of the device for good. |
+ * | `chat_request` | Another account added the device to a chat. The `sender` is that account, and the `groupId` is the chat. |
+ * | `chat_state` | The state of a chat changed: an admin sent it, or a commit was applied. The `content` is a content of the kind `chat_state` whose body holds `groupId`, `name`, `admins`, `postPolicy`, `members` and `accepted`. |
+ * | `chat_broken` | A commit or a welcome of a chat was refused. The `reason` is the reason of the refusal. |
+ * | `chat_tree` | The ratchet tree of a welcome of a chat did not fit it. |
+ *
+ * A message of a chat that the person did not accept yet is stored and waits:
+ * it reaches the application when the person accepts the chat.
  *
  * This module is the only module of the library that an application imports:
  * it gives the types of its signatures back, so that an application names
@@ -102,21 +117,24 @@
 import type { Clock } from "../clock.ts";
 import { success, unknown, type Outcome } from "../result.ts";
 import { openConnection, retryDelay, type Connection } from "./connection.ts";
+import { openChats, type Chats } from "./chats.ts";
 import { openContactBook, type ContactBook } from "./contacts.ts";
 import type { Content } from "./content.ts";
 import { openConversations, type Conversations, type Invitations } from "./conversations.ts";
-import { openGroupBook, type GroupEntry } from "./groups.ts";
+import { openGroupBook } from "./groups.ts";
 import type { Identity } from "./identity.ts";
 import { loadIdentity } from "./identity.ts";
 import { openInbox, type ClientEvent } from "./inbox.ts";
 import { openGroupEngine } from "./mls.ts";
 import { openOutbox } from "./outbox.ts";
 import { openSealedStore, type ClientStore } from "./store.ts";
-import { openTimers, readTimerBody, type Timers } from "./timers.ts";
+import { openTimers, timerOf, type Timers } from "./timers.ts";
 import { closeConnectionTokens, ensureDevice, openConnectionTokens, type PushDestination, type TokenSource } from "./token.ts";
 
 // The types of the signatures of `Client` and `createClient`, so that an application imports this module alone.
 export type { Clock } from "../clock.ts";
+export type { ChatMembers, Chats } from "./chats.ts";
+export type { ChatState } from "./chatstate.ts";
 export type { Contact, ContactBook } from "./contacts.ts";
 export type { Conversations, Invitations, MessageRequest } from "./conversations.ts";
 export type { ClientEvent } from "./inbox.ts";
@@ -134,6 +152,8 @@ export interface Client {
   send(account: string, text: string): Promise<Outcome<string>>;
   /** The conversations, the message requests and the blocks of the device. */
   conversations: Conversations & Invitations;
+  /** The chats of the device. */
+  chats: Chats;
   /** The disappearing messages of the device. */
   timers: Timers;
   /** The contacts of the device. */
@@ -144,9 +164,6 @@ export interface Client {
 
 /** The kind of the content of a text. */
 const TEXT = "text";
-
-/** The kind of the content that changes the timer of a conversation. */
-const TIMER = "timer";
 
 /** The kind of the event that tells the application that the timers deleted a message. */
 const DELETED = "deleted";
@@ -237,6 +254,7 @@ export async function createClient(options: {
   const inbox = openInbox(pending, identity, engine, groups, store, clock, emit);
   const outbox = openOutbox(pending, tokens, identity, engine, groups, contacts, store, clock);
   const conversations = openConversations(pending, tokens, identity, engine, groups, contacts, inbox, outbox, store);
+  const chats = openChats(tokens, contacts, inbox, outbox, conversations, store, { connection: pending, identity, engine, groups, clock });
   const timers = openTimers(outbox, groups, store, clock, (messageId: string) => {
     emit(deletedEvent(messageId));
   });
@@ -249,6 +267,7 @@ export async function createClient(options: {
     // Nothing reaches the application from here on: no part below starts a message, a request or a commit after
     // the part that carries it is closed, and the last two leave no frame and no exchange of a token behind.
     registration?.stop();
+    chats.close();
     timers.close();
     inbox.close();
     conversations.close();
@@ -303,32 +322,12 @@ export async function createClient(options: {
     },
 
     conversations,
+    chats,
     timers,
     contacts,
     close,
   };
   return success(client);
-}
-
-/**
- * The timer that a text of a conversation goes out with.
- *
- * A change of the timer is a message of the kind `timer`, and the entry of
- * the group gets the new value only with the own event of that message. The
- * newest change that is still in the outgoing messages of the entry is
- * therefore the timer of the conversation, and the timer of the entry is it
- * only when the entry holds no such message.
- */
-function timerOf(entry: GroupEntry | null): number | null {
-  if (entry === null) return null;
-  for (let index = entry.outgoing.length - 1; index >= 0; index -= 1) {
-    const content = entry.outgoing[index]?.content;
-    if (content === undefined || content.kind !== TIMER) continue;
-    const seconds = readTimerBody(content.body);
-    // A body that names no timer that is valid changes nothing, like the event of that message.
-    if (seconds !== undefined) return seconds;
-  }
-  return entry.timer;
 }
 
 /** The name under which the encrypted storage holds the mark of a device that the gateway registered. */

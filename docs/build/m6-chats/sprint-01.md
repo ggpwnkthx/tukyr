@@ -3,9 +3,9 @@
 Milestone: M6 group chats
 Sprint: M6-S1
 Depends on: M5-S2
-Requirements: LIB 25; CHT 1-28
-Specifications: docs/specs/chats/group-chats.md, docs/specs/client/client-library.md
-Tasks: 8
+Requirements: LIB 25, 42; CHT 1-40; MSG 48-51
+Specifications: docs/specs/chats/group-chats.md, docs/specs/client/client-library.md, docs/specs/messaging/messaging.md
+Tasks: 14
 New dependencies: none
 
 ## Goal
@@ -31,6 +31,7 @@ Expected: exit code 0.
 - D3: Each member gets the messages, and the post policy stops the others (M6-S1-T04)
 - D4: A new member reads the ratchet tree and joins (M6-S1-T05, M6-S1-T07)
 - D5: Each client refuses a change that breaks a rule, and the script shows a chat (M6-S1-T06, M6-S1-T07, M6-S1-T08)
+- D6: A person blocks an account, and the blocked account cannot see it (M6-S1-T09, M6-S1-T10)
 
 ## Tasks
 
@@ -40,7 +41,7 @@ Expected: exit code 0.
 - Depends on: none
 - Implements: CHT-1, CHT-2, CHT-3
 - Read: docs/specs/chats/group-chats.md section 4.1 "The chat"
-- Files: create `src/chats/chats.ts`; change `src/groups/groups.ts`; create `tests/chats.test.ts`
+- Files: create `src/chats/chats.ts`; change `src/groups/groups.ts`; change `src/gateway.ts`; create `tests/chats.test.ts`
 - Gives:
   - `ChatRecord` in `src/chats/chats.ts`: `interface ChatRecord { groupId: string; accounts: string[]; admins: string[]; postPolicy: string; left: string[]; epochs: { epoch: number; committer: string }[] }`
   - `ChatStore` in `src/chats/chats.ts`: `interface ChatStore { read(groupId: string): Promise<Outcome<ChatRecord>>; save(record: ChatRecord): Promise<Outcome<void>>; remove(groupId: string): Promise<Outcome<void>> }`
@@ -60,10 +61,9 @@ Expected: exit code 0.
 
 | Test name | File | Asserts |
 | --- | --- | --- |
-| `CHT-1: a chat is created at epoch 0` | `tests/chats.test.ts` | The `group_created` frame has the epoch `0`. |
+| `CHT-1: a chat is created at epoch 0` | `tests/chats.test.ts` | The `group_created` frame has the epoch `0`, and a frame with two accounts gives the code `bad_request`. |
 | `CHT-2: the creator is the only account and admin` | same | The record has `accounts` equal to `["a1"]` and `admins` equal to `["a1"]`. |
 | `CHT-3: one account can have two chats` | same | Two frames give two different identifiers and `0` errors. |
-| `CHT-1: a chat with two accounts at its creation is refused` | same | The `error` frame has the code `bad_request`. |
 
 **Acceptance**
 
@@ -72,7 +72,7 @@ bun test tests/chats.test.ts
 bun run check
 ```
 
-Expected: `4 pass`, `0 fail`; exit code 0.
+Expected: `3 pass`, `0 fail`; exit code 0.
 
 **Done when**
 - [ ] The rules of the other three kinds have no change.
@@ -83,7 +83,7 @@ Expected: `4 pass`, `0 fail`; exit code 0.
 - Depends on: M6-S1-T01
 - Implements: CHT-4, CHT-5, CHT-6, CHT-7, CHT-10
 - Read: docs/specs/chats/group-chats.md section 4.3 "Two checks of each rule"
-- Files: create `src/chats/members.ts`; change `src/groups/commits.ts`; create `tests/chat-members.test.ts`
+- Files: create `src/chats/members.ts`; change `src/groups/commits.ts`; change `src/gateway.ts`; create `tests/chat-members.test.ts`
 - Gives:
   - `checkChatCommit` in `src/chats/members.ts`: `checkChatCommit(chat: ChatRecord, committer: string, added: string[], removed: string[], grants: GrantStore): Promise<Outcome<ChatRecord>>`
 - Uses:
@@ -128,7 +128,7 @@ Expected: `5 pass`, `0 fail`; exit code 0.
 - Depends on: M6-S1-T02
 - Implements: CHT-8, CHT-9, CHT-11, CHT-12
 - Read: docs/specs/chats/group-chats.md section 4.2 "The roles and the post policy"
-- Files: create `src/chats/roles.ts`; change `src/gateway.ts`; change `src/groups/sync.ts`; create `tests/chat-roles.test.ts`
+- Files: create `src/chats/roles.ts`; change `src/gateway.ts`; change `src/groups/sync.ts`; change `src/groups/commits.ts`; create `tests/chat-roles.test.ts`
 - Gives:
   - `chatLeaveHandler` in `src/chats/roles.ts`: `chatLeaveHandler(chats: ChatStore, groups: GroupStore): FrameHandler`
   - `chatRolesHandler` in `src/chats/roles.ts`: `chatRolesHandler(chats: ChatStore): FrameHandler`
@@ -144,7 +144,8 @@ Expected: `5 pass`, `0 fail`; exit code 0.
 3. For an empty list of admins, or the last admin that leaves other accounts, give `failure("conflict", "A chat needs an admin.")`.
 4. For an admin that is not an account of the chat, or another post policy than `everyone` and `admins`, give `failure("bad_request", "The roles of the chat are not valid.")`.
 5. `chatLeaveHandler` moves the account to `left`, removes its pending events of the chat and takes its members out of the delivery. If no account stays, remove the chat.
-6. In `src/groups/sync.ts`, name the leaves of `left` in the removals. In `src/gateway.ts`, add the frames `chat_roles` and `chat_leave`.
+6. In `src/groups/sync.ts`, accept the kind `chat`, name the leaves of `left` in the removals and give no addition for an account of `left`. In `src/gateway.ts`, add the frames `chat_roles` and `chat_leave`.
+7. In `src/groups/commits.ts`, read an optional `account` of a remove proposal. For a chat, an admin that removes a leaf without a device record removes this account too, if the same commit does not add it. For a leaf with a device record, another `account` than its own gives `forbidden`.
 
 **Tests**
 
@@ -280,8 +281,7 @@ Expected: `4 pass`, `0 fail`; exit code 0.
 
 | Test name | File | Asserts |
 | --- | --- | --- |
-| `CHT-20: a commit of a member that adds an account is refused` | `tests/client-chatstate.test.ts` | The rule gives `false` for the committer `a2` with `added` equal to `["a4"]` and `true` for `a1`. |
-| `CHT-20: a member can remove an account that left` | same | The rule gives `true` for `a2` with `removed` equal to `["a3"]` and `left` equal to `["a3"]`. |
+| `CHT-20: a commit of a member that adds or removes another account is refused` | `tests/client-chatstate.test.ts` | The rule gives `false` for `a2` with `added` equal to `["a4"]`, and `true` for `removed` equal to `["a3"]` after `a3` left. |
 | `CHT-21: a chat state of a member is refused` | same | A state from `a2` gives the failure `forbidden`, and the earlier name stays. |
 
 **Acceptance**
@@ -291,7 +291,7 @@ bun test tests/client-chatstate.test.ts
 bun run check
 ```
 
-Expected: `3 pass`, `0 fail`; exit code 0.
+Expected: `2 pass`, `0 fail`; exit code 0.
 
 **Done when**
 - [ ] The two functions read no storage and send no frame.
@@ -302,7 +302,7 @@ Expected: `3 pass`, `0 fail`; exit code 0.
 - Depends on: M6-S1-T03, M6-S1-T04, M6-S1-T05, M6-S1-T06, M5-S2-T09
 - Implements: CHT-19, CHT-22, CHT-23, CHT-24, CHT-25, CHT-26, CHT-27, LIB-25
 - Read: docs/specs/chats/group-chats.md section 4.4 "The introduction of a member"; docs/specs/chats/group-chats.md section 4.5 "The ratchet tree"
-- Files: create `src/client/chats.ts`; change `src/client/inbox.ts`; change `src/client/client.ts`; create `tests/client-chats.test.ts`
+- Files: create `src/client/chats.ts`; change `src/client/inbox.ts`; change `src/client/outbox.ts`; change `src/client/client.ts`; create `tests/client-chats.test.ts`
 - Gives:
   - `ChatMembers` in `src/client/chats.ts`: `interface ChatMembers { add(groupId: string, account: string): Promise<Outcome<void>>; remove(groupId: string, account: string): Promise<Outcome<void>>; decide(groupId: string, accept: boolean): Promise<Outcome<void>> }`
   - `Chats` in `src/client/chats.ts`: `interface Chats { members: ChatMembers; create(name: string): Promise<Outcome<string>>; update(next: ChatState): Promise<Outcome<void>>; send(groupId: string, text: string): Promise<Outcome<string>> }`
@@ -314,8 +314,8 @@ Expected: `3 pass`, `0 fail`; exit code 0.
   - `ContactBook` in `src/client/contacts.ts`: `interface ContactBook { read(account: string): Promise<Outcome<Contact | null>>; pin(account: string, identityKey: string, state: string): Promise<Outcome<Contact>>; verify(account: string, key: string): Promise<Outcome<Contact>>; present(account: string, key: string): Promise<Outcome<Contact>> }` (M5-S1-T07)
   - `ConnectionTokens` in `src/client/token.ts`: `interface ConnectionTokens { current(): Promise<Outcome<{ token: string; expiresAt: number }>>; proof(method: string, url: string, token: string): Promise<string> }` (M5-S2-T01)
   - `Outbox` in `src/client/outbox.ts`: `interface Outbox { onAccepted(handler: (messageId: string, at: number) => void): void; send(groupId: string, content: Content): Promise<Outcome<string>>; commit(groupId: string, add: string[], remove: string[]): Promise<Outcome<GroupState>>; resume(): Promise<void> }` (M5-S2-T06)
-  - `Inbox` in `src/client/inbox.ts`: `interface Inbox { handle(frame: object): Promise<Outcome<void>>; state(groupId: string): Promise<Outcome<GroupState | null>>; onJoin(rule: JoinRule): void }` (M5-S2-T05)
-  - `Conversations` in `src/client/conversations.ts`: `interface Conversations { open(account: string): Promise<Outcome<string>>; block(account: string): Promise<Outcome<void>>; blocked(account: string): Promise<boolean> }` (M5-S2-T07)
+  - `Inbox` in `src/client/inbox.ts`: `interface Inbox { handle(frame: object): Promise<Outcome<void>>; state(groupId: string): Promise<Outcome<GroupState | null>>; onJoin(rule: JoinRule): void; onEvent(rule: EventRule): void; close(): void }` (M5-S2-T11)
+  - `Conversations` in `src/client/conversations.ts`: `interface Conversations { open(account: string): Promise<Outcome<string>>; block(account: string): Promise<Outcome<void>>; unblock(account: string): Promise<Outcome<void>>; blocks(): Promise<Outcome<string[]>>; blocked(account: string): Promise<boolean>; close(): void }` (M5-S2-T10)
   - `GroupCrypto` in `src/client/mls.ts`: `interface GroupCrypto { join(welcome: string, tree: string | null): Promise<Outcome<GroupState>>; encrypt(state: GroupState, content: string): Promise<Outcome<{ state: GroupState; message: string }>>; process(state: GroupState, payload: string, rule: CommitRule): Promise<Outcome<Processed>> }` (M5-S2-T03)
   - `Client` in `src/client/client.ts`: `interface Client { invite(): Promise<Outcome<string>>; redeem(link: string): Promise<Outcome<void>>; send(account: string, text: string): Promise<Outcome<string>>; conversations: Conversations & Invitations; timers: Timers; contacts: ContactBook; close(): void }` (M5-S2-T09)
   - `createClient` in `src/client/client.ts`: `createClient(options: { source: TokenSource; store: ClientStore; storageKey: CryptoKey; account: string; deviceId: string; push: PushDestination | null; clock: Clock; emit: (event: ClientEvent) => void }): Promise<Outcome<Client>>` (M5-S2-T09)
@@ -328,8 +328,9 @@ Expected: `3 pass`, `0 fail`; exit code 0.
 3. Give `chatCommitRule` to each `process` of a chat. For a refused commit send a `commit_invalid` frame and report the chat as broken.
 4. Before the check of a new member, pin its identity key as `introduced` if the committer is a contact that is not `changed`. Refuse the commit of an unknown committer.
 5. Report a new chat as a message request, and show its messages after the decision. A declined request sends `chat_leave` and deletes the chat from the storage.
-6. `send` commits each pending removal before the message, and sends nothing if that commit gives no success.
+6. `send` commits each pending removal that `chatCommitRule` permits before the message, and sends nothing if that commit gives no success. A member leaves the leaf of a replaced device to an admin and sends the message.
 7. Drop each message of a blocked account after its receipt.
+8. In `src/client/outbox.ts`, name the account of each removed leaf of a chat in its remove proposal. Read the account from the group state, because the gateway does not know the owner of a replaced device.
 
 **Tests**
 
@@ -397,6 +398,237 @@ Expected: `2 pass`, `0 fail`; exit code 0.
 **Done when**
 - [ ] The script keeps no process and no file after its end.
 
+### M6-S1-T09 Keep a block at the gateway
+
+- Size: medium
+- Depends on: none
+- Implements: MSG-48, MSG-49, MSG-50, MSG-51
+- Read: docs/specs/messaging/messaging.md section 4.4 "The grants"
+- Files: create `src/messaging/blocks.ts`; change `src/gateway.ts`; change `src/push/fallback.ts`; create `tests/blocks.test.ts`
+- Gives:
+  - `BlockStore` in `src/messaging/blocks.ts`: `interface BlockStore { set(account: string, sender: string): Promise<Outcome<void>>; remove(account: string, sender: string): Promise<Outcome<void>>; has(account: string, sender: string): Promise<Outcome<boolean>> }`
+- Uses: none
+
+**Goal.** The gateway sends no push notification for a blocked sender. The sender sees no difference.
+
+**Steps**
+1. Create `src/messaging/blocks.ts` with the store and its routes. One block is one record of the kind `block`. The checks of a request are the checks of a grant request.
+2. In `src/push/fallback.ts`, skip each recipient that blocked the sender of the event. The event waits for the device as before.
+3. If the store gives no success, send no push notification for that event.
+4. Write no account of a block to the log. In `src/gateway.ts`, wire the store and the routes.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `MSG-48 MSG-49: only the account sets and removes its block` | `tests/blocks.test.ts` | The statuses are `200` and `204` for `a1` and `401` for `a2`. |
+| `MSG-50 MSG-51: a block stops only the push notification` | same | The push service receives `0` requests, the answer to `a2` has no change, and `a1` receives `1` event. |
+
+**Acceptance**
+
+```sh
+bun test tests/blocks.test.ts
+bun run check
+```
+
+Expected: `2 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] A block changes no grant.
+
+### M6-S1-T10 Hide a block from the blocked account
+
+- Size: small
+- Depends on: M6-S1-T09
+- Implements: LIB-42
+- Secondary: LIB-24, LIB-26, LIB-27, LIB-36, LIB-37
+- Read: docs/specs/client/client-library.md section 5 "Requirements"
+- Files: change `src/client/conversations.ts`; change `tests/client-conversations.test.ts`
+- Gives: none
+- Uses:
+  - `Conversations` in `src/client/conversations.ts`: `interface Conversations { open(account: string): Promise<Outcome<string>>; block(account: string): Promise<Outcome<void>>; unblock(account: string): Promise<Outcome<void>>; blocks(): Promise<Outcome<string[]>>; blocked(account: string): Promise<boolean>; close(): void }` (M5-S2-T10)
+
+**Goal.** A blocked person sees accepted messages and open invites. Nothing of that person reaches the application.
+
+**Steps**
+1. `block` stores the mark and then the block at the gateway. It removes no grant. `unblock` removes the block at the gateway first.
+2. Store each block at the gateway again after a connection if its request gave no success.
+3. Leave the redemption of a blocked account in the state `waiting`. `requests` does not name it before `unblock`.
+4. A blocked contact that is accepted stays a full member. The rule of a welcome and the handler of `group_sync` do not look at the block.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `LIB-24 LIB-36: a block is at the gateway until the unblock` | `tests/client-conversations.test.ts` | A message of `a2` gets `published`, and the grants of `a1` have no change. |
+| `LIB-26: the redemption of a blocked account stays open` | same | The state is `waiting`, `requests` gives `0` entries, and it gives `1` entry after `unblock`. |
+| `LIB-27 LIB-37 LIB-42: a blocked account sees no difference` | same | The types of the frames of `a1` are the same with and without the block, and the application receives `0` messages. |
+
+**Acceptance**
+
+```sh
+bun test tests/client-conversations.test.ts
+bun run check
+```
+
+Expected: `0 fail`; exit code 0.
+
+**Done when**
+- [ ] A conversation that the blocked account starts again works after `unblock`.
+
+### M6-S1-T11 Leave and join a chat with encrypted content
+
+- Size: medium
+- Depends on: M6-S1-T07
+- Implements: CHT-29, CHT-30, CHT-31, CHT-32, CHT-33
+- Read: docs/specs/chats/group-chats.md section 4.3 "Two checks of each rule"
+- Files: change `src/chats/roles.ts`; change `src/client/chats.ts`; change `src/client/mls.ts`; change `src/client/inbox.ts`; change `tests/client-chats.test.ts`
+- Gives: none
+- Uses: none
+
+**Goal.** A member that was not connected accepts each correct commit. A replaced device comes back without an action of the person.
+
+**Steps**
+1. A `chat_leave` frame has the optional fields `epoch` and `message`. In the lock of the group, queue the message for the accounts that stay, then apply the leave.
+2. `decide` with `false` encrypts the content `chat_leave` for that frame. After a wrong epoch, process the next events and try again at most 5 times.
+3. Put an account into `left` only for the content `chat_leave` of that account. A commit that adds the account again takes it out.
+4. Put the chat state into the extension of the group info. A new member stores it with the chat, and no state is `null`.
+5. If a `group_sync` frame names a new device and the old leaf of one account, an admin commits the replacement. If the leaf is gone already, do nothing.
+6. `send` commits only leaves of accounts in `left`. Each call ends with a result.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `CHT-29 CHT-30 CHT-31: a member that was not connected follows a leave` | `tests/client-chats.test.ts` | `a4` receives the message, and the number of `commit_invalid` frames is `0`. |
+| `CHT-32: a new member knows the chat state at once` | same | `a5` applies the commit of the second admin and has the chat name. |
+| `CHT-33: an admin replaces the leaf of a replaced device` | same | `a2` sends a message before and after the replacement, and the new device of `a3` receives `1` message. |
+
+**Acceptance**
+
+```sh
+bun test tests/client-chats.test.ts
+bun run check
+```
+
+Expected: `9 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] No claim of the gateway changes `left`.
+
+### M6-S1-T12 Keep a chat when one device fails
+
+- Size: medium
+- Depends on: M6-S1-T11
+- Implements: CHT-34, CHT-35, CHT-36, CHT-37
+- Secondary: CHT-17
+- Read: docs/specs/chats/group-chats.md section 4.3 "Two checks of each rule"
+- Files: change `src/groups/sync.ts`; change `src/gateway.ts`; change `src/client/inbox.ts`; change `src/client/chats.ts`; create `tests/chat-recovery.test.ts`; change `tests/chat-tree.test.ts`
+- Gives: none
+- Uses: none
+
+**Goal.** One device that fails, or a member with bad intentions, cannot stop a chat of 100 accounts.
+
+**Steps**
+1. For the kind `chat`, a `commit_invalid` frame does not mark the group as broken. Store the leaf of the sender as a leaf to replace, and remove it with the next commit that removes it.
+2. Name the leaf in the removals and its key package in the additions of the `group_sync` frame.
+3. An admin replaces the leaf with the step of M6-S1-T11.
+4. If the leaf of each admin is a leaf to replace, a member replaces it. The gateway refuses each other commit of a member without a removal of an account that left.
+5. A device whose chat is stalled accepts a new welcome of that chat and keeps its decision, its stored messages and its timer.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `CHT-34: a report of one device does not stop a chat` | `tests/chat-recovery.test.ts` | After the frame of `a2`, `a1` and `a3` exchange `2` messages. |
+| `CHT-35 CHT-36: a stalled device joins again` | same | `a2` receives the message after the commit of the admin, and its request is not asked again. |
+| `CHT-37 CHT-17: only the committer stores the current tree` | `tests/chat-tree.test.ts` | The commit without a proposal of a member gives `forbidden`. |
+
+**Acceptance**
+
+```sh
+bun test tests/chat-recovery.test.ts
+bun run check
+```
+
+Expected: `2 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] The rules of the other three kinds have no change.
+
+### M6-S1-T13 Repair the client faults of the review
+
+- Size: medium
+- Depends on: M6-S1-T12
+- Implements: CHT-38, CHT-39, CHT-40
+- Read: docs/specs/chats/group-chats.md section 4.3 "Two checks of each rule"
+- Files: change `src/client/mls.ts`; change `src/client/inbox.ts`; change `src/client/chats.ts`; change `src/client/chatstate.ts`; change `tests/client-chats.test.ts`; change `tests/client-chatstate.test.ts`
+- Gives: none
+- Uses: none
+
+**Goal.** A removed account can come back, and the last account of a chat can add other accounts.
+
+**Steps**
+1. Read an empty parent hash of a leaf as an empty value.
+2. If a commit removes the own account, tell the application, end the chat and take a later welcome as a new request.
+3. Give no account of `left` a right of an admin in the two client rules.
+4. Name the committer in the event for a refused commit, and give no event for a refused chat state.
+5. If another commit removed the leaf already, build the commit again and send the message.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `CHT-38: a removed account comes back` | `tests/client-chats.test.ts` | `a3` is told of the removal, gets a second request and receives `1` message. |
+| `CHT-39: an admin that left has no right` | `tests/client-chatstate.test.ts` | The rules refuse an admin that is in `left`. |
+| `CHT-40: the committer of a refused commit is named` | `tests/client-chats.test.ts` | The event names the account of the committer. |
+
+**Acceptance**
+
+```sh
+bun test tests/client-chats.test.ts
+bun run check
+```
+
+Expected: `11 pass`, `0 fail`; exit code 0.
+
+**Done when**
+- [ ] Each finding of the review for the client has a check that fails without its repair.
+
+### M6-S1-T14 Repair the gateway faults of the review
+
+- Size: medium
+- Depends on: M6-S1-T12
+- Implements: none
+- Secondary: CHT-34
+- Read: docs/specs/chats/group-chats.md section 4.3 "Two checks of each rule"
+- Files: change `src/groups/commits.ts`; change `src/push/fallback.ts`; change `tests/chat-recovery.test.ts`; change `tests/blocks.test.ts`
+- Gives: none
+- Uses: none
+
+**Goal.** A stop of the gateway during a repair leaves a chat that can be repaired.
+
+**Steps**
+1. Keep a replaced leaf in `replace` until the record of the group is written.
+2. Send no push notification for a message of a blocked account that is no member any more.
+
+**Tests**
+
+| Test name | File | Asserts |
+| --- | --- | --- |
+| `CHT-34: a stop keeps the leaf to replace` | `tests/chat-recovery.test.ts` | After a failed write of the group record, `replace` holds the leaf. |
+
+**Acceptance**
+
+```sh
+bun run check
+```
+
+Expected: exit code 0.
+
+**Done when**
+- [ ] The answers of the gateway have no change.
+
 ## Carried
 
 None.
@@ -409,10 +641,10 @@ None.
 
 ```sh
 bun run check
-bun test tests/chats.test.ts tests/chat-members.test.ts tests/chat-roles.test.ts tests/chat-publish.test.ts tests/chat-tree.test.ts tests/client-chatstate.test.ts tests/client-chats.test.ts tests/demo-m6-s1.test.ts
+bun test tests/chats.test.ts tests/chat-members.test.ts tests/chat-roles.test.ts tests/chat-publish.test.ts tests/chat-tree.test.ts tests/client-chatstate.test.ts tests/client-chats.test.ts tests/demo-m6-s1.test.ts tests/blocks.test.ts
 ```
 
-Expected: exit code 0; `32 pass`, `0 fail`.
+Expected: exit code 0; `41 pass`, `0 fail`.
 
 ## Demonstration
 
@@ -439,3 +671,9 @@ Sprint list: none
 | M6-S1-T06 | none | The project has no catalog of skills. |
 | M6-S1-T07 | none | The project has no catalog of skills. |
 | M6-S1-T08 | none | The project has no catalog of skills. |
+| M6-S1-T09 | none | The project has no catalog of skills. |
+| M6-S1-T10 | none | The project has no catalog of skills. |
+| M6-S1-T11 | none | The project has no catalog of skills. |
+| M6-S1-T12 | none | The project has no catalog of skills. |
+| M6-S1-T13 | none | The project has no catalog of skills. |
+| M6-S1-T14 | none | The project has no catalog of skills. |

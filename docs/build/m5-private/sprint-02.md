@@ -573,7 +573,8 @@ Expected: exit code 0.
 - Implements: LIB-38, LIB-39, LIB-41
 - Read: docs/specs/client/client-library.md section 5 "Requirements"
 - Files: change `src/client/client.ts`; change `src/client/connection.ts`; change `src/client/inbox.ts`; change `src/client/outbox.ts`; change `src/client/timers.ts`; change `tests/client-connection.test.ts`; change `tests/demo-m5-s2.test.ts`
-- Gives: none
+- Gives:
+  - `Inbox` in `src/client/inbox.ts`: `interface Inbox { handle(frame: object): Promise<Outcome<void>>; state(groupId: string): Promise<Outcome<GroupState | null>>; onJoin(rule: JoinRule): void; onEvent(rule: EventRule): void; close(): void }`
 - Uses: none
 
 **Goal.** The library waits for no answer without an end, and a person can open the application without a network.

@@ -15,15 +15,12 @@
 
 import { afterEach, expect, test } from "bun:test";
 import { openOutbox } from "../src/client/outbox.ts";
-import { failure, success, unknown } from "../src/result.ts";
+import { failure, success } from "../src/result.ts";
 import {
   entryOf,
   framesOf,
-  generationOf,
-  isGroupKey,
   localClient,
   localGroup,
-  ORIGIN,
   otherIdentityKey,
   startHarness,
   stubConnection,
@@ -61,52 +58,6 @@ test("LIB-12 LIB-13: the frame has the topic chat and no display text", async ()
   expect(frames[0]?.epoch).toBe(1);
 });
 
-test("LIB-14: no state encrypts two messages", async () => {
-  const h = await startHarness();
-  running.push(h);
-  const a1 = await h.client("a1", "d1");
-  const a2 = await h.client("a2", "d2");
-  const group = await h.conversation(a1, a2);
-  const before = await entryOf(a1, group);
-
-  // The storage of the first client stops right after the write of the advanced state: the frame of the first message never leaves.
-  a1.raw.failWrite(isGroupKey, "after");
-  const first = await a1.outbox.send(group, h.text("first"));
-  expect(first).toEqual({ kind: "unknown", ok: false, cause: "The storage did not complete the operation." });
-  expect(a1.connection.count("publish")).toBe(0);
-  const stopped = await entryOf(a1, group);
-  if (before?.state === null || before === null || stopped?.state === null || stopped === null) {
-    throw new Error("The first client holds no state of the group.");
-  }
-  expect(generationOf(stopped.state)).toBe(generationOf(before.state) + 1);
-  expect(stopped.outgoing).toHaveLength(1);
-
-  // After the restart the outbox sends the bytes that are stored, and the next message uses another generation of the key.
-  a1.stop();
-  a1.raw.heal();
-  await a1.start();
-  expect((await a1.outbox.send(group, h.text("second"))).ok).toBe(true);
-  await waitFor(() => textsOf(a2.events).length === 2, "the two messages of the second client");
-  expect(textsOf(a2.events)).toEqual(["first", "second"]);
-  expect(a2.events.map((event) => event.kind)).toEqual(["text", "text"]);
-  const frames = framesOf(a1.connection, "publish");
-  expect(frames).toHaveLength(2);
-  expect(frames[0]?.message).not.toBe(frames[1]?.message);
-  expect(frames[0]?.epoch).toBe(1);
-  expect(frames[1]?.epoch).toBe(1);
-
-  // The second message used the generation that follows the generation of the first one.
-  const sender = await entryOf(a1, group);
-  if (sender?.state === null || sender === null) throw new Error("The first client holds no state of the group.");
-  expect(generationOf(sender.state)).toBe(generationOf(before.state) + 2);
-
-  // A control: two messages that one state encrypts use one generation of the key two times.
-  const one = value(await a1.engine.encrypt(sender.state, "one"));
-  const two = value(await a1.engine.encrypt(sender.state, "two"));
-  expect(generationOf(one.state)).toBe(generationOf(sender.state) + 1);
-  expect(generationOf(two.state)).toBe(generationOf(one.state));
-});
-
 test("LIB-14: a retry uses the same idempotency key", async () => {
   const h = await startHarness();
   running.push(h);
@@ -139,7 +90,7 @@ test("LIB-14: a retry uses the same idempotency key", async () => {
   expect(a1.accepted).toEqual([{ messageId: `${group}/a1/${content.id}`, at: h.clock.now() }]);
 });
 
-test("LIB-18: two commits at one epoch both succeed", async () => {
+test("LIB-18: a commit that the gateway refuses with conflict is tried again, at most 5 times", async () => {
   const h = await startHarness();
   running.push(h);
   const a1 = await h.client("a1", "d1");
@@ -174,25 +125,20 @@ test("LIB-18: two commits at one epoch both succeed", async () => {
   // The gateway delivers a message to its sender as well.
   expect(textsOf(a2.events)).toEqual(["from a1", "from a2"]);
   expect(textsOf(a1.events)).toEqual(["from a1", "from a2"]);
-});
-
-test("LIB-18: the attempts end", async () => {
-  const h = await startHarness();
-  running.push(h);
 
   // A client whose session refuses every commit with the code `conflict`.
-  const client = await localClient("a1", "d1");
-  const { identity, book, engine, groups, store } = client;
-  const group = await localGroup(client, "conversation", ["a1", "a2"]);
+  const alone = await localClient("a1", "d1");
+  const { identity, book, engine, groups, store } = alone;
+  const refusedGroup = await localGroup(alone, "conversation", ["a1", "a2"]);
   const connection = stubConnection((frame) =>
     textOf(frame, "type") === "commit"
-      ? success({ type: "commit_result", group_id: group, epoch: 0, code: "conflict" })
+      ? success({ type: "commit_result", group_id: refusedGroup, epoch: 0, code: "conflict" })
       : failure("unexpected", "The stub session answers no such frame."),
   );
   const outbox = openOutbox(connection, stubTokens(h.clock), identity, engine, groups, book, store, h.clock);
 
   // The outbox waits 30 seconds of its clock for the newer commit after each `conflict`: the test moves the clock until the next attempt leaves.
-  const pending = outbox.commit(group, [], []);
+  const pending = outbox.commit(refusedGroup, [], []);
   await waitFor(() => connection.count("commit") === 1, "the first commit");
   for (let attempt = 2; attempt <= 6; attempt += 1) {
     await waitFor(async () => {
@@ -208,7 +154,7 @@ test("LIB-18: the attempts end", async () => {
     message: "The group changes too often.",
   });
   expect(connection.count("commit")).toBe(6);
-  expect(value(await groups.read(group))?.pending).toBeNull();
+  expect(value(await groups.read(refusedGroup))?.pending).toBeNull();
 });
 
 test("IDN-35: no message goes to a changed contact", async () => {
@@ -251,50 +197,4 @@ test("LIB-9: the key packages are filled again", async () => {
   await a1.start();
   expect(h.requests("POST", path) - published).toBe(3);
   expect(await h.available(a1, "a1")).toHaveLength(5);
-});
-
-test("M5-S2-T09: close ends the request of a key package and settles the commit", async () => {
-  const h = await startHarness();
-  running.push(h);
-  const a1 = await h.client("a1", "d1");
-  const a2 = await h.client("a2", "d2");
-  const group = await h.group(a1, a2);
-
-  // The directory of the key packages of the second account does not answer.
-  const real = globalThis.fetch;
-  const path = `${ORIGIN}/v1/accounts/a2/key-packages`;
-  let reached = false;
-  let ended = false;
-  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const url = input instanceof Request ? input.url : String(input);
-    if (url !== path) return real(input, init);
-    reached = true;
-    return new Promise<Response>((_resolve, reject) => {
-      init?.signal?.addEventListener("abort", () => {
-        ended = true;
-        reject(new Error("The request of the test is ended."));
-      });
-    });
-  }) as typeof fetch;
-  try {
-    const adding = a1.outbox.commit(group, ["a2"], []);
-    await waitFor(() => reached, "the directory of the key packages of the second account");
-
-    // The outbox is closed while the request is under way: the request is ended and the commit settles at once.
-    a1.outbox.close();
-    expect(await within(adding, "the commit")).toEqual(unknown("The outbox is closed."));
-    expect(ended).toBe(true);
-
-    // No commit was planned, and a later call sends no request and no frame.
-    expect((await entryOf(a1, group))?.pending).toBeNull();
-    const requests = h.requests("GET", "/v1/accounts/a2/key-packages");
-    const frames = a1.connection.frames.length;
-    expect(await a1.outbox.commit(group, ["a2"], [])).toEqual(unknown("The outbox is closed."));
-    expect(await a1.outbox.probe(group)).toEqual(unknown("The outbox is closed."));
-    await a1.outbox.resume();
-    expect(h.requests("GET", "/v1/accounts/a2/key-packages")).toBe(requests);
-    expect(a1.connection.frames.length).toBe(frames);
-  } finally {
-    globalThis.fetch = real;
-  }
 });

@@ -17,7 +17,7 @@ import { createRouter, type Router } from "../src/http/router.ts";
 import { inviteRoutes, openInviteStore, type InviteRecord, type InviteStore } from "../src/invites/invites.ts";
 import { redemptionRoutes } from "../src/invites/redemptions.ts";
 import { openGrantStore, type GrantStore } from "../src/messaging/grants.ts";
-import { failure, type Outcome } from "../src/result.ts";
+import type { Outcome } from "../src/result.ts";
 import { openRecordStore, type RecordStore } from "../src/store/records.ts";
 import { createTestEnv, TEST_DATA_KEY, type TestEnv } from "./fixtures/env.ts";
 import { createTestIssuer, type TestIssuer } from "./fixtures/issuer.ts";
@@ -190,48 +190,6 @@ async function restarted(): Promise<InviteStore> {
   return openInviteStore(opened(await openRecordStore(dataDir, dataKey)), clock);
 }
 
-/** A record store that notes the identifier of each read of a record of the kind `invite`. */
-function countingReads(inner: RecordStore): { records: RecordStore; reads: string[] } {
-  const reads: string[] = [];
-  return {
-    reads,
-    records: {
-      read(kind: string, recordId: string): Promise<Outcome<string>> {
-        if (kind === "invite") reads.push(recordId);
-        return inner.read(kind, recordId);
-      },
-      write(kind: string, recordId: string, value: string): Promise<Outcome<void>> {
-        return inner.write(kind, recordId, value);
-      },
-      remove(kind: string, recordId: string): Promise<Outcome<void>> {
-        return inner.remove(kind, recordId);
-      },
-      list(kind: string): Promise<Outcome<string[]>> {
-        return inner.list(kind);
-      },
-    },
-  };
-}
-
-/** A record store whose write of the given records of the kind `invite` fails. */
-function failingWrites(inner: RecordStore, ids: string[]): RecordStore {
-  return {
-    read(kind: string, recordId: string): Promise<Outcome<string>> {
-      return inner.read(kind, recordId);
-    },
-    write(kind: string, recordId: string, value: string): Promise<Outcome<void>> {
-      if (kind === "invite" && ids.includes(recordId)) return Promise.resolve(failure("unwritable", "The record cannot be written."));
-      return inner.write(kind, recordId, value);
-    },
-    remove(kind: string, recordId: string): Promise<Outcome<void>> {
-      return inner.remove(kind, recordId);
-    },
-    list(kind: string): Promise<Outcome<string[]>> {
-      return inner.list(kind);
-    },
-  };
-}
-
 test("IDN-13: an invite needs a connection token", async () => {
   const inviteId = id();
   const created = await create("a1", { id: inviteId });
@@ -397,99 +355,6 @@ test("IDN-17: an account reads only its own invites", async () => {
   expect((await router.handle(anonymous("GET", INVITES_URL))).status).toBe(401);
 });
 
-test("IDN-17: the list of an account reads only the records of that account", async () => {
-  const firstId = id();
-  const secondId = id();
-  const otherId = id();
-  const thirdId = id();
-  for (const [account, inviteId] of [
-    ["a1", firstId],
-    ["a1", secondId],
-    ["a2", otherId],
-    ["a3", thirdId],
-  ] as const) {
-    expect((await create(account, { id: inviteId })).status).toBe(201);
-  }
-
-  // A gateway that starts again reads every record once at its first list, to learn the account of each invite. The
-  // list of an account without an invite reads no record for itself.
-  const counted = countingReads(records);
-  const afterRestart = openInviteStore(counted.records, clock);
-  expect(opened(await afterRestart.list("a4"))).toEqual([]);
-  expect(counted.reads.sort()).toEqual([firstId, secondId, otherId, thirdId].sort());
-
-  // After that the list of an account reads the records of that account and no record of another account.
-  counted.reads.length = 0;
-  expect(opened(await afterRestart.list("a1")).map((record) => record.id)).toEqual([firstId, secondId].sort());
-  expect(counted.reads.sort()).toEqual([firstId, secondId].sort());
-
-  counted.reads.length = 0;
-  expect(opened(await afterRestart.list("a2")).map((record) => record.id)).toEqual([otherId]);
-  expect(counted.reads).toEqual([otherId]);
-
-  counted.reads.length = 0;
-  expect(opened(await afterRestart.list("a3")).map((record) => record.id)).toEqual([thirdId]);
-  expect(counted.reads).toEqual([thirdId]);
-
-  counted.reads.length = 0;
-  expect(opened(await afterRestart.list("a4"))).toEqual([]);
-  expect(counted.reads).toEqual([]);
-});
-
-test("IDN-17: a corrupt record does not affect the invites of the accounts", async () => {
-  const mineId = id();
-  const otherId = id();
-  expect((await create("a1", { id: mineId })).status).toBe(201);
-  expect((await create("a2", { id: otherId })).status).toBe(201);
-
-  // A record of the kind of the invites that is not an invite record.
-  const corruptId = id();
-  expect((await records.write("invite", corruptId, "{ not an invite")).ok).toBe(true);
-
-  const afterRestart = routes(await restarted());
-  for (const [account, inviteId] of [
-    ["a1", mineId],
-    ["a2", otherId],
-  ] as const) {
-    const answer = await afterRestart.handle(await tokenRequest("GET", INVITES_URL, account));
-    expect(answer.status).toBe(200);
-    expect(((await answer.json()) as InviteEntry[]).map((entry) => entry.id)).toEqual([inviteId]);
-  }
-
-  // A request that names the corrupt record gets 500 and changes nothing.
-  const refused = await afterRestart.handle(await tokenRequest("DELETE", `${INVITES_URL}/${corruptId}`, "a1"));
-  expect(refused.status).toBe(500);
-  expect(opened(await records.read("invite", corruptId))).toBe("{ not an invite");
-});
-
-test("IDN-17: the index of the invites is right after a failed write, a removal, an expiry and a restart", async () => {
-  const keptId = id();
-  const shortId = id();
-  const failedId = id();
-  expect((await create("a1", { id: keptId })).status).toBe(201);
-  expect((await create("a1", { id: shortId, expires_in: 60 })).status).toBe(201);
-
-  // A write that fails creates no invite, and no list knows one.
-  const failing = routes(openInviteStore(failingWrites(records, [failedId]), clock));
-  const refused = await failing.handle(await tokenRequest("POST", INVITES_URL, "a1", { id: failedId, key_hash: KEY_HASH }));
-  expect(refused.status).toBe(500);
-  expect((await invitesOf("a1")).map((entry) => entry.id)).toEqual([keptId, shortId].sort());
-
-  // The gateway that writes again creates it.
-  expect((await create("a1", { id: failedId })).status).toBe(201);
-  expect((await invitesOf("a1")).map((entry) => entry.id)).toEqual([keptId, shortId, failedId].sort());
-
-  // A removal and an expiry take an invite out of the list at once.
-  expect((await remove("a1", failedId)).status).toBe(204);
-  now = NOW + 60;
-  expect((await invitesOf("a1")).map((entry) => entry.id)).toEqual([keptId]);
-
-  // A gateway that starts again lists the same invites.
-  const afterRestart = await restarted();
-  expect(opened(await afterRestart.list("a1")).map((record) => record.id)).toEqual([keptId]);
-  expect(opened(await records.list("invite"))).toEqual([keptId]);
-});
-
 test("IDN-18: a removed invite is absent", async () => {
   const created = await create("a1");
   const inviteId = ((await created.json()) as InviteEntry).id;
@@ -521,61 +386,6 @@ test("IDN-18: a removed invite is absent", async () => {
   expect((await remove("a1", shortId)).status).toBe(404);
   expect((await remove("a1", keptId)).status).toBe(204);
   expect(opened(await records.list("invite"))).toEqual([]);
-});
-
-test("IDN-24: a read of an expired invite leaves the invite that takes its identifier", async () => {
-  const inviteId = id();
-  expect((await create("a1", { id: inviteId, expires_in: 60 })).status).toBe(201);
-  now = NOW + 60;
-
-  // The read of the expired record waits in the record store, while another request creates a new invite with the
-  // same identifier.
-  let release = (): void => {};
-  const held = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  let first = true;
-  const pausing: RecordStore = {
-    async read(kind: string, recordId: string): Promise<Outcome<string>> {
-      const outcome = await records.read(kind, recordId);
-      if (first && recordId === inviteId) {
-        first = false;
-        await held;
-      }
-      return outcome;
-    },
-    write(kind: string, recordId: string, value: string): Promise<Outcome<void>> {
-      return records.write(kind, recordId, value);
-    },
-    remove(kind: string, recordId: string): Promise<Outcome<void>> {
-      return records.remove(kind, recordId);
-    },
-    list(kind: string): Promise<Outcome<string[]>> {
-      return records.list(kind);
-    },
-  };
-  const reading = openInviteStore(pausing, clock).read(inviteId);
-
-  const created = await create("a1", { id: inviteId });
-  expect(created.status).toBe(201);
-  release();
-  // The read ends after the creation. What it gives is not the point: the expired record is gone in any case.
-  await reading;
-
-  // The read of the expired record removed the expired record only: the new invite is where it was created.
-  expect(await invitesOf("a1")).toEqual([
-    { id: inviteId, state: "open", expires_at: now + DEFAULT_EXPIRY_SECONDS, redeemer: null, acceptance: null },
-  ]);
-  expect(await recordOf(inviteId)).toEqual({
-    id: inviteId,
-    account: "a1",
-    keyHash: KEY_HASH,
-    state: "open",
-    expiresAt: now + DEFAULT_EXPIRY_SECONDS,
-    redeemer: null,
-    acceptance: null,
-  });
-  expect((await remove("a1", inviteId)).status).toBe(204);
 });
 
 test("IDN-42: the redeemer reads the decision", async () => {

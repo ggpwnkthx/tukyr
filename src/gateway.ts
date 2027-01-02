@@ -98,7 +98,13 @@
  *    to the session that sent it, and after a `publish` or a `commit` to the
  *    open sessions of the members for which the frame wrote a pending event.
  * 7. A commit that added or removed a member sends the pending changes of its
- *    group, which name the new member, after its events.
+ *    group, which name the new member, after its events. An accepted
+ *    `chat_leave` frame sends the pending changes of the groups as well: the
+ *    leaves of the account that left are removals of its chat. An accepted
+ *    `commit_invalid` frame sends them too: the leaf of a member of a chat
+ *    that reports a commit is a removal of its chat. After the receipt of a
+ *    member the gateway forgets the report that the member sent before it
+ *    confirmed a welcome of its chat.
  *
  * The frames of one session are handled one after the other, in the order in
  * which they arrived.
@@ -118,6 +124,7 @@
  * | Kind | Period |
  * | --- | --- |
  * | the delivery of the pending events of the open sessions, which sends an event again when its receipt is late | 5 seconds |
+ * | the leaves of the chats whose remembered report is due to be named again | 60 seconds |
  * | the alerts of the late receipts, which wait for the push service | 5 seconds |
  * | the removal of the pending events whose message expired | 60 seconds |
  * | the removal of the records of the alerts whose message is gone | 60 seconds |
@@ -151,6 +158,9 @@ import { verifyOperatorRequest } from "./auth/operator.ts";
 import { createRegistrationChecks } from "./auth/registration.ts";
 import { createRevokedCheck } from "./auth/revoked.ts";
 import { createTokenCheck, type TokenCheck } from "./auth/tokens.ts";
+import { openChatStore, type ChatStore } from "./chats/chats.ts";
+import { chatLeaveHandler, chatRolesHandler } from "./chats/roles.ts";
+import { treeRoutes } from "./chats/tree.ts";
 import { systemClock, type Clock } from "./clock.ts";
 import { httpsOrigin, loadConfig, type Config, type ExchangeIssuer } from "./config.ts";
 import { commitHandler } from "./groups/commits.ts";
@@ -165,6 +175,7 @@ import { inviteRoutes, openInviteStore, type InviteStore } from "./invites/invit
 import { redemptionRoutes } from "./invites/redemptions.ts";
 import { logEvent } from "./logger.ts";
 import { stopGateway, trackOpenSessions } from "./main.ts";
+import { blockRoutes, openBlockStore, type BlockStore } from "./messaging/blocks.ts";
 import { deliverPendingEvents, receiptHandler, type DeliveryLimits } from "./messaging/delivery.ts";
 import { grantRoutes, openGrantStore, type GrantStore } from "./messaging/grants.ts";
 import { openIdempotencyStore, type IdempotencyStore } from "./messaging/idempotency.ts";
@@ -302,10 +313,13 @@ interface Stores {
   devices: DeviceStore;
   revocations: RevocationStore;
   groups: GroupStore;
+  chats: ChatStore;
   pool: KeyPackagePool;
   eventLog: EventLog;
   confirmations: ConfirmationLog;
   grants: GrantStore;
+  /** The blocks of the accounts, which stop the push notifications for the events of a blocked sender. */
+  blocks: BlockStore;
   invites: InviteStore;
   topics: TopicStore;
   idempotency: IdempotencyStore;
@@ -483,7 +497,15 @@ export async function startGateway(
 
   const registry = trackOpenSessions(createSessionRegistry());
   const revocations = guardedRevocations(stores.revocations, registry);
-  const sync = createGroupSync({ groups: stores.groups, records: stores.records, devices: stores.devices, pool: stores.pool, registry });
+  const sync = createGroupSync({
+    groups: stores.groups,
+    records: stores.records,
+    devices: stores.devices,
+    pool: stores.pool,
+    registry,
+    chats: stores.chats,
+    clock,
+  });
 
   const push = createPush(config, env, fetchFn, clock, lookup, stores, sync);
   if (!push.ok) return push;
@@ -516,6 +538,7 @@ export async function startGateway(
     clock,
     readGroup,
     alertLimits,
+    stores.blocks,
   );
   const publishStores: PublishStores = {
     policy: config.publishPolicy,
@@ -548,8 +571,8 @@ export async function startGateway(
   // the modules see with the public origin.
   const routes = createRouter(config.httpBodyLimitBytes);
   const router: Router = {
-    add(method: string, path: string, handler: Handler): void {
-      routes.add(method, path, handler);
+    add(method: string, path: string, handler: Handler, bodyLimitBytes?: number): void {
+      routes.add(method, path, handler, bodyLimitBytes);
     },
     handle(request: Request): Promise<Response> {
       return routes.handle(requestOfPublicOrigin(request, origin));
@@ -592,7 +615,14 @@ export async function startGateway(
       name: "late_alerts",
       seconds: LATE_ALERTS_SECONDS,
       run: () =>
-        requestLateAlerts(stores.records, stores.devices, adapters, revocations, clock, readGroup, alertLimits),
+        requestLateAlerts(stores.records, stores.devices, adapters, revocations, clock, readGroup, alertLimits, stores.blocks),
+    },
+    {
+      name: "leaves_to_replace",
+      seconds: MAINTENANCE_SECONDS,
+      async run(): Promise<void> {
+        await sync.sendDue();
+      },
     },
     {
       name: "expired_events",
@@ -664,10 +694,12 @@ async function openStores(config: Config, dataKey: CryptoKey, clock: Clock): Pro
     devices: deviceStore.value,
     revocations: revocationStore.value,
     groups: openGroupStore(records),
+    chats: openChatStore(records),
     pool: openKeyPackagePool(records),
     eventLog: openEventLog(records),
     confirmations: openConfirmationLog(records),
     grants: openGrantStore(records),
+    blocks: openBlockStore(records),
     invites: openInviteStore(records, clock),
     topics: openTopicStore(records, config.messageMaxTtlSeconds),
     idempotency: openIdempotencyStore(records, config.idempotencyKeyLifetimeSeconds),
@@ -910,10 +942,13 @@ function registerRoutes(router: Router, parts: RouteParts): void {
   serviceKeyPackages(router, stores.pool, checks.bound, checks.plain, config.maxAvailableKeyPackages);
   keyPackageRoutes(router, stores.pool, checks.bound);
   grantRoutes(router, stores.grants, checks.bound, checks.operator);
+  blockRoutes(router, stores.blocks, checks.bound, checks.operator);
   inviteRoutes(router, stores.invites, checks.bound, clock);
   redemptionRoutes(router, stores.invites, stores.grants, checks.bound, clock);
   topicRoutes(router, stores.topics, checks.bound, checks.operator, config.messageMaxTtlSeconds);
   revocationRoutes(router, revocations, config, clock);
+  // The ratchet trees of the chats are read with a proof of possession, like every request that carries a connection token.
+  treeRoutes(router, stores.chats, stores.groups, stores.records, checks.bound);
   // The alerts of a publish request over HTTP deliver the pending events that it wrote, and then request the push notifications.
   const requestAlerts = async (message: MessageRecord): Promise<void> => {
     await parts.deliverTouched();
@@ -967,7 +1002,9 @@ function registerRoutes(router: Router, parts: RouteParts): void {
  * the record store, so that the pending events of the commit and of its
  * welcomes are written. The handler of a `commit_invalid` frame marks the
  * group of the frame as broken, if the member of the session is a member of
- * the group. `sync` sends the pending changes of the groups, which
+ * the group, and keeps a chat whose member reports a commit: the leaf of the
+ * member becomes a leaf to replace. `sync` sends the pending changes of the
+ * groups after an accepted report, which
  * `syncingRouter` wires to the routes that change the devices and the key
  * packages.
  */
@@ -980,9 +1017,15 @@ function createSessionFrames(
   sync: GroupSync,
 ): FrameTable {
   const table = createFrameTable();
-  table.set("create_group", (session: Session, frame: object) => createGroup(stores.groups, config.publishPolicy, session, frame));
-  table.set("commit", commitHandler(stores.groups, stores.pool, stores.eventLog, stores.records));
-  table.set("commit_invalid", commitInvalidHandler(stores.groups));
+  table.set("create_group", (session: Session, frame: object) => createGroup(stores.groups, config.publishPolicy, session, frame, stores.chats));
+  table.set("commit", commitHandler(stores.groups, stores.pool, stores.eventLog, stores.records, {
+    chats: stores.chats,
+    grants: stores.grants,
+    devices: stores.devices,
+  }));
+  table.set("commit_invalid", commitInvalidHandler(stores.groups, { chats: stores.chats, clock }));
+  table.set("chat_roles", chatRolesHandler(stores.chats));
+  table.set("chat_leave", chatLeaveHandler(stores.chats, stores.groups, stores.records, config.maxApplicationMessageChars));
   table.set("publish", publishFrameHandler(publishStores, publisher));
   table.set("receipt", receiptHandler(stores.dropping, stores.confirmations, clock));
   return table;
@@ -1102,6 +1145,9 @@ function createSessionHost(parts: SessionParts): SessionHost {
       return;
     }
 
+    // The record of an event goes when the last pending event of it is gone: the kind of the event of a receipt is read before the receipt
+    // is handled.
+    const welcomed = type === "receipt" ? sync.isWelcome(session, frame.value.fields) : null;
     // The fields of a frame are its own properties: a field with the name `__proto__` changes no prototype.
     const answer = await table.handle(session, { type, ...frame.value.fields });
     if (!answer.ok) {
@@ -1110,11 +1156,18 @@ function createSessionHost(parts: SessionParts): SessionHost {
     }
     session.send(answer.value);
     // A receipt can only let the session that sent it pass a barrier or free a place for an event.
-    if (type === "receipt") await deliver(session);
+    if (type === "receipt") {
+      await deliver(session);
+      if (welcomed !== null) await sync.afterReceipt(session, frame.value.fields, await welcomed);
+    }
     // A publish or a commit writes pending events for the members of its group, and for a removed member
     // for the group as it was before the commit.
     if (type === "publish" || type === "commit") await deliverTouched();
     if (type === "commit") await sync.afterCommit(frame.value.fields, answer.value);
+    // A leaf to replace of a chat is a pending change of its group: the admins of the chat learn it at once.
+    if (type === "commit_invalid" && isCommitResult(answer.value)) await sync.sendPending();
+    // An account that left a chat is no account of the group of the chat: the members learn of the leaves that they must remove.
+    if (type === "chat_leave" && isChatUpdated(answer.value)) await sync.sendPending();
   }
 
   /** Handles the messages of a session one after the other, in the order in which they arrived. */
@@ -1440,9 +1493,23 @@ async function importDataKey(value: string): Promise<Outcome<CryptoKey>> {
   }
 }
 
+/** Tells whether the answer of a frame is the `chat_updated` frame of a chat whose accounts changed. */
+function isChatUpdated(answer: object): boolean {
+  return isRecord(answer) && answer.type === "chat_updated";
+}
+
+/** Tells whether the answer of a frame is a `commit_result` frame. */
+function isCommitResult(answer: object): boolean {
+  return isRecord(answer) && answer.type === "commit_result";
+}
+
 /** The reason of an outcome that is not a success, for a log line. */
 function reasonOf(outcome: Failure | Unknown): string {
   return outcome.kind === "failure" ? outcome.reason : outcome.cause;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** The message of an outcome that is not a success. */

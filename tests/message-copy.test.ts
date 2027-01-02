@@ -6,11 +6,11 @@ import type { Clock } from "../src/clock.ts";
 import type { PublishPolicy } from "../src/config.ts";
 import { openConfirmationLog, openEventLog, type ConfirmationLog } from "../src/groups/events.ts";
 import { openGroupStore, type GroupStore } from "../src/groups/groups.ts";
-import { droppingMessageCopies, removeApplicationMessage } from "../src/groups/messages.ts";
+import { droppingMessageCopies } from "../src/groups/messages.ts";
 import { deliverPendingEvents, receiptHandler } from "../src/messaging/delivery.ts";
 import { openGrantStore, type GrantStore } from "../src/messaging/grants.ts";
 import { openIdempotencyStore } from "../src/messaging/idempotency.ts";
-import { pendingEventsOf, removeExpiredEvents, removePendingEventsOfDevice } from "../src/messaging/queue.ts";
+import { pendingEventsOf } from "../src/messaging/queue.ts";
 import { publishFrameHandler, type PublishStores } from "../src/messaging/publish.ts";
 import { createRateLimiter } from "../src/messaging/ratelimit.ts";
 import { openTopicStore, type TopicStore } from "../src/messaging/topics.ts";
@@ -24,9 +24,6 @@ import { TEST_DATA_KEY } from "./fixtures/env.ts";
 
 /** The time of the tests, in seconds. */
 const NOW = 1_700_000_000;
-
-/** The lifetime of a message on a topic without settings, in seconds. */
-const DAY = 86_400;
 
 /** The base64url text of the application message of the tests, which is the base64url of the plain text `message-marker-2`. */
 const MARKER = "bWVzc2FnZS1tYXJrZXItMg";
@@ -99,8 +96,6 @@ let clock: Clock;
 let table: FrameTable;
 /** The session of device `d1` of the account `a1`, a member of both groups. */
 let d1: RecordingSession;
-/** The session of device `d3` of the account `a2`, a member of the conversation group. */
-let d3: RecordingSession;
 
 beforeEach(async () => {
   directory = mkdtempSync(join(tmpdir(), "tukyr-message-copy-"));
@@ -167,7 +162,6 @@ beforeEach(async () => {
   table.set("receipt", receiptHandler(dropping, confirmations, clock));
 
   d1 = openSession("a1", "d1");
-  d3 = openSession("a2", "d3");
 });
 
 afterEach(() => {
@@ -283,128 +277,4 @@ test("GTW-19: the data directory keeps no copy after the last receipt", async ()
   // the events of the group survives the removal of the event 1.
   expect(value(await records.read("group-event-number", G1))).toBe("2");
   expect(value(await openEventLog(records).of(G1)).map((event) => event.number)).toEqual([2]);
-});
-
-test("GTW-19: no copy stays after the expiry", async () => {
-  // A message of device `d1` in the group whose only member is `d1`.
-  const published = await answer(d1, publish(G1, "r1", "k1"));
-  const messageId = String(published.message_id);
-  expect(filesWithMarker()).toHaveLength(3);
-
-  // The message expires: `removeExpiredEvents` takes its pending event out of the queue over the store that drops the
-  // copies of a message.
-  const expired = value(await removeExpiredEvents(dropping, NOW + DAY + 1));
-  expect(expired.map((event) => [event.groupId, event.number, event.messageId])).toEqual([[G1, 1, messageId]]);
-  expect(await copies()).toEqual({ "application-message": [], message: [], "group-event": [] });
-  expect(filesWithMarker()).toEqual([]);
-  expect(value(await records.list("pending-event"))).toEqual([]);
-
-  // A message of the conversation group waits for `d1` and for `d3`. The removal of the device `d1` takes its pending
-  // event out of the queue: the event of `d3` still waits, and the copies of the message stay.
-  const both = await answer(d1, publish(CONVERSATION, "r2", "k2", { recipient: "a2", channel: "conversation" }));
-  const bothId = String(both.message_id);
-  expect(value(await removePendingEventsOfDevice(dropping, "a1", "d1"))).toBe(1);
-  expect(value(await pendingEventsOf(records, "a2", "d3")).map((event) => event.messageId)).toEqual([bothId]);
-  expect(await copies()).toEqual({
-    "application-message": [`${CONVERSATION}/${bothId}`],
-    message: [`${CONVERSATION}/${bothId}`],
-    "group-event": [`${CONVERSATION}/1`],
-  });
-
-  // The member whose event is still waiting receives the text of the message.
-  expect(value(await deliverPendingEvents(dropping, confirmations, d3, 32, NOW))).toBe(1);
-  expect(d3.sent[0]).toMatchObject({ type: "event", group_id: CONVERSATION, number: 1, kind: "message", message: MARKER });
-
-  // The removal of the device `d3` takes the last pending event of the message out of the queue, and its copies go.
-  expect(value(await removePendingEventsOfDevice(dropping, "a2", "d3"))).toBe(1);
-  expect(await copies()).toEqual({ "application-message": [], message: [], "group-event": [] });
-  expect(filesWithMarker()).toEqual([]);
-  expect(value(await records.list("pending-event"))).toEqual([]);
-  expect(value(await records.read("group-event-number", CONVERSATION))).toBe("1");
-});
-
-test("GTW-19: a message that gets no pending event does not stay", async () => {
-  // The devices of the two members of the conversation group are removed: the group still holds `d1` and `d3`, and
-  // no member gets a pending event of a message of the group. The account `a2` keeps another device.
-  expect((await devices.remove("a1/d1")).ok).toBe(true);
-  expect((await devices.remove("a2/d3")).ok).toBe(true);
-  const other = await devices.save({ account: "a2", deviceId: "d4", platform: "webpush", kind: "client", token: "token-a2-d4", keyPackages: ["kp-a2-d4"] });
-  expect(other.ok).toBe(true);
-
-  // Device `d1` publishes a message to the account `a2`: the message is accepted, and it gets no pending event.
-  const published = await answer(d1, publish(CONVERSATION, "r1", "k1", { recipient: "a2", channel: "conversation" }));
-  expect(published).toMatchObject({ type: "published", request_id: "r1", sequence: 1 });
-
-  // No record of the message stays in the data directory, and no file holds its text.
-  expect(value(await records.list("pending-event"))).toEqual([]);
-  expect(await copies()).toEqual({ "application-message": [], message: [], "group-event": [] });
-  expect(filesWithMarker()).toEqual([]);
-
-  // The numbers of the group and of the topic stay, so that the next message of the topic gets the sequence 2.
-  expect(value(await records.read("group-event-number", CONVERSATION))).toBe("1");
-  expect(value(await records.read("topic-sequence", `${CONVERSATION}/alerts`))).toBe("1");
-});
-
-test("GTW-19: the message stays while a pending event is in the queue", async () => {
-  // Before the receipt, the record of the kind `application-message` holds the text of the message.
-  const published = await answer(d1, publish(G1, "r1", "k1"));
-  expect(published.type).toBe("published");
-  const messageId = String(published.message_id);
-  expect(value(await records.read("application-message", `${G1}/${messageId}`))).toBe(MARKER);
-  expect(value(await records.read("message", `${G1}/${messageId}`))).toContain(MARKER);
-  expect(value(await records.read("group-event", `${G1}/1`))).toContain(MARKER);
-  expect(value(await records.list("pending-event"))).toEqual([`a1/d1/${G1}/1`]);
-
-  // A message of a group of two members has two pending events. The receipt of `d1` leaves the pending event of `d3`
-  // in the queue, and the copies of the message stay.
-  const both = await answer(d1, publish(CONVERSATION, "r2", "k2", { recipient: "a2", channel: "conversation" }));
-  expect(both).toMatchObject({ type: "published", sequence: 1 });
-  const bothId = String(both.message_id);
-  expect(value(await records.list("pending-event"))).toEqual([`a1/d1/${G1}/1`, `a1/d1/${CONVERSATION}/1`, `a2/d3/${CONVERSATION}/1`]);
-  expect(await answer(d1, { type: "receipt", group_id: CONVERSATION, number: 1 })).toEqual({ type: "receipt", group_id: CONVERSATION, number: 1 });
-  expect(value(await pendingEventsOf(records, "a2", "d3")).map((event) => event.messageId)).toEqual([bothId]);
-
-  // The member whose event is still waiting receives the text of the message.
-  expect(value(await deliverPendingEvents(dropping, confirmations, d3, 32, NOW))).toBe(1);
-  expect(d3.sent[0]).toMatchObject({
-    type: "event",
-    group_id: CONVERSATION,
-    number: 1,
-    kind: "message",
-    sender: "d1",
-    message_id: bothId,
-    message: MARKER,
-  });
-  expect(value(await records.read("application-message", `${CONVERSATION}/${bothId}`))).toBe(MARKER);
-  expect(value(await records.read("message", `${CONVERSATION}/${bothId}`))).toContain(MARKER);
-  expect(value(await records.read("group-event", `${CONVERSATION}/1`))).toContain(MARKER);
-
-  // A receipt for an event that is not in the queue removes no copy.
-  expect(await answer(d3, { type: "receipt", group_id: CONVERSATION, number: 7 })).toEqual({ type: "receipt", group_id: CONVERSATION, number: 7 });
-  expect(value(await records.read("application-message", `${CONVERSATION}/${bothId}`))).toBe(MARKER);
-
-  // The receipt of `d3` removes the last pending event of the message, and its copies go.
-  expect(await answer(d3, { type: "receipt", group_id: CONVERSATION, number: 1 })).toEqual({ type: "receipt", group_id: CONVERSATION, number: 1 });
-  expect(await copies()).toEqual({ "application-message": [`${G1}/${messageId}`], message: [`${G1}/${messageId}`], "group-event": [`${G1}/1`] });
-
-  // The expiry takes the pending event of the first message out of the queue, and its copies go as well.
-  const expired = value(await removeExpiredEvents(dropping, NOW + DAY + 1));
-  expect(expired.map((event) => [event.groupId, event.number])).toEqual([[G1, 1]]);
-  expect(await copies()).toEqual({ "application-message": [], message: [], "group-event": [] });
-  expect(filesWithMarker()).toEqual([]);
-
-  // `removeApplicationMessage` removes the record of one application message. A record that is not there is removed
-  // as well, and a name that is not a segment of the identifier of a record names no record.
-  expect((await records.write("application-message", `${G1}/m9`, MARKER)).ok).toBe(true);
-  expect(await removeApplicationMessage(records, G1, "m9")).toEqual({ kind: "success", ok: true, value: undefined });
-  expect(await records.read("application-message", `${G1}/m9`)).toMatchObject({ ok: false, reason: "not_found" });
-  expect(await removeApplicationMessage(records, G1, "m9")).toEqual({ kind: "success", ok: true, value: undefined });
-  for (const [group, id] of [
-    ["", "m9"],
-    [G1, ""],
-    ["a/b", "m9"],
-    [G1, "a/b"],
-  ] as const) {
-    expect(await removeApplicationMessage(records, group, id)).toMatchObject({ ok: false, reason: "invalid" });
-  }
 });

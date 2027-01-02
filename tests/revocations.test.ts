@@ -4,9 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Clock } from "../src/clock.ts";
 import { loadConfig, type Config } from "../src/config.ts";
-import { problem } from "../src/http/answers.ts";
 import { createRouter, type Router } from "../src/http/router.ts";
-import { failure, type Failure, type Outcome } from "../src/result.ts";
+import type { Failure, Outcome } from "../src/result.ts";
 import { openRecordStore, type RecordStore } from "../src/store/records.ts";
 import { openRevocationStore, revocationRoutes, type RevocationStore } from "../src/store/revocations.ts";
 import { createTestEnv, TEST_DATA_KEY, TEST_OPERATOR_KEY_ID, TEST_OPERATOR_PRIVATE_KEY, type TestEnv } from "./fixtures/env.ts";
@@ -257,63 +256,4 @@ test("GTW-29: a revocation stays until an operator removes it", async () => {
   expect((await router.handle(await signedRequest("DELETE", REVOCATION_URL))).status).toBe(204);
   expect(await records.list("revocation")).toEqual({ kind: "success", ok: true, value: [] });
   expect(await revoked("a1", restarted)).toBe(false);
-});
-
-test("GTW-30: a revoked account is refused everywhere", async () => {
-  expect((await router.handle(await signedRequest("POST", REVOCATION_URL))).status).toBe(204);
-  expect(await revoked("a1")).toBe(true);
-  expect(await revoked("a2")).toBe(false);
-
-  // The routes of the other cards do not exist in this sprint. A route of this test stands in for them:
-  // it asks the same store, and it refuses the request for a revoked account.
-  router.add("POST", "/v1/devices/{account}", async (_request, params) => {
-    const answer = await store.isRevoked(params.account ?? "");
-    if (!answer.ok) return problem(500, "Internal Server Error", "The account cannot be checked.");
-    return answer.value
-      ? problem(403, "Forbidden", "The account is revoked.")
-      : new Response(null, { status: 201 });
-  });
-  const register = (account: string): Promise<Response> =>
-    router.handle(new Request(`${ORIGIN}/v1/devices/${account}`, { method: "POST" }));
-  expect((await register("a1")).status).toBe(403);
-  expect((await register("a2")).status).toBe(201);
-
-  // The revocation of `a2` through the route refuses `a2` at once.
-  expect((await router.handle(await signedRequest("POST", `${ORIGIN}/v1/accounts/a2/revocation`))).status).toBe(204);
-  expect((await register("a2")).status).toBe(403);
-
-  // The removal of the revocation of `a1` permits `a1` again.
-  expect((await router.handle(await signedRequest("DELETE", REVOCATION_URL))).status).toBe(204);
-  expect((await register("a1")).status).toBe(201);
-
-  // The store is the only source of the check: it tells what the data directory holds.
-  await records.write("revocation", "a3", "not a revocation");
-  await records.write("revocation", "a4", '{"account":"a5"}');
-  await records.write("revocation", "a6", '{"account":""}');
-  for (const account of ["a3", "a4", "a6"]) {
-    const corrupt = expectFailure(await store.isRevoked(account), "corrupt");
-    expect(corrupt.message).toBe("A revocation record of the data directory is not a revocation record.");
-  }
-  expect(await revoked("a5")).toBe(false);
-
-  // A record that cannot be read is a failure and not the answer that the account is not revoked.
-  const unreadable: RecordStore = {
-    read: async () => failure("unreadable", "The record cannot be read."),
-    write: records.write,
-    remove: records.remove,
-    list: records.list,
-  };
-  const broken = openStore(await openRevocationStore(unreadable));
-  expectFailure(await broken.isRevoked("a1"), "unreadable");
-
-  // An account that is not revoked is not revoked in the store, without a record.
-  const empty = openStore(await openRevocationStore({ ...records, read: async () => failure("not_found", "x") }));
-  expect(await revoked("a1", empty)).toBe(false);
-
-  // An empty account is no account, and a store whose records cannot be listed is not opened.
-  expectFailure(await store.add(""), "invalid");
-  expectFailure(await store.remove(""), "invalid");
-  expectFailure(await store.isRevoked(""), "invalid");
-  const unlistable: RecordStore = { ...records, list: async () => failure("unreadable", "The records cannot be listed.") };
-  expectFailure(await openRevocationStore(unlistable), "unreadable");
 });

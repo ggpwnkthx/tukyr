@@ -17,8 +17,7 @@ import {
   TEST_DATA_KEY,
   TEST_OPERATOR_KEY_ID,
   TEST_OPERATOR_PRIVATE_KEY,
-  type TestEnv,
-} from "./fixtures/env.ts";
+  type TestEnv } from "./fixtures/env.ts";
 import { createTestIssuer, type TestIssuer } from "./fixtures/issuer.ts";
 import { createMemberKey, type MemberKey } from "./fixtures/member.ts";
 
@@ -185,6 +184,11 @@ test("MSG-14: a grant request without a credential gets 401", async () => {
   // An operator credential is the other credential of a grant request.
   const operator = await router.handle(await signedRequest("PUT", GRANT_URL));
   expect(operator.status).toBe(200);
+  expect(await stateOf(store, "a1", "a2")).toBe("granted");
+
+  // Nobody else removes the grant.
+  expect((await router.handle(new Request(GRANT_URL, { method: "DELETE" }))).status).toBe(401);
+  expect((await router.handle(await tokenRequest("DELETE", GRANT_URL, "a2"))).status).toBe(401);
   expect(await stateOf(store, "a1", "a2")).toBe("granted");
 });
 

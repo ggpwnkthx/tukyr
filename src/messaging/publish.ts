@@ -206,6 +206,12 @@
  * message goes, which is when the last pending event of the message leaves
  * the queue.
  *
+ * The record holds the account of the sender as well: the push fallback reads
+ * it for the block of the sender (MSG-50), which must hold when the sender is
+ * no member of the group any more. A record that was written before the key
+ * existed has none and is read like a record whose account of the sender is
+ * found in the records of the group.
+ *
  * ## The route over the services
  *
  * `publishRoutes` takes its steps from a `PublishServices`: `check` reads the
@@ -276,6 +282,44 @@
  * no session. A check whose outcome is an `Unknown` is given as it is, and
  * the caller of the `FrameTable` closes the session.
  *
+ * ## The message of a chat
+ *
+ * A `publish` frame with the channel `chat` names a chat in place of a
+ * recipient: it carries `group_id` and no `recipient`. The channel `chat`
+ * belongs to the frame alone. A publish request over HTTP with that channel
+ * gets `failure("bad_request", "The group is not a chat.")`.
+ *
+ * The checks of such a frame run in this order, and the first one that fails
+ * gives its failure:
+ *
+ * | Check | Failure |
+ * | --- | --- |
+ * | the frame has no `group_id`, or it has a `recipient`, or its topic, application message, time to live, display text or idempotency key is not valid | `bad_request` |
+ * | the sender sent 120 publish requests in the last minute | `rate_limited` |
+ * | the application message is larger than `maxChars` characters | `too_large` |
+ * | the sender is a service | `forbidden`: `A service sends only on the channel service.` |
+ * | there is no group of the identifier, or the sender is no member of the chat | `forbidden`: `The sender is not a member of the chat.` |
+ * | the group of the identifier is not a chat | `bad_request`: `The group is not a chat.` |
+ * | the post policy is `admins` and the sender is no admin | `forbidden`: `Only an admin sends messages in this chat.` |
+ * | the idempotency key of the sender belongs to another application message | `conflict` |
+ * | the chat is broken | `conflict`: `There is no group for this channel, sender and recipient.` |
+ * | the epoch of the message is not the epoch of the chat | `conflict` |
+ *
+ * A group that the store does not hold and a chat of other accounts give the
+ * same answer: the gateway tells a stranger nothing about a chat.
+ *
+ * A member of a chat is a member of its group whose account is in the record
+ * of the chat and did not leave it. The group, the record of the chat, the
+ * membership and the post policy are read again inside the turn of the group,
+ * as the group and the epoch are for every other channel.
+ *
+ * The message of a chat has no recipient: the recipient of its record is the
+ * empty text, its lifetime is the time to live of the frame or the default
+ * lifetime, whichever is shorter, and no device outside the group gets an
+ * offline alert. The members of a revoked account get no event of the
+ * message. A block stops the push notifications for the account that set it,
+ * as it does for every other message.
+ *
  * ## The alerts of a message
  *
  * The alerts of a message are started for a message that was newly accepted,
@@ -298,6 +342,7 @@
  */
 
 import type { TokenCheck, TokenClaims } from "../auth/tokens.ts";
+import { openChatStore, type ChatRecord, type ChatStore } from "../chats/chats.ts";
 import type { Clock } from "../clock.ts";
 import {
   DEFAULT_IDEMPOTENCY_KEY_LIFETIME_SECONDS,
@@ -337,6 +382,12 @@ export interface PublishRequest {
 export interface MessageRecord {
   id: string;
   sender: string;
+  /**
+   * The account or the service that the message was sent to.
+   *
+   * A message of a chat is sent to the chat and has no recipient: its
+   * recipient is the empty text, which names no account and no service.
+   */
   recipient: string;
   channel: string;
   groupId: string;
@@ -354,6 +405,15 @@ export interface MessageRecord {
    * message without a display text.
    */
   displayText?: string | null;
+  /**
+   * The account of the sender of the message, which the push fallback reads
+   * for the block of the sender (MSG-50).
+   *
+   * The member is optional: a record that was written before this member
+   * existed has no such key, and a reader takes a missing key for an account
+   * that it must find in the records of the group.
+   */
+  senderAccount?: string;
 }
 
 /**
@@ -433,8 +493,11 @@ const KEY_PACKAGE_RECORD_KIND = "key-package";
 /** The member of the session of a service: the word `service:`, a colon and the account of its token. */
 const SERVICE_MEMBER = "service:";
 
-/** The channels of a message: the kinds of groups. */
+/** The channels of a message that names a recipient: the kinds of groups. */
 const CHANNELS: ReadonlySet<string> = new Set(["device", "service", "conversation"]);
+
+/** The channel of a message that names a chat in place of a recipient, and the kind of the group of a chat. */
+const CHAT_CHANNEL = "chat";
 
 /** The seconds between two removals of the idempotency keys whose lifetime is over. */
 const KEY_SWEEP_INTERVAL_SECONDS = 60;
@@ -487,6 +550,7 @@ const BASE64URL = /^[A-Za-z0-9_-]+$/;
  * | the recipient is empty, holds the character `/`, is longer than 128 characters or holds a control character | `The recipient, the topic or the channel is not valid.` |
  * | the topic is not 1 to 128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_` and `-` | `The recipient, the topic or the channel is not valid.` |
  * | the channel is not `device`, `service` or `conversation` | `The recipient, the topic or the channel is not valid.` |
+ * | the channel is `chat`, which belongs to the `publish` frame alone | `The group is not a chat.` |
  * | the application message is not a base64url text | `The application message is not valid.` |
  * | the time to live is not a whole number of seconds | `The time to live is not valid.` |
  * | the display text is longer than 128 characters | `The display text is not valid.` |
@@ -775,6 +839,8 @@ async function acceptRequest(
   stores: PublishStores,
   options: AcceptOptions,
 ): Promise<Outcome<MessageRecord>> {
+  // The channel `chat` belongs to the `publish` frame alone.
+  if (request.channel === CHAT_CHANNEL) return notAChat();
   if (!CHANNELS.has(request.channel) || !isTopic(request.topic) || !isRecipient(request.recipient)) return invalidNames();
   if (!isName(account) || !isName(sender)) return invalidSender();
   if (!BASE64URL.test(request.message)) return invalidMessage();
@@ -878,6 +944,16 @@ interface AcceptOptions {
   epoch?: number;
   /** A step that runs for a new message after it got its identifier, its sequence number and its expiry time, and before its first record is written. */
   beforeQueue?: (message: MessageRecord) => Promise<Outcome<void>>;
+  /** The chat that the frame names, for a frame with the channel `chat`. */
+  chat?: ChatTarget;
+}
+
+/** The chat of a `publish` frame with the channel `chat`. */
+interface ChatTarget {
+  /** The identifier of the chat, which the frame names in place of a recipient. */
+  groupId: string;
+  /** The store of the records of the chats. */
+  chats: ChatStore;
 }
 
 /** The steps of `acceptCheckedPublishRequest`, with the group and the record of a new message. */
@@ -896,16 +972,13 @@ async function acceptChecked(
   if (!taken.ok) return checkFailure(taken);
 
   if (request.message.length > stores.maxChars) return tooLarge();
-  if (isServiceMember(member) && !stores.policy.permits(account, request.recipient, request.topic)) {
-    return failure("forbidden", "No rule permits this service, account and topic.");
-  }
+  // The channel `chat` belongs to the `publish` frame alone, which names its chat.
+  if (options.chat === undefined && request.channel === CHAT_CHANNEL) return notAChat();
 
-  // The revocation is checked before the group is looked for, as it is in `acceptPublishRequest`.
-  const revoked = await stores.revocations.isRevoked(request.recipient);
-  if (!revoked.ok) return revoked;
-  if (revoked.value) return failure("forbidden", "The account of the recipient is revoked.");
-
-  const channel = await checkChannel(request, who, stores.grants, stores.policy, stores.groups, stores.devices);
+  const channel =
+    options.chat === undefined
+      ? await checkRequestChannel(request, member, account, stores)
+      : await checkChatSender(options.chat, account, member, stores.groups);
   if (!channel.ok) return checkFailure(channel);
   const groupId = channel.value;
 
@@ -929,7 +1002,7 @@ async function acceptChecked(
       }
     }
 
-    const accepted = await acceptRequest(request, member, account, stores, options);
+    const accepted = await acceptMessage(request, member, account, stores, options);
     if (!accepted.ok) return checkFailure(accepted);
     // The message is accepted before its key is kept: a key that cannot be kept is lost, and the outcome does not change.
     await stores.idempotency.save(who, key, digest, accepted.value.id, stores.clock.now(), accepted.value.sequence);
@@ -950,12 +1023,98 @@ async function acceptAndMark(
   stores: PublishStores,
   options: AcceptOptions,
 ): Promise<Outcome<AcceptedPublish>> {
-  const accepted = await acceptRequest(request, member, account, stores, options);
+  const accepted = await acceptMessage(request, member, account, stores, options);
   if (!accepted.ok) return checkFailure(accepted);
   if (request.channel === "conversation" && !isServiceMember(member)) {
     await markReplied(stores.grants, request.recipient, account);
   }
   return success({ messageId: accepted.value.id, sequence: accepted.value.sequence, groupId: accepted.value.groupId, record: accepted.value });
+}
+
+/**
+ * Checks the permission of the sender of a publish request that names a
+ * recipient and gives the identifier of the group of its message.
+ */
+async function checkRequestChannel(
+  request: PublishRequest,
+  member: string,
+  account: string,
+  stores: PublishStores,
+): Promise<Outcome<string>> {
+  if (isServiceMember(member) && !stores.policy.permits(account, request.recipient, request.topic)) {
+    return failure("forbidden", "No rule permits this service, account and topic.");
+  }
+
+  // The revocation is checked before the group is looked for, as it is in `acceptPublishRequest`.
+  const revoked = await stores.revocations.isRevoked(request.recipient);
+  if (!revoked.ok) return revoked;
+  if (revoked.value) return failure("forbidden", "The account of the recipient is revoked.");
+
+  return checkChannel(request, qualifiedSender(member, account), stores.grants, stores.policy, stores.groups, stores.devices);
+}
+
+/**
+ * Checks the group, the membership and the post policy of a `publish` frame
+ * for a chat, and gives the identifier of the chat.
+ *
+ * A group that the store does not hold gives the failure of a sender that is
+ * no member, so that a stranger cannot tell a chat of other accounts from a
+ * group that does not exist. A group of another kind is not a chat. A failure
+ * of a store is given as it is, and a chat whose record is missing gives
+ * `corrupt`. The function writes nothing.
+ */
+async function checkChatSender(chat: ChatTarget, account: string, member: string, groups: GroupStore): Promise<Outcome<string>> {
+  if (isServiceMember(member)) return wrongChannel();
+
+  const found = await groups.read(chat.groupId);
+  if (!found.ok) {
+    if (found.kind === "failure" && found.reason === "not_found") return notChatMember();
+    return found;
+  }
+  if (found.value.kind !== CHAT_CHANNEL) return notAChat();
+
+  const record = await readChat(chat.chats, chat.groupId);
+  if (!record.ok) return record;
+  if (!isChatMember(record.value, found.value, account, member)) return notChatMember();
+  if (!mayPost(record.value, account)) return onlyAdminsPost();
+  return success(chat.groupId);
+}
+
+/** Reads the record of a chat whose group exists, and gives the failure `corrupt` if the record is missing. */
+async function readChat(chats: ChatStore, groupId: string): Promise<Outcome<ChatRecord>> {
+  const record = await chats.read(groupId);
+  if (record.ok) return record;
+  if (record.kind === "failure" && record.reason === "not_found") {
+    return failure("corrupt", "A chat record of the data directory is missing.");
+  }
+  return record;
+}
+
+/**
+ * Tells whether the member of an account is a member of a chat: it is a
+ * member of the group of the chat, its account is in the record of the chat
+ * and it did not leave the chat.
+ */
+function isChatMember(chat: ChatRecord, group: GroupRecord, account: string, member: string): boolean {
+  return isMemberOfGroup(group, account, member) && chat.accounts.includes(account) && !chat.left.includes(account);
+}
+
+/** Tells whether an account may send messages in a chat: the post policy `admins` permits the admins only. */
+function mayPost(chat: ChatRecord, account: string): boolean {
+  return chat.postPolicy !== "admins" || chat.admins.includes(account);
+}
+
+/** Accepts the message of a request: in the group of its channel, or in the chat that the frame names. */
+function acceptMessage(
+  request: PublishRequest,
+  member: string,
+  account: string,
+  stores: PublishStores,
+  options: AcceptOptions,
+): Promise<Outcome<MessageRecord>> {
+  const chat = options.chat;
+  if (chat === undefined) return acceptRequest(request, member, account, stores, options);
+  return withGroupLock(chat.groupId, () => acceptChatInGroup(request, member, account, stores, options, chat));
 }
 
 /**
@@ -1210,6 +1369,7 @@ export function publishFrameHandler(
   stores: PublishStores,
   alerts?: (message: MessageRecord) => Promise<void>,
 ): FrameHandler {
+  const chats = openChatStore(stores.records);
   return async (session: Session, frame: object): Promise<Outcome<object>> => {
     const fields = ownFields(frame);
     const requestId = typeof fields.request_id === "string" ? fields.request_id : "";
@@ -1217,10 +1377,12 @@ export function publishFrameHandler(
     if (!read.ok) return rejected(requestId, read);
 
     // The sender is the member of the session, and the epoch of the frame is checked inside the turn of the group.
-    const accepted = await acceptChecked(read.value.request, session.member, session.account, stores, {
-      groupId: read.value.groupId,
-      epoch: read.value.epoch,
+    const { request, groupId, epoch } = read.value;
+    const accepted = await acceptChecked(request, session.member, session.account, stores, {
+      groupId,
+      epoch,
       beforeQueue: (message: MessageRecord) => storeApplicationMessage(stores.records, message.groupId, message.id, message.message),
+      chat: request.channel === CHAT_CHANNEL && groupId !== undefined ? { groupId, chats } : undefined,
     });
     if (!accepted.ok) return rejected(requestId, accepted);
 
@@ -1256,12 +1418,24 @@ interface PublishFrame {
  * negative, and the group identifier, when the frame has one, a text that is
  * not empty. The other keys are read with the rules of the body of a publish
  * request.
+ *
+ * A frame with the channel `chat` names its group and has no recipient: a
+ * frame without `group_id`, or with a recipient, is not valid. Its request
+ * has the channel `chat` and the empty text as its recipient, which no check
+ * of a request that names a recipient reads.
  */
 function readPublishFrame(fields: Record<string, unknown>, limits: PublishLimits): Outcome<PublishFrame> {
   if (typeof fields.request_id !== "string") return malformedFrame();
   const { group_id: groupId, epoch } = fields;
   if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 0) return malformedFrame();
   if (groupId !== undefined && (typeof groupId !== "string" || groupId === "")) return malformedFrame();
+
+  if (fields.channel === CHAT_CHANNEL) {
+    if (groupId === undefined || (fields.recipient !== undefined && fields.recipient !== null)) return malformedFrame();
+    const chat = chatRequestOf(fields, limits);
+    if (!chat.ok) return chat;
+    return success({ request: chat.value, groupId, epoch });
+  }
 
   const request = publishRequestOf(fields, limits);
   if (!request.ok) return request;
@@ -1391,6 +1565,7 @@ async function acceptInGroup(
   const message: MessageRecord = {
     id: messageId(now),
     sender,
+    senderAccount: account,
     recipient: request.recipient,
     channel: request.channel,
     groupId: group.id,
@@ -1402,6 +1577,113 @@ async function acceptInGroup(
   // A message without a display text keeps the record of a message of today: the key is absent.
   if (request.displayText !== null) message.displayText = request.displayText;
 
+  return queueMessage(message, sender, account, request, stores, options, group, group);
+}
+
+/**
+ * Accepts a message in the chat of its identifier, while the caller holds the
+ * turn of the group of the chat.
+ *
+ * The group, the record of the chat, the membership and the post policy are
+ * read again inside the turn, because a commit can remove the sender, change
+ * the post policy or end the epoch after `checkChatSender` read them. A group
+ * that is gone gives the failure of a sender that is no member, as an unknown
+ * group does, and a chat that is broken takes no message, as every other
+ * broken group.
+ *
+ * The message has no recipient: it gets no settings of a topic, and its
+ * lifetime is the time to live of the frame or the default lifetime,
+ * whichever is shorter. The members of a revoked account get no event of it.
+ */
+async function acceptChatInGroup(
+  request: PublishRequest,
+  sender: string,
+  account: string,
+  stores: PublishStores,
+  options: AcceptOptions,
+  chat: ChatTarget,
+): Promise<Outcome<MessageRecord>> {
+  const current = await stores.groups.read(chat.groupId);
+  if (!current.ok) {
+    if (current.kind === "failure" && current.reason === "not_found") return notChatMember();
+    return current;
+  }
+  const group = current.value;
+  if (group.kind !== CHAT_CHANNEL) return notAChat();
+  if (group.broken) return noGroup();
+
+  const record = await readChat(chat.chats, chat.groupId);
+  if (!record.ok) return record;
+  if (!isChatMember(record.value, group, account, sender)) return notChatMember();
+  if (!mayPost(record.value, account)) return onlyAdminsPost();
+  if (options.epoch !== undefined && options.epoch !== group.epoch) return epochMismatch();
+
+  // The revocations are read before anything is written for the message: the gateway accepts nothing when it cannot tell.
+  const unrevoked = await withoutRevokedAccounts(stores.revocations, group);
+  if (!unrevoked.ok) return unrevoked;
+
+  const sequence = await nextSequence(stores.records, group.id, request.topic);
+  if (!sequence.ok) return sequence;
+
+  const now = stores.clock.now();
+  const expiresAt = messageExpiry(null, request.ttlSeconds, now, (stores.limits ?? DEFAULT_PUBLISH_LIMITS).messageDefaultTtlSeconds);
+  // A message of a chat has no recipient, and a message without a display text keeps the record of a message of today: the key is absent.
+  const message: MessageRecord = {
+    id: messageId(now),
+    sender,
+    senderAccount: account,
+    recipient: "",
+    channel: CHAT_CHANNEL,
+    groupId: group.id,
+    topic: request.topic,
+    sequence: sequence.value,
+    expiresAt,
+    message: request.message,
+  };
+  if (request.displayText !== null) message.displayText = request.displayText;
+
+  return queueMessage(message, sender, account, request, stores, options, group, unrevoked.value);
+}
+
+/**
+ * Gives the record of a chat without the accounts that are revoked.
+ *
+ * `addPendingEvent` finds the account of each member among the accounts of
+ * the record that it gets, and it writes no event for a member whose device
+ * is not a device of an account of that record. The members of a revoked
+ * account get no event of a message of the chat when the revoked accounts
+ * are not in the record. A store that cannot tell whether an account is
+ * revoked gives its failure.
+ */
+async function withoutRevokedAccounts(revocations: RevocationStore, group: GroupRecord): Promise<Outcome<GroupRecord>> {
+  const accounts: string[] = [];
+  for (const account of group.accounts) {
+    const revoked = await revocations.isRevoked(account);
+    if (!revoked.ok) return revoked;
+    if (!revoked.value) accounts.push(account);
+  }
+  return success({ ...group, accounts });
+}
+
+/**
+ * Writes the event, the record and the pending events of a message that
+ * passed every check, and gives its record.
+ *
+ * The `group` is the record of the group as the checks read it, and `queue` is
+ * the record whose members get a pending event: the same record for a message
+ * that names a recipient, and the record without the revoked accounts for a
+ * message of a chat.
+ */
+async function queueMessage(
+  message: MessageRecord,
+  sender: string,
+  account: string,
+  request: PublishRequest,
+  stores: PublishStores,
+  options: AcceptOptions,
+  group: GroupRecord,
+  queue: GroupRecord,
+): Promise<Outcome<MessageRecord>> {
   // The step of the caller runs before the first record of the message is written: nothing is written for a message it refuses.
   if (options.beforeQueue !== undefined) {
     const prepared = await options.beforeQueue(message);
@@ -1422,10 +1704,10 @@ async function acceptInGroup(
     number: event.value.number,
     messageId: message.id,
     topic: request.topic,
-    sequence: sequence.value,
-    expiresAt,
+    sequence: message.sequence,
+    expiresAt: message.expiresAt,
   };
-  const added = await addPendingEvent(stores.records, group, pending);
+  const added = await addPendingEvent(stores.records, queue, pending);
   // A message that no member waits for must not stay in the data directory: its copies go when no pending event of it
   // is in the queue, and the events that were written before a failure keep the copies of their message.
   if (!added.ok || added.value === 0) {
@@ -1451,6 +1733,8 @@ async function readRequest(request: Request, limits: PublishLimits): Promise<Out
     return malformed();
   }
   if (!isRecord(parsed)) return malformed();
+  // The channel `chat` belongs to the `publish` frame alone.
+  if (parsed.channel === CHAT_CHANNEL) return notAChat();
   return publishRequestOf(parsed, limits);
 }
 
@@ -1459,11 +1743,36 @@ async function readRequest(request: Request, limits: PublishLimits): Promise<Out
  * frame, whose keys are the own properties of the given object.
  */
 function publishRequestOf(fields: Record<string, unknown>, limits: PublishLimits): Outcome<PublishRequest> {
-  const { recipient, channel, topic, message, ttl_seconds: ttlSeconds, display_text: displayText, idempotency_key: idempotencyKey } = fields;
-  if (typeof recipient !== "string" || typeof channel !== "string" || typeof topic !== "string" || typeof message !== "string") {
-    return malformed();
-  }
-  if (!isRecipient(recipient) || !isTopic(topic) || !CHANNELS.has(channel)) return invalidNames();
+  const { recipient, channel } = fields;
+  if (typeof recipient !== "string" || typeof channel !== "string") return malformed();
+  if (!isRecipient(recipient) || !CHANNELS.has(channel)) return invalidNames();
+
+  const read = messageFieldsOf(fields, limits);
+  if (!read.ok) return read;
+  return success({ recipient, channel, ...read.value });
+}
+
+/** The request of a `publish` frame with the channel `chat`, which names no recipient. */
+function chatRequestOf(fields: Record<string, unknown>, limits: PublishLimits): Outcome<PublishRequest> {
+  const read = messageFieldsOf(fields, limits);
+  if (!read.ok) return read;
+  return success({ recipient: "", channel: CHAT_CHANNEL, ...read.value });
+}
+
+/** The keys of a publish request besides its recipient and its channel. */
+interface MessageFields {
+  topic: string;
+  message: string;
+  ttlSeconds: number | null;
+  displayText: string | null;
+  idempotencyKey: string;
+}
+
+/** Reads the topic, the application message, the time to live, the display text and the idempotency key of a request. */
+function messageFieldsOf(fields: Record<string, unknown>, limits: PublishLimits): Outcome<MessageFields> {
+  const { topic, message, ttl_seconds: ttlSeconds, display_text: displayText, idempotency_key: idempotencyKey } = fields;
+  if (typeof topic !== "string" || typeof message !== "string") return malformed();
+  if (!isTopic(topic)) return invalidNames();
   if (!BASE64URL.test(message)) return invalidMessage();
 
   const ttl = readTtl(ttlSeconds);
@@ -1474,8 +1783,6 @@ function publishRequestOf(fields: Record<string, unknown>, limits: PublishLimits
   if (!key.ok) return key;
 
   return success({
-    recipient,
-    channel,
     topic,
     message,
     ttlSeconds: ttl.value,
@@ -1688,6 +1995,18 @@ function malformedFrame(): Failure {
 
 function notMember(): Failure {
   return failure("forbidden", "The sender is not a member of the group.");
+}
+
+function notAChat(): Failure {
+  return failure("bad_request", "The group is not a chat.");
+}
+
+function notChatMember(): Failure {
+  return failure("forbidden", "The sender is not a member of the chat.");
+}
+
+function onlyAdminsPost(): Failure {
+  return failure("forbidden", "Only an admin sends messages in this chat.");
 }
 
 function noDevice(): Failure {

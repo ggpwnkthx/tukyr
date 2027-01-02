@@ -26,15 +26,15 @@ import {
   syncingDevices,
   syncingRouter,
   type GroupSync,
-  type PendingStores,
-} from "../src/groups/sync.ts";
+  type PendingStores } from "../src/groups/sync.ts";
 import { createRouter } from "../src/http/router.ts";
 import { failure, success, type Outcome } from "../src/result.ts";
 import { createFrameTable, type FrameTable } from "../src/session/frames.ts";
 import type { Session } from "../src/session/handshake.ts";
 import { createSessionRegistry, type SessionRegistry } from "../src/session/registry.ts";
-import { openDeviceStore, type DeviceRecord, type DeviceStore } from "../src/store/devices.ts";
+import { openDeviceStore, type DeviceStore } from "../src/store/devices.ts";
 import { openRecordStore, type RecordStore } from "../src/store/records.ts";
+import { manualClock } from "./fixtures/client-messages.ts";
 import { TEST_DATA_KEY } from "./fixtures/env.ts";
 
 /** The largest number of characters of the text of an application message: 36 KiB of bytes in base64url. */
@@ -137,7 +137,7 @@ beforeEach(async () => {
   log = openEventLog(records);
   registry = createSessionRegistry();
   stores = { devices, pool };
-  sync = createGroupSync({ groups, records, devices, pool, registry });
+  sync = createGroupSync({ groups, records, devices, pool, registry, clock: manualClock() });
   table = tableFor(groups);
   logged = spyOn(console, "log").mockImplementation(() => undefined);
 
@@ -285,13 +285,6 @@ function logLines(): Record<string, unknown>[] {
   return logged.mock.calls.map((args: unknown[]) => JSON.parse(args.map(String).join(" ")) as Record<string, unknown>);
 }
 
-/** The devices of an account. */
-async function devicesOf(account: string): Promise<DeviceRecord[]> {
-  const listed = await devices.list(account);
-  if (!listed.ok) throw new Error("The devices of the test cannot be read.");
-  return listed.value;
-}
-
 /**
  * A store of the groups whose `save` waits for a signal of the test, and that
  * counts the reads of a group.
@@ -313,6 +306,7 @@ function gatedStore(groupStore: GroupStore): { store: GroupStore; reads: number;
       return groupStore.read(id);
     },
     find: (key: string) => groupStore.find(key),
+    remove: (id: string) => groupStore.remove(id),
     async save(record: GroupRecord): Promise<Outcome<void>> {
       arrive();
       await gate;
@@ -435,7 +429,7 @@ test("GRP-31: the pending members of a group are sent to its members", async () 
     remove: (kind, id) => records.remove(kind, id),
     list: (kind) => (kind === "group" ? Promise.resolve(failure("unreadable", "The records of the kind cannot be listed.")) : records.list(kind)),
   };
-  const failing = createGroupSync({ groups, records: unreadable, devices, pool, registry });
+  const failing = createGroupSync({ groups, records: unreadable, devices, pool, registry, clock: manualClock() });
   const failingRouter = syncingRouter(createRouter(), failing);
   failingRouter.add("POST", "/v1/devices", async () => new Response(null, { status: 201 }));
   expect((await failingRouter.handle(new Request("https://gateway.test/v1/devices", { method: "POST" }))).status).toBe(201);
