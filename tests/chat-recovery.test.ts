@@ -21,10 +21,7 @@ import { openChats, type Chats } from "../src/client/chats.ts";
 import type { Content } from "../src/client/content.ts";
 import { openConversations, type Conversations, type Invitations } from "../src/client/conversations.ts";
 import type { ClientEvent } from "../src/client/inbox.ts";
-import { entryOf, startHarness, textOf, value, waitFor, type Client, type Harness } from "./fixtures/client-messages.ts";
-
-/** The seconds in which the gateway records one report of a leaf. */
-const REPORT_SECONDS = 3600;
+import { entryOf, localClient, startHarness, textOf, value, waitFor, type Client, type Harness } from "./fixtures/client-messages.ts";
 
 /** The chats and the conversations of each client of a test. */
 const apps = new Map<Client, { chats: Chats; conversations: Conversations & Invitations }>();
@@ -179,6 +176,12 @@ async function joined(admin: Client, member: Client, chat: string, epoch: number
   );
 }
 
+/** Whether a client holds the epoch of a chat, is not stalled and waits for no commit of its own. */
+async function holds(client: Client, chat: string, epoch: number): Promise<boolean> {
+  const entry = await entryOf(client, chat);
+  return entry !== null && entry.pending === null && !entry.stalled && entry.state !== null && entry.state.epoch === epoch;
+}
+
 /** The content that sets the timer of a chat. */
 function timer(seconds: number): Content {
   return { version: 1, kind: "timer", id: crypto.randomUUID(), timer: null, sentAt: 0, body: { seconds } };
@@ -207,12 +210,14 @@ test("CHT-34: a report of one device does not stop a chat", async () => {
   await until(harness, all, () => joined(a1, a2, chat, 3), "the commit of the admin and the new welcome of a2");
   expect(a1.connection.count("commit")).toBe(commits + 1);
 
-  // Two more reports in the same hour change nothing and cost the admin no commit.
+  // Two more reports in the time of the limit change nothing and cost the admin no commit.
   for (let report = 0; report < 2; report += 1) {
     const again = await a2.connection.send({ type: "commit_invalid", group_id: chat });
     expect(again.ok).toBe(true);
+    expect(again.ok && again.value).toEqual({ type: "commit_result", group_id: chat, epoch: 3 });
   }
   expect(replaceOf(harness, chat)).toEqual([]);
+  expect(a1.connection.count("commit")).toBe(commits + 1);
 
   // a1 and a3 exchange two messages, and a2 receives them again.
   value(await chatsOf(a1).send(chat, "from a1"));
@@ -224,15 +229,45 @@ test("CHT-34: a report of one device does not stop a chat", async () => {
   expect(textsOf(a2)).toEqual(["from a1", "from a3"]);
   expect(a1.connection.count("commit")).toBe(commits + 1);
 
-  // An hour after the first report the gateway records a report of the leaf again, and the admin replaces the leaf a second time.
-  // The tokens of the sessions end with the hour: the clients open their sessions again.
-  await settled(all);
-  harness.clock.advance(REPORT_SECONDS);
-  for (const client of all) await reopen(harness, client);
-  const later = await a2.connection.send({ type: "commit_invalid", group_id: chat });
-  expect(later.ok).toBe(true);
-  expect(replaceOf(harness, chat)).toEqual(["a2-d1"]);
-  await until(harness, all, async () => a1.connection.count("commit") === 1 && (await joined(a1, a2, chat, 4)), "the second commit of the admin");
+  // A member that is no admin makes a commit that removes the leaf of the admin and adds a key package of a stranger whose device has the name
+  // of that leaf. The frame reaches the client of the admin without the gateway: the client refuses it, and the stranger is no member.
+  const stranger = await localClient("a4", a1.deviceId);
+  value(await a3.book.pin("a4", stranger.identity.identityKey, "invited"));
+  const state = (await entryOf(a3, chat))?.state;
+  if (state === null || state === undefined) throw new Error("The member holds no state of the chat.");
+  const made = value(await stranger.engine.keyPackage());
+  const forged = value(await a3.engine.change(state, [JSON.stringify({ ...made, account: "a4" })], [a1.deviceId], false));
+  const number = ((await entryOf(a1, chat))?.number ?? 0) + 1;
+  await a1.connection.inject("event", {
+    type: "event",
+    group_id: chat,
+    number,
+    kind: "commit",
+    epoch: 4,
+    sender: a3.deviceId,
+    payload: forged.commit,
+  });
+  await until(harness, all, () => eventsOf(a1, "chat_broken").length === 1, "the refusal of the admin");
+  expect(eventsOf(a1, "chat_broken")[0]?.reason).toBe("commit_refused");
+  expect((await entryOf(a1, chat))?.state?.accounts).toEqual(["a1", "a2", "a3"]);
+
+  // The admin reported the commit that it refused, and the leaf of every admin is a leaf to replace: a member replaces it. The admin joins again
+  // with the welcome of that member and keeps the state of the chat.
+  await until(
+    harness,
+    all,
+    async () => (await holds(a1, chat, 4)) && (await holds(a2, chat, 4)) && (await holds(a3, chat, 4)),
+    "the commit of a member and the new welcome of the admin",
+  );
+  expect(a1.connection.count("commit_invalid")).toBe(1);
+  expect(replaceOf(harness, chat)).toEqual([]);
+  expect(value(await a1.store.read(`chat/${chat}`))).toContain('"admins":["a1"]');
+  expect((await entryOf(a1, chat))?.state?.accounts).toEqual(["a1", "a2", "a3"]);
+
+  // The chat goes on: the admin sends a message that each member receives.
+  value(await chatsOf(a1).send(chat, "after the forgery"));
+  await until(harness, all, () => textsOf(a2).length === 3 && textsOf(a3).length === 3, "the message after the forgery");
+  expect(textsOf(a1)).toEqual(["from a1", "from a3", "after the forgery"]);
 });
 
 test("CHT-35: a stalled device joins again", async () => {
@@ -299,4 +334,39 @@ test("CHT-35: a stalled device joins again", async () => {
   await until(harness, all, () => textsOf(a2).length === 2 && textsOf(a3).length === 2, "the message after the join");
   expect(textsOf(a2)).toEqual(["before the stall", "after the join"]);
   expect(eventsOf(a2, "chat_request")).toHaveLength(1);
+
+  // The admin is the device that cannot follow: its commit reaches it changed, and it reports that commit.
+  let refused = true;
+  a1.connection.tamperEvent((frame) => {
+    if (!refused || textOf(frame, "kind") !== "commit") return frame;
+    refused = false;
+    const payload = textOf(frame, "payload") ?? "";
+    return { ...frame, payload: `${payload.startsWith("A") ? "B" : "A"}${payload.slice(1)}` };
+  });
+  value(await a1.outbox.commit(chat, [], []));
+  await until(
+    harness,
+    all,
+    async () => a1.connection.count("commit_invalid") === 1 && (await entryOf(a1, chat))?.stalled === true,
+    "the report of the stalled admin",
+  );
+  a1.connection.tamperEvent((frame) => frame);
+  expect(replaceOf(harness, chat)).toEqual(["a1-d1"]);
+
+  // The leaf of every admin is a leaf to replace: a member replaces it, and the admin joins again with the welcome of that member. Several
+  // members try, and one commit is accepted.
+  await until(
+    harness,
+    all,
+    async () => (await holds(a1, chat, 6)) && (await holds(a2, chat, 6)) && (await holds(a3, chat, 6)),
+    "the commit of a member and the new welcome of the admin",
+  );
+  // The admin could not process the commit that replaced its leaf either, and that report cost no commit.
+  expect(a1.connection.count("commit_invalid")).toBe(2);
+  expect(replaceOf(harness, chat)).toEqual([]);
+  // The welcome of a member carries no state of an admin: the admin keeps the state of the chat and sends a message that the members receive.
+  expect(value(await a1.store.read(`chat/${chat}`))).toContain('"admins":["a1"]');
+  value(await chatsOf(a1).send(chat, "after the member"));
+  await until(harness, all, () => textsOf(a2).length === 3 && textsOf(a3).length === 3, "the message after the member");
+  expect(textsOf(a1)).toEqual(["before the stall", "after the join", "after the member"]);
 });

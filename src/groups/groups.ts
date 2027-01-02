@@ -408,8 +408,7 @@ async function createUnbrokenGroup(groups: GroupStore, chats: ChatStore | undefi
  *
  * The record of the chat holds the creator as its only account and its only
  * admin, no account that left, no epoch, no leaf to replace, no report and
- * the post policy `everyone`, and the leaf of the creator as the leaf that
- * made the last commit. If
+ * the post policy `everyone`. If
  * the record of the group is not written, the record of the chat is removed
  * and the answer is the failure of the write of the group.
  */
@@ -429,7 +428,6 @@ async function createChat(groups: GroupStore, chats: ChatStore, record: GroupRec
     epochs: [],
     replace: [],
     reported: [],
-    lastCommit: record.members[0] ?? "",
   };
   const saved = await chats.save(chat);
   if (!saved.ok) return saved;

@@ -29,23 +29,30 @@ function failureOf<T>(outcome: Outcome<T>): Failure {
 
 test("CHT-20: a commit of a member that adds or removes another account is refused", () => {
   const rule = chatCommitRule(chat("Team"), []);
-  expect(rule({ committer: "a2", added: ["a4"], removed: [] })).toBe(false);
-  expect(rule({ committer: "a1", added: ["a4"], removed: [] })).toBe(true);
+  expect(rule({ committer: "a2", added: ["a4"], removed: [], replaced: [] })).toBe(false);
+  expect(rule({ committer: "a1", added: ["a4"], removed: [], replaced: [] })).toBe(true);
 
-  // A member that changes no account stays a member of the chat.
-  expect(rule({ committer: "a2", added: [], removed: [] })).toBe(true);
+  // A member sends no commit that changes nothing: it removes a leaf or it replaces one.
+  expect(rule({ committer: "a2", added: [], removed: [], replaced: [] })).toBe(false);
   // An admin removes each account.
-  expect(rule({ committer: "a1", added: [], removed: ["a2"] })).toBe(true);
+  expect(rule({ committer: "a1", added: [], removed: ["a2"], replaced: [] })).toBe(true);
 
   // A member removes an account that left.
   const left = chatCommitRule(chat("Team"), ["a3"]);
-  expect(left({ committer: "a2", added: [], removed: ["a3"] })).toBe(true);
+  expect(left({ committer: "a2", added: [], removed: ["a3"], replaced: [] })).toBe(true);
 
   // Without the account in `left` the same commit is refused.
-  expect(rule({ committer: "a2", added: [], removed: ["a3"] })).toBe(false);
+  expect(rule({ committer: "a2", added: [], removed: ["a3"], replaced: [] })).toBe(false);
   // A member removes its own account, and it removes no account that stayed.
-  expect(left({ committer: "a2", added: [], removed: ["a2"] })).toBe(true);
-  expect(left({ committer: "a2", added: [], removed: ["a3", "a4"] })).toBe(false);
+  expect(left({ committer: "a2", added: [], removed: ["a2"], replaced: [] })).toBe(true);
+  expect(left({ committer: "a2", added: [], removed: ["a3", "a4"], replaced: [] })).toBe(false);
+
+  // A member replaces leaves with leaves of the same accounts, and it replaces no leaf of an account that left. A leaf that a commit
+  // removes and adds again with another account is an addition and a removal.
+  expect(rule({ committer: "a2", added: [], removed: [], replaced: [{ leaf: "a3-d1", account: "a3" }] })).toBe(true);
+  expect(rule({ committer: "a2", added: ["a3"], removed: ["a3"], replaced: [] })).toBe(true);
+  expect(rule({ committer: "a2", added: ["a4"], removed: ["a3"], replaced: [] })).toBe(false);
+  expect(left({ committer: "a2", added: [], removed: [], replaced: [{ leaf: "a3-d1", account: "a3" }] })).toBe(false);
 });
 
 test("CHT-21: a chat state of a member is refused", () => {

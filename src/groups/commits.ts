@@ -129,6 +129,23 @@
  * client library: a leaf that a commit removes and adds again is a member of
  * the new epoch, with a new key package.
  *
+ * ## The commits of a chat
+ *
+ * The gateway cannot read the payload of a commit, so a commit of a member of
+ * a chat that is no admin is accepted only for a reason that its proposals
+ * tell: it removes leaves of accounts that left the chat, or it replaces
+ * leaves to replace. A commit without a proposal has no such reason and is
+ * refused, whatever its payload holds.
+ *
+ * An admin replaces a leaf to replace: a commit that removes a leaf and adds
+ * a key package with the same leaf is accepted only while the leaf is a leaf
+ * to replace. A member that is no admin replaces leaves to replace only while
+ * the leaf of every admin is a leaf to replace, because nobody else can
+ * repair the chat then. Its commit removes leaves to replace and adds a
+ * device of the account of each of them: no account joins the chat or goes
+ * by it, and an account that is in the chat needs no grant for that. The
+ * chat is never broken by a report (CHT-34).
+ *
  * A `CommitProposal` names neither the account nor the taker of its key
  * package, so `acceptCommit` looks for the key package in the taken lists of
  * the members of the group, over the accounts of the group and, for a service
@@ -639,7 +656,16 @@ async function checkChat(
     }
   }
 
-  const next = await checkChatCommit(chat, session.account, added, [...removed], stores.grants);
+  // A member that is no admin commits only for a reason that the proposals tell: it removes leaves of the accounts that left, or it
+  // replaces leaves to replace while the leaf of every admin is a leaf to replace. A commit without a proposal has no reason, and the
+  // gateway cannot read its payload.
+  const admin = isChatAdmin(chat, session.account);
+  const repair = !admin && added.length > 0 ? await checkRepair(stores.devices, chat, record, commit, added, owners.value) : null;
+  if (repair !== null && !repair.ok) return repair;
+  if (!admin && repair === null && removed.size === 0) {
+    return failure("forbidden", "A member commits only the removal of the leaves of an account that left or the replacement of a leaf to replace.");
+  }
+  const next = await checkChatCommit(chat, session.account, repair === null ? added : [], repair === null ? [...removed] : [], stores.grants);
   if (!next.ok) return next;
 
   // The record of the group gets the accounts of the chat that did not leave it after the commit.
@@ -649,11 +675,11 @@ async function checkChat(
 
   const epoch = record.epoch + 1;
   const welcomed = checked.value.some((proposal) => proposal.kind === "add" && proposal.welcome !== undefined);
-  // The leaves that the commit removes are no leaves to replace, and the leaf of the session made the commit.
+  // The leaves that the commit removes are no leaves to replace, and no report that one of them sent before the commit is remembered.
   const stored: ChatRecord = {
     ...next.value,
     replace: next.value.replace.filter((leaf) => !removedLeaves.includes(leaf)),
-    lastCommit: session.member,
+    reported: next.value.reported.map((entry) => (removedLeaves.includes(entry.leaf) ? { ...entry, again: false } : entry)),
     epochs: welcomed ? [...next.value.epochs, { epoch, committer: session.account }] : next.value.epochs,
   };
 
@@ -689,6 +715,59 @@ async function acceptChatCommit(
     return accepted;
   }
   return accepted;
+}
+
+/**
+ * Checks the commit of a member of a chat that is no admin and that adds key
+ * packages: it replaces leaves to replace, and nothing else.
+ *
+ * The leaf of every admin of the chat must be a leaf to replace, because an
+ * admin whose leaf is no leaf to replace replaces it. Each leaf that the
+ * commit removes is a leaf to replace of an account that is in the chat and
+ * that did not leave it, each account that loses a leaf gets a key package of
+ * that account, and no proposal of another kind is in the commit.
+ *
+ * `added` holds the accounts of the key packages of the commit and `owners`
+ * the accounts of the leaves that it removes.
+ */
+async function checkRepair(
+  devices: DeviceStore,
+  chat: ChatRecord,
+  record: GroupRecord,
+  commit: CommitFrame,
+  added: string[],
+  owners: Map<string, string>,
+): Promise<Outcome<void>> {
+  const leaves: string[] = [];
+  for (const account of chat.admins) {
+    const listed = await devices.list(account);
+    if (!listed.ok) return listed;
+    for (const device of listed.value) {
+      if (record.members.includes(device.deviceId)) leaves.push(device.deviceId);
+    }
+  }
+  if (!leaves.every((leaf) => chat.replace.includes(leaf))) return noRepair();
+
+  const removed: string[] = [];
+  for (const proposal of commit.proposals) {
+    if (proposal.kind === "add") continue;
+    const owner = owners.get(proposal.leaf);
+    if (proposal.kind !== "remove" || owner === undefined || !chat.replace.includes(proposal.leaf) || chat.left.includes(owner)) return noRepair();
+    removed.push(owner);
+  }
+  if (removed.length !== added.length) return noRepair();
+  const rest = [...added];
+  for (const account of removed) {
+    const index = rest.indexOf(account);
+    if (index === -1) return noRepair();
+    rest.splice(index, 1);
+  }
+  return success(undefined);
+}
+
+/** The failure of a commit of a member that is no repair of its chat. */
+function noRepair(): Failure {
+  return failure("forbidden", "A member replaces a leaf to replace with a device of its account, and only while the leaf of every admin is a leaf to replace.");
 }
 
 /**

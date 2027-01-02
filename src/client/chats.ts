@@ -79,6 +79,13 @@
  * a replacement that adds a key package of that device and removes the leaf,
  * and the welcome of the commit brings the device back.
  *
+ * The gateway names the leaf itself in the additions of the frame of a member
+ * that is no admin when the leaf of every admin is one that reported a commit
+ * as invalid, because nobody else can replace it then. Such a member replaces
+ * that leaf and no other leaf. The frame is a claim of the gateway, which no
+ * client can verify: the gateway permits the commit of a member only while
+ * the leaf of every admin is a leaf to replace.
+ *
  * ## A device that could not follow
  *
  * A device whose chat is stalled takes the welcome of a commit that added it
@@ -128,7 +135,7 @@ import { chatTreeKey, onGroupChange, type GroupBook, type GroupEntry } from "./g
 import type { Identity } from "./identity.ts";
 import type { ChatRule, ChatWelcome, ClientEvent, Inbox } from "./inbox.ts";
 import { toBase64Url } from "./keys.ts";
-import { chatStateData, type CommitRule, type GroupCrypto, type GroupEngine, type GroupState, type NewMember } from "./mls.ts";
+import { chatStateData, type CommitRule, type GroupCrypto, type GroupEngine, type GroupState, type NewMember, type ReplacedLeaf } from "./mls.ts";
 import { frameReason, type Outbox, type Replacement } from "./outbox.ts";
 import type { SealedStore } from "./store.ts";
 import { timerOf } from "./timers.ts";
@@ -677,16 +684,18 @@ export function openChats(
       committer: string,
       before: GroupState,
       after: GroupState,
-      replaced: string[],
+      replaced: ReplacedLeaf[],
     ): Promise<Outcome<ClientEvent | null>> {
       const stored = await readChat(groupId);
       if (!stored.ok) return stored;
       const chat = stored.value;
       if (chat === null) return success(null);
       // An account without a leaf left the chat, an account that the commit adds again is no account that left, and a leaf that is gone or
-      // that the commit replaced is no pending removal.
+      // that the commit replaced is no pending removal. A leaf is replaced for its account: the device identifier alone names no device.
       const left = chat.left.filter((account) => after.accounts.includes(account) && !gained(before, after, account));
-      const gone = chat.gone.filter((leaf) => after.leaves.includes(leaf) && !replaced.includes(leaf));
+      const gone = chat.gone.filter(
+        (leaf) => after.leaves.includes(leaf) && !replaced.some((item) => item.leaf === leaf && item.account === ownerOf(after, leaf)),
+      );
       let updated = chat;
       if (left.length !== chat.left.length || gone.length !== chat.gone.length) {
         updated = { ...chat, left, gone };
@@ -751,10 +760,15 @@ export function openChats(
             if (!written.ok) return written;
           }
           // An admin replaces the leaf of an account whose new device the frame names. The leaf of an account that left is not replaced: it goes with the next message of a member.
-          // A device whose chat is stalled commits nothing: it cannot follow the chat.
+          // A device whose chat is stalled commits nothing: it cannot follow the chat. A member that is no admin replaces a leaf that the frame
+          // names in its additions only when the leaf of every admin is a pending removal, which is what the gateway says with that name.
           const replace: Replacement[] = [];
           const devices: string[] = [];
-          if (updated.state.admins.includes(me) && !entry.stalled) {
+          const admin = updated.state.admins.includes(me);
+          const alone =
+            !admin &&
+            state.leaves.every((leaf, index) => !updated.state.admins.includes(state.accounts[index] ?? "") || updated.gone.includes(leaf));
+          if (!entry.stalled && (admin || alone)) {
             for (const leaf of leaves) {
               const account = ownerOf(state, leaf);
               if (account === null || updated.left.includes(account) || replace.some((item) => item.leaf === leaf)) continue;
@@ -765,6 +779,7 @@ export function openChats(
               // The frame names the leaf itself: the device of the leaf comes again with a new key package.
               const again = named.length === 0 && additions.some((item) => item.account === account && item.deviceId === leaf);
               if (named.length === 0 && !again) continue;
+              if (!admin && !again) continue;
               replace.push({ account, leaf });
               for (const deviceId of named) if (!devices.includes(deviceId)) devices.push(deviceId);
               if (again) devices.push(leaf);

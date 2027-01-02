@@ -183,8 +183,8 @@
  * before it. A commit of another member that is newer than a pending commit
  * clears the pending commit, which lost the race. Every applied commit
  * clears the mark `stalled`, and a commit of a chat that replaced the leaf of
- * this device sets it: the device holds no key of the new epoch and cannot
- * follow the chat until a welcome brings it back.
+ * this device sets it: the device is removed from the group, it holds no key
+ * of the new epoch and cannot follow the chat until a welcome brings it back.
  *
  * A commit in an event of the kind `message` is refused: the rule of
  * `process` there accepts no commit.
@@ -254,7 +254,7 @@ import type { Connection } from "./connection.ts";
 import { decodeContent, type Content } from "./content.ts";
 import { messageKey, type GroupBook, type GroupEntry } from "./groups.ts";
 import type { Identity } from "./identity.ts";
-import type { CommitRule, GroupCrypto, GroupEngine, GroupState, NewMember } from "./mls.ts";
+import type { CommitRule, GroupCrypto, GroupEngine, GroupState, NewMember, ReplacedLeaf } from "./mls.ts";
 import type { SealedStore } from "./store.ts";
 import { goneKey, readTimerBody } from "./timers.ts";
 
@@ -302,7 +302,7 @@ export interface ChatRule {
   /** Applies a state of the chat that an account sent, and gives the event that tells the application. */
   state(groupId: string, sender: string, body: object): Promise<Outcome<ClientEvent | null>>;
   /** Takes up a commit that was applied, whose state was `before` and is `after` and which replaced the leaves of `replaced`, and gives the event that tells the application. */
-  changed(groupId: string, committer: string, before: GroupState, after: GroupState, replaced: string[]): Promise<Outcome<ClientEvent | null>>;
+  changed(groupId: string, committer: string, before: GroupState, after: GroupState, replaced: ReplacedLeaf[]): Promise<Outcome<ClientEvent | null>>;
   /** Takes up the content that says that an account leaves the chat, and gives the event that tells the application. */
   leave(groupId: string, sender: string): Promise<Outcome<ClientEvent | null>>;
   /** Whether the messages of a chat reach the application. */
@@ -950,8 +950,10 @@ export function openInbox(
     }
     const next = processed.value.state;
     let notice: ClientEvent | null = null;
-    // A commit that replaced the leaf of this device leaves it without a key of the new epoch: the chat is stalled until a welcome brings it back.
-    const stalled = chats !== null && processed.value.replaced.includes(identity.deviceId);
+    // A commit that replaced the leaf of this device removes it from the group: the chat is stalled until a welcome brings it back. A commit
+    // that removes the leaf and adds a leaf of another account with the same device identifier replaces nothing: the account is removed.
+    const stalled =
+      chats !== null && processed.value.replaced.some((item) => item.leaf === identity.deviceId && item.account === identity.account);
     if (chats !== null) {
       const taken = await chats.changed(event.groupId, processed.value.sender, state, next, processed.value.replaced);
       if (!taken.ok) return taken;
@@ -1136,18 +1138,28 @@ function changed(entry: GroupEntry | null, result: Action): Outcome<Change> {
   return success({ entry, result });
 }
 
-/** The leaves that the proposals of a commit remove and add again. */
-function replacedOf(proposals: readonly object[]): string[] {
-  const added = new Set<string>();
-  const removed = new Set<string>();
+/**
+ * The leaves that the proposals of a commit remove and add again.
+ *
+ * A leaf is replaced when a proposal adds it and a proposal removes it with the same account: a device identifier alone names no device, because
+ * its owner chooses it. A proposal that names no account is neither an addition nor a removal of a leaf of an account.
+ */
+function replacedOf(proposals: readonly object[]): ReplacedLeaf[] {
+  const added = new Map<string, string>();
+  const removed = new Map<string, string>();
   for (const proposal of proposals) {
     const leaf = own(proposal, "leaf");
-    if (typeof leaf !== "string") continue;
+    const account = own(proposal, "account");
+    if (typeof leaf !== "string" || typeof account !== "string") continue;
     const kind = own(proposal, "kind");
-    if (kind === "add") added.add(leaf);
-    else if (kind === "remove") removed.add(leaf);
+    if (kind === "add") added.set(leaf, account);
+    else if (kind === "remove") removed.set(leaf, account);
   }
-  return [...added].filter((leaf) => removed.has(leaf));
+  const replaced: ReplacedLeaf[] = [];
+  for (const [leaf, account] of added) {
+    if (removed.get(leaf) === account) replaced.push({ leaf, account });
+  }
+  return replaced;
 }
 
 /** The number of messages that the sequence numbers skipped before a message. */

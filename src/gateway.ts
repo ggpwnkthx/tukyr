@@ -102,7 +102,9 @@
  *    `chat_leave` frame sends the pending changes of the groups as well: the
  *    leaves of the account that left are removals of its chat. An accepted
  *    `commit_invalid` frame sends them too: the leaf of a member of a chat
- *    that reports a commit is a removal of its chat.
+ *    that reports a commit is a removal of its chat. After the receipt of a
+ *    member the gateway forgets the report that the member sent before it
+ *    confirmed a welcome of its chat.
  *
  * The frames of one session are handled one after the other, in the order in
  * which they arrived.
@@ -122,6 +124,7 @@
  * | Kind | Period |
  * | --- | --- |
  * | the delivery of the pending events of the open sessions, which sends an event again when its receipt is late | 5 seconds |
+ * | the leaves of the chats whose remembered report is due to be named again | 60 seconds |
  * | the alerts of the late receipts, which wait for the push service | 5 seconds |
  * | the removal of the pending events whose message expired | 60 seconds |
  * | the removal of the records of the alerts whose message is gone | 60 seconds |
@@ -501,6 +504,7 @@ export async function startGateway(
     pool: stores.pool,
     registry,
     chats: stores.chats,
+    clock,
   });
 
   const push = createPush(config, env, fetchFn, clock, lookup, stores, sync);
@@ -612,6 +616,13 @@ export async function startGateway(
       seconds: LATE_ALERTS_SECONDS,
       run: () =>
         requestLateAlerts(stores.records, stores.devices, adapters, revocations, clock, readGroup, alertLimits, stores.blocks),
+    },
+    {
+      name: "leaves_to_replace",
+      seconds: MAINTENANCE_SECONDS,
+      async run(): Promise<void> {
+        await sync.sendDue();
+      },
     },
     {
       name: "expired_events",
@@ -1012,7 +1023,7 @@ function createSessionFrames(
     grants: stores.grants,
     devices: stores.devices,
   }));
-  table.set("commit_invalid", commitInvalidHandler(stores.groups, { chats: stores.chats, devices: stores.devices, clock }));
+  table.set("commit_invalid", commitInvalidHandler(stores.groups, { chats: stores.chats, clock }));
   table.set("chat_roles", chatRolesHandler(stores.chats));
   table.set("chat_leave", chatLeaveHandler(stores.chats, stores.groups, stores.records, config.maxApplicationMessageChars));
   table.set("publish", publishFrameHandler(publishStores, publisher));
@@ -1134,6 +1145,9 @@ function createSessionHost(parts: SessionParts): SessionHost {
       return;
     }
 
+    // The record of an event goes when the last pending event of it is gone: the kind of the event of a receipt is read before the receipt
+    // is handled.
+    const welcomed = type === "receipt" ? sync.isWelcome(session, frame.value.fields) : null;
     // The fields of a frame are its own properties: a field with the name `__proto__` changes no prototype.
     const answer = await table.handle(session, { type, ...frame.value.fields });
     if (!answer.ok) {
@@ -1142,7 +1156,10 @@ function createSessionHost(parts: SessionParts): SessionHost {
     }
     session.send(answer.value);
     // A receipt can only let the session that sent it pass a barrier or free a place for an event.
-    if (type === "receipt") await deliver(session);
+    if (type === "receipt") {
+      await deliver(session);
+      if (welcomed !== null) await sync.afterReceipt(session, frame.value.fields, await welcomed);
+    }
     // A publish or a commit writes pending events for the members of its group, and for a removed member
     // for the group as it was before the commit.
     if (type === "publish" || type === "commit") await deliverTouched();
