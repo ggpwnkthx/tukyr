@@ -12,7 +12,11 @@
  * `checkCommit` writes nothing: a check that fails leaves the group and the
  * pool as they were. `acceptCommit` applies the proposals of a commit that
  * passed every check: it sets the state of each added key package to `used`
- * and writes the record of the group with the epoch plus one.
+ * and writes the record of the group with the epoch plus one. The handler of
+ * a `commit` frame that has the record store accepts a commit with a journal
+ * (`src/groups/journal.ts`) instead: the complete result of the commit is
+ * written before the first change and applied to its end, so that a stop of
+ * the process at any moment leaves no commit half applied.
  *
  * ## The `commit` frame
  *
@@ -122,7 +126,8 @@
  * holds no ratchet tree. The record of the group is written after the key
  * packages, and a key package that was set to `used` is set back to `taken`
  * when the record cannot be written: a commit is accepted as a whole or it
- * leaves the group and the pool as they were.
+ * leaves the group and the pool as they were. The handler of a `commit` frame
+ * that has no record store accepts a commit with this function.
  *
  * Every remove proposal is applied before every add proposal, in the order
  * of the protocol (section 12.4 of RFC 9420) and of the group engine of the
@@ -179,21 +184,32 @@
  * commit adds gets no pending event of the commit, and a welcome gets no
  * pending event of another member.
  *
- * The record of the group is written before the events, and the events are
- * numbered before their pending events are written, so that a pending event
- * never names an event that the log does not hold. A commit that was accepted
- * is accepted: when the log cannot number an event, or when the queue cannot
- * write a pending event, the handler answers `commit_result` with the new
- * epoch all the same, because the group is at its new epoch and the committer
- * must not read a rejection in that answer. The events that were numbered
- * stay, the pending events that were written stay, and a member whose pending
- * event could not be written is not sent that event. The handler writes the
- * failure to the log of the gateway with `logEvent`, as the event
+ * A handler without the record store writes the record of the group before
+ * the events, and numbers the events before their pending events are written,
+ * so that a pending event never names an event that the log does not hold. A
+ * commit that was accepted is accepted: when the log cannot number an event,
+ * the handler answers `commit_result` with the new epoch all the same,
+ * because the group is at its new epoch and the committer must not read a
+ * rejection in that answer. The events that were numbered stay. The handler
+ * writes the failure to the log of the gateway with `logEvent`, as the event
  * `group_event_not_queued`, so that the missing events are not silent.
  *
+ * A handler with the record store, which is the handler of the gateway,
+ * accepts a commit with a journal: the numbers of the events are reserved,
+ * the members that get a pending event are read, and one record holds the
+ * record of the group, the record of the chat, the key packages and the
+ * events with their numbers and their members. That record is written before
+ * the first change of the commit, and `applyCommitJournal` applies it. A
+ * commit whose journal cannot be written is refused as a commit whose record
+ * could not be written, and nothing of the commit was changed. A commit whose
+ * journal is written is accepted: a write of the application that fails leaves
+ * the journal, the handler writes `commit_journal_left` to the log of the
+ * gateway, and the next turn of the group applies the journal before its
+ * operation.
+ *
  * A handler without a log accepts a commit that no member receives, and a
- * handler without the record store numbers the events and writes no pending
- * event, so the wiring of the gateway binds the log and the record store.
+ * handler without the record store accepts it without a journal, so the
+ * wiring of the gateway binds the log and the record store.
  *
  * The commits of one group take the turn of the group (`withGroupLock` of
  * `src/groups/groups.ts`), so that the first valid commit of an epoch wins, a
@@ -234,17 +250,29 @@
  * the group is written.
  *
  * Every check runs before the first write, and a commit writes in the turn of
- * the group: the record of the chat, the record of the group, and the record
- * of the chat again.
+ * the group.
  *
- * The first record of the chat holds the accounts, the admins and the
- * accounts that left after the commit, and the new epoch with its committer
- * in `epochs` if an add proposal carries a welcome. An entry of the same
- * epoch is replaced, so that a commit whose record of the group was never
- * written cannot refuse the tree of its epoch to the commit that takes that
- * epoch. The first record keeps the leaves to replace and the reports as they
- * were, and an account that left the chat and whose leaf the commit removes
- * stays in `left`.
+ * A handler with the record store writes the record of the chat one time, in
+ * its journal: the accounts, the admins and the accounts that left after the
+ * commit, the new epoch with its committer in `epochs` if an add proposal
+ * carries a welcome, and the leaves to replace and the reports after the
+ * commit. The leaves that the commit removes are no leaves to replace, no
+ * report that one of them sent before the commit is remembered, and an
+ * account that left the chat goes out of `left`. The journal is written
+ * before the first change and applied to its end, so that a stop of the
+ * process leaves either the chat as it was before the commit or the commit
+ * complete, and a write that fails leaves a journal that the next turn of the
+ * group applies.
+ *
+ * A handler without the record store writes the record of the chat twice, as
+ * `acceptChatCommit` does. The first record of the chat holds the accounts,
+ * the admins and the accounts that left after the commit, and the new epoch
+ * with its committer in `epochs` if an add proposal carries a welcome. An
+ * entry of the same epoch is replaced, so that a commit whose record of the
+ * group was never written cannot refuse the tree of its epoch to the commit
+ * that takes that epoch. The first record keeps the leaves to replace and the
+ * reports as they were, and an account that left the chat and whose leaf the
+ * commit removes stays in `left`.
  *
  * If the record of the group is not written, the record of the chat is
  * written back as it was. A stop between the first record of the chat and the
@@ -264,7 +292,9 @@
  *
  * A stop after the record of the group and before its events are numbered
  * leaves the group at its new epoch while no member knows the commit: the
- * events are numbered after the record of the group, as in every group.
+ * events are numbered after the record of the group, as in every group. This
+ * is the stop of a handler without the record store; the handler of the
+ * gateway writes a journal.
  *
  * The record of the group of a chat holds the accounts of the chat that did
  * not leave it. The checks of the proposals and the acceptance run on the
@@ -276,11 +306,11 @@
  * A handler without the stores of the chats accepts no commit of a chat.
  */
 
-import type { ChatRecord, ChatStore } from "../chats/chats.ts";
+import { openChatStore, type ChatRecord, type ChatStore } from "../chats/chats.ts";
 import { checkChatCommit, isChatAdmin } from "../chats/members.ts";
 import { logEvent } from "../logger.ts";
 import type { GrantStore } from "../messaging/grants.ts";
-import { addPendingGroupEvent, pendingGroupEvent } from "../messaging/queue.ts";
+import { memberAccounts } from "../messaging/queue.ts";
 import { failure, success, type Failure, type Outcome, type Unknown } from "../result.ts";
 import type { FrameHandler } from "../session/frames.ts";
 import type { Session } from "../session/handshake.ts";
@@ -288,8 +318,15 @@ import type { DeviceStore } from "../store/devices.ts";
 import type { RecordStore } from "../store/records.ts";
 import type { EventLog, GroupEvent } from "./events.ts";
 import { isGroupMember, withGroupLock, type GroupRecord, type GroupStore } from "./groups.ts";
+import {
+  applyCommitJournal,
+  writeCommitJournal,
+  type CommitJournal,
+  type CommitJournalStores,
+  type JournalEvent,
+  type JournalReceiver,
+} from "./journal.ts";
 import type { KeyPackage, KeyPackagePool } from "./keypackages.ts";
-import { dropCopiesWhenLast } from "./messages.ts";
 
 export interface CommitProposal {
   kind: string;
@@ -506,12 +543,7 @@ export async function acceptCommit(
 ): Promise<Outcome<GroupRecord>> {
   if (record.broken) return brokenGroup();
 
-  let members = [...record.members];
   const marked: KeyPackage[] = [];
-  // The protocol applies the removals of a commit before its additions: a leaf that a commit removes and adds again is a member of the new epoch.
-  for (const proposal of proposals) {
-    if (proposal.kind === "remove") members = members.filter((member) => member !== proposal.leaf);
-  }
   for (const proposal of proposals) {
     if (proposal.kind !== "add") continue;
     const item = await serialized(markings, proposal.keyPackage ?? "", () => markUsed(pool, record, proposal, taker));
@@ -520,12 +552,9 @@ export async function acceptCommit(
       return item;
     }
     marked.push(item.value);
-    // A leaf enters the members one time: a commit that names a leaf that
-    // is a member already keeps the list of the members as it is.
-    if (!members.includes(proposal.leaf)) members.push(proposal.leaf);
   }
 
-  const next: GroupRecord = { ...record, epoch: record.epoch + 1, members };
+  const next = nextRecord(record, proposals);
   const saved = await groups.save(next);
   if (!saved.ok) {
     await restore(pool, marked);
@@ -542,8 +571,7 @@ export async function acceptCommit(
  * store of the queue. It reads the group of the `group_id` of the frame, and a
  * commit for a group that does not exist gives the failure of the store, which
  * the table turns into an `error` frame. It then checks the commit with
- * `checkCommit` and accepts it with `acceptCommit`, and the answer is a
- * `commit_result` frame:
+ * `checkCommit` and accepts it, and the answer is a `commit_result` frame:
  *
  * | Outcome | `commit_result` frame |
  * | --- | --- |
@@ -554,14 +582,12 @@ export async function acceptCommit(
  * A commit for a broken group is a check that failed: its answer carries the
  * code `conflict`.
  *
- * An accepted commit is appended to the log as a `commit` event, and each add
- * proposal that carries a welcome is appended as a `welcome` event after it.
- * When the handler has the record store, one pending event of the commit is
- * written for each member that the group had before the commit, and one
- * pending event of each welcome for the new member of its proposal only. The
- * answer of an accepted commit is the `commit_result` frame with the new epoch
- * whatever the log and the queue do after the acceptance: a commit that was
- * accepted is not answered as a rejected commit.
+ * With the record store, the handler accepts a commit with a journal
+ * (`acceptWithJournal`): the complete result of the commit is written before
+ * the first change, and applied to its end, so that a stop of the process at
+ * any moment leaves a commit that is finished by the next start of the
+ * gateway (`src/groups/journal.ts`). Without the record store it accepts the
+ * commit as `acceptCommit` and `acceptChatCommit` do.
  *
  * The commits of one group take the turn of the group: the second commit of
  * an epoch reads the record that the first one wrote.
@@ -580,34 +606,219 @@ export function commitHandler(
     return withGroupLock(groupId, async () => {
       const known = await groups.read(groupId);
       if (!known.ok) return known;
-
-      // The answer to an accepted commit and the events of the commit. The commit is accepted: the record of the group is at its new epoch, and the answer says so whatever becomes of its events.
-      const finish = async (accepted: GroupRecord, before: GroupRecord, proposals: CommitProposal[]): Promise<Outcome<object>> => {
-        const answer = { type: "commit_result", group_id: accepted.id, epoch: accepted.epoch };
-        if (log === undefined) return success(answer);
-
-        const payload = typeof fields.payload === "string" ? fields.payload : "";
-        const numbered = await numberEvents(log, accepted, session.member, payload, proposals);
-        if (records !== undefined) await queueEvents(records, before, numbered);
-        return success(answer);
-      };
-
-      if (known.value.kind === CHAT_KIND) {
-        const checkedChat = await checkChat(pool, chats, session, frame, known.value);
-        if (!checkedChat.ok) return refused(known.value, checkedChat);
-        const acceptedChat = await acceptChatCommit(groups, pool, chats, checkedChat.value, taker);
-        if (!acceptedChat.ok) return acceptedChat;
-        return finish(acceptedChat.value, checkedChat.value.before, checkedChat.value.proposals);
-      }
-
-      const checked = await checkCommit(groups, pool, session, frame);
-      if (!checked.ok) return refused(known.value, checked);
-
-      const accepted = await acceptCommit(groups, pool, known.value, checked.value, taker);
-      if (!accepted.ok) return accepted;
-      return finish(accepted.value, known.value, checked.value);
+      if (records === undefined) return acceptWithoutJournal(groups, pool, log, chats, session, frame, known.value, taker);
+      return acceptWithJournal({ groups, pool, records, log, chats }, session, frame, known.value, taker);
     });
   };
+}
+
+/** The stores that a handler without a record store writes. */
+interface DirectParts {
+  groups: GroupStore;
+  pool: KeyPackagePool;
+  log: EventLog | undefined;
+  chats: ChatCommitStores | undefined;
+}
+
+/**
+ * Accepts a commit that passed every check without a journal: the record of
+ * the group is written first, and the events are numbered after it.
+ *
+ * A handler without a log accepts a commit that no member receives, and a
+ * handler without the record store numbers the events and writes no pending
+ * event, so the wiring of the gateway binds the log and the record store.
+ */
+async function acceptWithoutJournal(
+  groups: GroupStore,
+  pool: KeyPackagePool,
+  log: EventLog | undefined,
+  chats: ChatCommitStores | undefined,
+  session: Session,
+  frame: object,
+  known: GroupRecord,
+  taker: CommitTaker,
+): Promise<Outcome<object>> {
+  const fields = isRecord(frame) ? frame : {};
+  // The answer to an accepted commit and the events of the commit. The commit is accepted: the record of the group is at its new epoch, and the answer says so whatever becomes of its events.
+  const finish = async (accepted: GroupRecord, before: GroupRecord, proposals: CommitProposal[]): Promise<Outcome<object>> => {
+    const answer = { type: "commit_result", group_id: accepted.id, epoch: accepted.epoch };
+    if (log === undefined) return success(answer);
+
+    const payload = typeof fields.payload === "string" ? fields.payload : "";
+    await numberEvents(log, accepted, session.member, payload, proposals);
+    return success(answer);
+  };
+
+  if (known.kind === CHAT_KIND) {
+    const checkedChat = await checkChat(pool, chats, session, frame, known);
+    if (!checkedChat.ok) return refused(known, checkedChat);
+    const acceptedChat = await acceptChatCommit(groups, pool, chats, checkedChat.value, taker);
+    if (!acceptedChat.ok) return acceptedChat;
+    return finish(acceptedChat.value, checkedChat.value.before, checkedChat.value.proposals);
+  }
+
+  const checked = await checkCommit(groups, pool, session, frame);
+  if (!checked.ok) return refused(known, checked);
+
+  const accepted = await acceptCommit(groups, pool, known, checked.value, taker);
+  if (!accepted.ok) return accepted;
+  return finish(accepted.value, known, checked.value);
+}
+
+/** The stores that a handler with a record store writes. */
+interface JournalParts {
+  groups: GroupStore;
+  pool: KeyPackagePool;
+  records: RecordStore;
+  log: EventLog | undefined;
+  chats: ChatCommitStores | undefined;
+}
+
+/**
+ * Accepts a commit that passed every check with a journal.
+ *
+ * The function writes nothing before the journal: it reserves the numbers of
+ * the events of the commit, reads the members that get a pending event of
+ * each event, and writes the journal with the record of the group, the record
+ * of the chat, the key packages and the events. A commit whose journal cannot
+ * be written is refused as a commit whose record could not be written: no
+ * record of the commit was changed, and the numbers that were reserved stay
+ * free.
+ *
+ * A commit whose journal is written is accepted: `applyCommitJournal` applies
+ * it, and a write of the application that fails leaves the journal, which the
+ * next turn of the group applies before its operation. The answer is the
+ * `commit_result` frame with the new epoch in both cases.
+ *
+ * The key packages are looked up again under the lock of their marking, which
+ * is held until the journal is applied, so that two commits of two groups
+ * cannot both use a key package that the committer has taken.
+ */
+async function acceptWithJournal(
+  parts: JournalParts,
+  session: Session,
+  frame: object,
+  known: GroupRecord,
+  taker: CommitTaker,
+): Promise<Outcome<object>> {
+  const fields = isRecord(frame) ? frame : {};
+  let before: GroupRecord;
+  let record: GroupRecord;
+  let chat: ChatRecord | null = null;
+  let proposals: CommitProposal[];
+  if (known.kind === CHAT_KIND) {
+    const checked = await checkChat(parts.pool, parts.chats, session, frame, known);
+    if (!checked.ok) return refused(known, checked);
+    before = checked.value.before;
+    record = checked.value.record;
+    chat = checked.value.settled;
+    proposals = checked.value.proposals;
+  } else {
+    const checked = await checkCommit(parts.groups, parts.pool, session, frame);
+    if (!checked.ok) return refused(known, checked);
+    before = known;
+    record = known;
+    proposals = checked.value;
+  }
+
+  const keyPackages = [...new Set(proposals.filter((proposal) => proposal.kind === "add").map((proposal) => proposal.keyPackage ?? ""))].sort();
+  return withMarkings(keyPackages, async (): Promise<Outcome<object>> => {
+    const marked: KeyPackage[] = [];
+    for (const proposal of proposals) {
+      if (proposal.kind !== "add") continue;
+      const item = await findTaken(parts.pool, record, proposal, taker);
+      if (!item.ok) return item;
+      marked.push(item.value);
+    }
+
+    const next = nextRecord(record, proposals);
+    const payload = typeof fields.payload === "string" ? fields.payload : "";
+    const events = await journalEvents(parts, before, next, session.member, payload, proposals);
+    if (!events.ok) return events;
+
+    // The record of the chat of the journal is read only for a chat, which the check read with the store of the chats.
+    const stores: CommitJournalStores = {
+      records: parts.records,
+      groups: parts.groups,
+      pool: parts.pool,
+      chats: parts.chats === undefined ? openChatStore(parts.records) : parts.chats.chats,
+    };
+    const journal: CommitJournal = { group: next, chat, keyPackages: marked, events: events.value };
+    const written = await writeCommitJournal(stores, journal);
+    if (!written.ok) return written;
+    await applyCommitJournal(stores, journal);
+    return success({ type: "commit_result", group_id: next.id, epoch: next.epoch });
+  });
+}
+
+/**
+ * Numbers the events of an accepted commit and reads the members that get a
+ * pending event of each: the commit first, then one welcome for each add
+ * proposal that carries one, in the order of the proposals.
+ *
+ * The numbers are reserved before the journal is written, and the events
+ * themselves are written by the application of the journal. A log that cannot
+ * reserve the numbers gives the failure of the store, and the commit is
+ * refused: nothing of the commit was written.
+ *
+ * The members of the commit are the members that the group had before it,
+ * and the member of a welcome is the new member of its proposal. The account
+ * of each of them is read one time for the whole commit.
+ */
+async function journalEvents(
+  parts: JournalParts,
+  before: GroupRecord,
+  next: GroupRecord,
+  sender: string,
+  payload: string,
+  proposals: CommitProposal[],
+): Promise<Outcome<JournalEvent[]>> {
+  const log = parts.log;
+  if (log === undefined) return success([]);
+
+  const drafts: { kind: "commit" | "welcome"; payload: string; member: string | null }[] = [{ kind: "commit", payload, member: null }];
+  for (const proposal of proposals) {
+    if (proposal.kind === "add" && proposal.welcome !== undefined) {
+      drafts.push({ kind: "welcome", payload: proposal.welcome, member: proposal.leaf });
+    }
+  }
+  const first = await log.reserve(next.id, drafts.length);
+  if (!first.ok) return first;
+
+  const leaves = drafts.flatMap((draft) => (draft.member === null ? [] : [draft.member]));
+  const accounts = await memberAccounts(parts.records, before, [...new Set([...before.members, ...leaves])]);
+  if (!accounts.ok) return accounts;
+
+  const events: JournalEvent[] = [];
+  for (const [index, draft] of drafts.entries()) {
+    const event: GroupEvent = { groupId: next.id, number: first.value + index, kind: draft.kind, epoch: next.epoch, sender, payload: draft.payload };
+    const receivers: JournalReceiver[] = [];
+    for (const [member, account] of accounts.value) {
+      if (draft.member === null ? before.members.includes(member) : draft.member === member) receivers.push({ account, member });
+    }
+    events.push({ event, receivers });
+  }
+  return success(events);
+}
+
+/**
+ * The record of a group as a commit that passed every check leaves it: the
+ * epoch plus one, and the members after the proposals.
+ *
+ * Every remove proposal is applied before every add proposal, as the protocol
+ * applies them: a leaf that a commit removes and adds again is a member of
+ * the new epoch. A leaf enters the members one time: a commit that names a
+ * leaf that is a member already keeps the list of the members as it is.
+ */
+function nextRecord(record: GroupRecord, proposals: CommitProposal[]): GroupRecord {
+  let members = [...record.members];
+  for (const proposal of proposals) {
+    if (proposal.kind === "remove") members = members.filter((member) => member !== proposal.leaf);
+  }
+  for (const proposal of proposals) {
+    if (proposal.kind === "add" && !members.includes(proposal.leaf)) members.push(proposal.leaf);
+  }
+  return { ...record, epoch: record.epoch + 1, members };
 }
 
 /**
@@ -887,7 +1098,7 @@ async function numberEvents(
   const numbered: NumberedEvents = { commit: null, welcomes: [] };
   const commit = await log.append(record.id, "commit", record.epoch, sender, payload);
   if (!commit.ok) {
-    report("log", record.id, null, "commit", commit);
+    report(record.id, "commit", commit);
     return numbered;
   }
   numbered.commit = commit.value;
@@ -896,7 +1107,7 @@ async function numberEvents(
     if (proposal.kind !== "add" || proposal.welcome === undefined) continue;
     const welcome = await log.append(record.id, "welcome", record.epoch, sender, proposal.welcome);
     if (!welcome.ok) {
-      report("log", record.id, null, "welcome", welcome);
+      report(record.id, "welcome", welcome);
       break;
     }
     numbered.welcomes.push({ member: proposal.leaf, event: welcome.value });
@@ -905,48 +1116,14 @@ async function numberEvents(
 }
 
 /**
- * Writes the pending events of the events of an accepted commit: one event of
- * the commit for each member that `before` holds, the record of the group as it
- * was before the commit, and one event of each welcome for its new member.
- *
- * A queue that cannot write a pending event does not change the answer of the
- * handler: the commit is accepted, and the events that were written stay. The
- * failure is written to the log of the gateway.
- */
-async function queueEvents(records: RecordStore, before: GroupRecord, numbered: NumberedEvents): Promise<void> {
-  if (numbered.commit !== null) await queueEvent(records, before, numbered.commit);
-  for (const welcome of numbered.welcomes) await queueEvent(records, before, welcome.event, welcome.member);
-}
-
-/**
- * Writes the pending events of one event of an accepted commit, for each member
- * of `before` or for one `member` only.
- *
- * An event that no member waits for leaves the data directory at once, as a
- * message that gets no pending event does.
- */
-async function queueEvent(records: RecordStore, before: GroupRecord, event: GroupEvent, member?: string): Promise<void> {
-  const kind = event.kind === "welcome" ? "welcome" : "commit";
-  const added = await addPendingGroupEvent(records, before, { groupId: event.groupId, number: event.number, kind }, member);
-  if (!added.ok) {
-    report("queue", event.groupId, event.number, kind, added);
-    return;
-  }
-  if (added.value !== 0) return;
-  const dropped = await dropCopiesWhenLast(records, pendingGroupEvent("", "", event.groupId, event.number, kind));
-  if (!dropped.ok) report("drop", event.groupId, event.number, kind, dropped);
-}
-
-/**
- * Writes the failure of the log or of the queue after an accepted commit to
+ * Writes the failure of the log to number an event of an accepted commit to
  * the log of the gateway.
  *
- * The line holds the step that failed, the group, the number of the event when
- * it has one, the kind of the event and the reason of the failure. It holds no
- * text of a commit and no text of a welcome.
+ * The line holds the group, the kind of the event and the reason of the
+ * failure. It holds no text of a commit and no text of a welcome.
  */
-function report(step: string, groupId: string, number: number | null, kind: string, outcome: Failure | Unknown): void {
-  logEvent("error", "group_event_not_queued", { step, groupId, number, kind, reason: reasonOf(outcome) });
+function report(groupId: string, kind: string, outcome: Failure | Unknown): void {
+  logEvent("error", "group_event_not_queued", { step: "log", groupId, number: null, kind, reason: reasonOf(outcome) });
 }
 
 /** The reason of an outcome that is not a success. */
@@ -975,6 +1152,20 @@ function serialized<T>(locks: Map<string, Promise<void>>, key: string, run: () =
   return result;
 }
 
+/**
+ * Runs an operation that marks the key packages of the given identifiers, one
+ * marking of a key package at a time.
+ *
+ * The identifiers are taken in their order, so that two operations that mark
+ * several key packages cannot wait for each other. An operation holds the
+ * entry of each of its key packages until it is done.
+ */
+function withMarkings<T>(ids: string[], run: () => Promise<Outcome<T>>): Promise<Outcome<T>> {
+  const [first, ...rest] = ids;
+  if (first === undefined) return run();
+  return serialized(markings, first, () => withMarkings(rest, run)).then((inner) => inner);
+}
+
 /** The value of an operation that is done, whatever its result. */
 function settled(): undefined {
   return undefined;
@@ -994,6 +1185,18 @@ function settled(): undefined {
  * when no member of the group has taken a key package of that identifier.
  */
 async function markUsed(pool: KeyPackagePool, record: GroupRecord, proposal: CommitProposal, taker?: CommitTaker): Promise<Outcome<KeyPackage>> {
+  const found = await findTaken(pool, record, proposal, taker);
+  if (!found.ok) return found;
+  const marked = await pool.setState({ ...found.value, state: "used" });
+  if (!marked.ok) return marked;
+  return success(found.value);
+}
+
+/**
+ * Finds the key package of an add proposal in the taken lists of the members
+ * of the group, as `markUsed` finds it, and writes nothing.
+ */
+async function findTaken(pool: KeyPackagePool, record: GroupRecord, proposal: CommitProposal, taker?: CommitTaker): Promise<Outcome<KeyPackage>> {
   const id = proposal.keyPackage;
   if (id === null) return notTaken();
   const lists: [string, string][] = [];
@@ -1008,10 +1211,7 @@ async function markUsed(pool: KeyPackagePool, record: GroupRecord, proposal: Com
     const listed = await pool.taken(account, member);
     if (!listed.ok) return listed;
     const item = listed.value.find((entry) => entry.id === id);
-    if (item === undefined) continue;
-    const marked = await pool.setState({ ...item, state: "used" });
-    if (!marked.ok) return marked;
-    return success(item);
+    if (item !== undefined) return success(item);
   }
   return notTaken();
 }

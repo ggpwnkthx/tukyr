@@ -46,7 +46,7 @@ import { fromBase64Url, toBase64Url } from "../../src/client/keys.ts";
 import { openGroupEngine, type GroupCrypto, type GroupEngine, type GroupState } from "../../src/client/mls.ts";
 import { openOutbox, type Outbox } from "../../src/client/outbox.ts";
 import { openSealedStore, type ClientStore, type SealedStore } from "../../src/client/store.ts";
-import { ensureDevice, openConnectionTokens, type ConnectionTokens, type TokenSource } from "../../src/client/token.ts";
+import { closeConnectionTokens, ensureDevice, openConnectionTokens, type ConnectionTokens, type TokenSource } from "../../src/client/token.ts";
 import type { Clock } from "../../src/clock.ts";
 import { loadConfig } from "../../src/config.ts";
 import { startGateway, type GatewayHandle } from "../../src/gateway.ts";
@@ -214,7 +214,19 @@ export interface Harness {
   publish(client: Client, id: string, mls?: string): Promise<void>;
   /** A content of the kind `text` with a new identifier. */
   text(text: string): Content;
+  /**
+   * Stops the gateway and starts a new one over the same data directory, as a
+   * restart of the process. `between` runs while no gateway listens, and the
+   * clients open their sessions again with `start` after it.
+   */
+  restart(between?: () => Promise<void>): Promise<void>;
   stop(): Promise<void>;
+}
+
+/** What a test adds to the gateway of a harness. */
+export interface HarnessOptions {
+  /** A function that each frame of a session passes before the gateway handles it: the `frameGate` of `GatewayOptions`. */
+  frameGate?: (type: string) => Promise<void>;
 }
 
 /** The value of a result that succeeded. */
@@ -602,7 +614,7 @@ export function isMessageKey(key: string): boolean {
 }
 
 /** Starts a gateway and the clients of a test. */
-export async function startHarness(overrides: Record<string, string | undefined> = {}): Promise<Harness> {
+export async function startHarness(overrides: Record<string, string | undefined> = {}, options: HarnessOptions = {}): Promise<Harness> {
   let time = NOW;
   const clock: ManualClock = {
     now: () => time,
@@ -637,14 +649,16 @@ export async function startHarness(overrides: Record<string, string | undefined>
     Promise.resolve(
       host === "push.test" ? success(["203.0.113.5"]) : failure("not_found", "The host of the endpoint cannot be resolved."),
     );
-  const started = await startGateway(environment.env, {
+  const gatewayOptions = {
     clock,
     fetch: testFetch,
     webAppDir: webApp.dir,
     publicOrigin: ORIGIN,
     lookup,
     secondMilliseconds: 20,
-  });
+    ...options,
+  };
+  const started = await startGateway(environment.env, gatewayOptions);
   if (!started.ok) {
     logged.mockRestore();
     await issuer.close();
@@ -653,8 +667,8 @@ export async function startHarness(overrides: Record<string, string | undefined>
     webApp.cleanup();
     throw new Error("The gateway of the test does not start.");
   }
-  const gateway: GatewayHandle = started.value;
-  const base = `http://127.0.0.1:${gateway.port}`;
+  let gateway: GatewayHandle = started.value;
+  let base = `http://127.0.0.1:${gateway.port}`;
   const startedClients: Client[] = [];
 
   // The library sends its requests to the public origin, and this function sends them to the loopback address.
@@ -775,7 +789,7 @@ export async function startHarness(overrides: Record<string, string | undefined>
         const book = openContactBook(store);
         const engine = openGroupEngine(identity, book, store);
         const groups = openGroupBook(store);
-        const real = openConnection(tokens, identity, clock, () => {
+        const real = openConnection(client.tokens, identity, clock, () => {
           return new WebSocket(`ws://127.0.0.1:${gateway.port}/v1/connect`, { headers: { origin: ALLOWED_ORIGIN } });
         });
         const connection = wrapConnection(real);
@@ -800,7 +814,7 @@ export async function startHarness(overrides: Record<string, string | undefined>
           // A run without an inbox takes no frame of the type `event` from the session.
           connection.onFrame("event", () => Promise.resolve());
         }
-        const outbox = openOutbox(connection, tokens, identity, engine, groups, book, store, clock);
+        const outbox = openOutbox(connection, client.tokens, identity, engine, groups, book, store, clock);
         outbox.onAccepted((messageId, at) => {
           accepted.push({ messageId, at });
         });
@@ -833,9 +847,14 @@ export async function startHarness(overrides: Record<string, string | undefined>
 
   const harness: Harness = {
     clock,
-    gateway,
+    // The gateway and its address follow the run, which a restart replaces.
+    get gateway(): GatewayHandle {
+      return gateway;
+    },
     dir: environment.dir,
-    base,
+    get base(): string {
+      return base;
+    },
     logs: () => logged.mock.calls.map((args: unknown[]) => args.map(String).join(" ")),
     requests: (method: string, path: string) => seen.filter((request) => request.method === method && request.path === path).length,
     client,
@@ -922,6 +941,20 @@ export async function startHarness(overrides: Record<string, string | undefined>
     text(text: string): Content {
       contents += 1;
       return { version: 1, kind: "text", id: `m${contents}`, timer: null, sentAt: clock.now(), body: { text } };
+    },
+
+    async restart(between?: () => Promise<void>): Promise<void> {
+      await gateway.stop();
+      if (between !== undefined) await between();
+      const again = await startGateway(environment.env, gatewayOptions);
+      if (!again.ok) throw new Error("The gateway of the test does not start again.");
+      gateway = again.value;
+      base = `http://127.0.0.1:${gateway.port}`;
+      // The connection tokens of the clients were minted by the gateway that stopped, whose key is gone with it: each client takes new ones.
+      for (const client of startedClients) {
+        closeConnectionTokens(client.tokens);
+        client.tokens = openConnectionTokens(client.source, client.identity, clock);
+      }
     },
 
     async stop(): Promise<void> {
