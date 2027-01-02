@@ -17,14 +17,16 @@
  *
  * | Committer | The rule gives `true` |
  * | --- | --- |
- * | an admin of `state` | for each change |
+ * | an admin of `state` that is not in `left` | for each change |
  * | any other account | if the commit removes only accounts of `left` or the account of the committer |
  * | any other account | if each account that loses a leaf gets a leaf again, and no account of `left` loses or gets one |
  *
  * `left` holds the accounts that left the chat and whose leaves are still in
- * the group. A member may remove such a leaf, because the account is gone
- * already, and it may remove its own account. It may not add an account and
- * it may not remove an account that stayed. A member may replace leaves,
+ * the group. An account of `left` is no admin, whatever `state` names: its
+ * commit is the commit of a member. A member may remove such a leaf, because
+ * the account is gone already, and it may remove its own account. It may not
+ * add an account and it may not remove an account that stayed. A member may
+ * replace leaves,
  * because a device that cannot follow a commit is replaced by a device of its
  * own account: no account joins the chat or goes by that. A commit of a
  * member that adds no account, removes no account and replaces no leaf
@@ -38,13 +40,13 @@
  *
  * ## The chat state
  *
- * `applyChatState(state, sender, next)` decides whether a chat state that
- * `sender` sent replaces the state that the client holds.
+ * `applyChatState(state, sender, next, left)` decides whether a chat state
+ * that `sender` sent replaces the state that the client holds.
  *
  * | `state` | The state is accepted |
  * | --- | --- |
  * | `null` | the first state of the chat, which the account that added the person sends |
- * | a state | if `sender` is an admin of that state |
+ * | a state | if `sender` is an admin of that state and is not in `left` |
  *
  * With `state === null` the function has no state to compare, so it cannot
  * tell who added the person: it accepts the first state from the given
@@ -57,11 +59,18 @@
  * them: an `admins` value that is no list of accounts is a state without an
  * admin. It does not check the group identifier.
  *
+ * The accounts of `left` are no admins of the state that the function gives,
+ * whatever `next` names: a state that still names an account that left does
+ * not give it the right of an admin. An account that is added again is an
+ * admin only when a later state of an admin names it. A state whose admins
+ * are all accounts of `left` is kept without an admin: the members of such a
+ * chat still read and send, and nobody is an admin of it.
+ *
  * ## The failures
  *
  * | Reason | Meaning |
  * | --- | --- |
- * | `forbidden` | `state` is not `null` and `sender` is no admin of it. |
+ * | `forbidden` | `state` is not `null` and `sender` is no admin of it or is in `left`. |
  * | `chat_state` | `next` has no admin, no name or an unknown post policy. |
  *
  * The module imports the result type of the gateway and the type of the
@@ -86,16 +95,16 @@ export interface ChatState {
 }
 
 /**
- * The rule of the commits of a chat: an admin changes each account, and any
- * other account only removes the leaves of the accounts that left and the
- * leaves of its own account, or replaces leaves with leaves of the same
- * accounts.
+ * The rule of the commits of a chat: an admin that did not leave the chat
+ * changes each account, and any other account only removes the leaves of the
+ * accounts that left and the leaves of its own account, or replaces leaves
+ * with leaves of the same accounts.
  */
 export function chatCommitRule(state: ChatState, left: string[]): CommitRule {
   const admins = new Set(state.admins);
   const gone = new Set(left);
   return (change) => {
-    if (admins.has(change.committer)) return true;
+    if (admins.has(change.committer) && !gone.has(change.committer)) return true;
     // The accounts of the leaves that the commit replaces lose a leaf and get one.
     const replaced = change.replaced.map((item) => item.account);
     const from = [...change.removed, ...replaced];
@@ -121,13 +130,15 @@ function sameAccounts(first: string[], second: string[]): boolean {
 
 /**
  * Applies a chat state that `sender` sent: the first state of a chat, or a
- * state of an admin of the present state. The present state stays as it is
- * when the answer is a failure.
+ * state of an admin of the present state that did not leave the chat. The
+ * accounts of `left` are no admins of the state that the function gives, which
+ * may hold no admin at all then. The present state stays as it is when the
+ * answer is a failure.
  */
-export function applyChatState(state: ChatState | null, sender: string, next: ChatState): Outcome<ChatState> {
-  if (state !== null && !state.admins.includes(sender)) return failure("forbidden", "Only an admin changes the state of a chat.");
+export function applyChatState(state: ChatState | null, sender: string, next: ChatState, left: string[]): Outcome<ChatState> {
+  if (state !== null && (!state.admins.includes(sender) || left.includes(sender))) return failure("forbidden", "Only an admin changes the state of a chat.");
   if (!isValidState(next)) return failure("chat_state", "The state of the chat is not valid.");
-  return success(next);
+  return success({ ...next, admins: next.admins.filter((admin) => !left.includes(admin)) });
 }
 
 /** Whether a state has a name, a known post policy and at least one admin that is an account. */
