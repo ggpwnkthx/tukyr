@@ -132,12 +132,19 @@
  * turn of the request and before the alert is sent. A blocked message gets no
  * record of a request, and its event waits for the device as before.
  *
- * The account of the sender is the account of the member that the record of
- * the message names, which `accountOfMember` of `src/messaging/queue.ts`
- * finds as it finds the account of a pending event. A member whose account
- * cannot be found names no account: the alert of such a message is sent as
- * before. A store that cannot tell whether the sender is blocked sends no
- * push notification for the message.
+ * The account of the sender is the account that the record of the message
+ * keeps. A record that was written before the account was kept has none: the
+ * account is then the account of the member that the record names, which
+ * `accountOfMember` of `src/messaging/queue.ts` finds as it finds the account
+ * of a pending event.
+ *
+ * A sender whose account is not known, because the record of the message does
+ * not keep it and the member is no member of the group any more, gets no push
+ * notification at a device whose account blocked any sender. A device whose
+ * account blocked no sender gets the alert of such a message as before. A
+ * store that cannot tell whether the sender is blocked, or whether the account
+ * of the device blocked any sender, sends no push notification for the
+ * message.
  *
  * The block changes nothing else: the request functions read no other record
  * and give no other answer because of a block.
@@ -286,6 +293,8 @@ interface StoredMessage {
   expiresAt: number;
   /** The member that sent the message. */
   sender: string;
+  /** The account of the sender, and `null` for a record that was written before the account was kept. */
+  senderAccount: string | null;
 }
 
 /** What one call of `requestLateAlerts` reads once for each group and for each account. */
@@ -825,8 +834,14 @@ async function lateAlert(call: LateCall, id: string): Promise<Outcome<boolean>> 
  * An account that blocked the account of the sender of the message gets no
  * push notification for it (MSG-50): the `blocks` store is asked in the turn
  * of the request, after the record of the message was read, and a blocked
- * message leaves no record of a request. A store that gives no success sends
- * no push notification for the message and gives its failure.
+ * message leaves no record of a request. The account of the sender is the
+ * account that the record of the message keeps, so that the block holds when
+ * the sender is no member of the group any more. A record that does not keep
+ * it is a record of a message that was written before the account was kept:
+ * the account is found in the records of the group, and when it is not found
+ * the device gets no push notification if its account blocked any sender. A
+ * store that gives no success sends no push notification for the message and
+ * gives its failure.
  */
 async function requestAlert(
   records: RecordStore,
@@ -855,12 +870,24 @@ async function requestAlert(
     if (stored.value === null || stored.value.expiresAt < requestedAt) return success(false);
 
     if (blocks !== undefined) {
-      const sender = await accountOfMember(records, group, stored.value.sender);
-      if (!sender.ok) return sender;
-      if (sender.value !== null) {
-        const blocked = await blocks.has(device.account, sender.value);
+      // The account of the sender is the account that the record of the message keeps. A record without it is a record
+      // of a message that was written before the account was kept, and the account of its sender is found in the
+      // records of the group: a sender that is no member of the group any more has no account that is known.
+      let sender = stored.value.senderAccount;
+      if (sender === null) {
+        const found = await accountOfMember(records, group, stored.value.sender);
+        if (!found.ok) return found;
+        sender = found.value;
+      }
+      if (sender !== null) {
+        const blocked = await blocks.has(device.account, sender);
         if (!blocked.ok) return blocked;
         if (blocked.value) return success(false);
+      } else {
+        // The account of the sender is not known: a device whose account blocked any sender gets no push notification for the message.
+        const blockedAny = await blocks.hasAny(device.account);
+        if (!blockedAny.ok) return blockedAny;
+        if (blockedAny.value) return success(false);
       }
     }
 
@@ -1158,12 +1185,13 @@ function parseStoredMessage(value: string): StoredMessage | null {
     return null;
   }
   if (!isRecord(parsed)) return null;
-  const { displayText, expiresAt, sender } = parsed;
+  const { displayText, expiresAt, sender, senderAccount } = parsed;
   if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return null;
   if (typeof sender !== "string" || sender === "") return null;
   if (displayText !== undefined && displayText !== null && typeof displayText !== "string") return null;
+  if (senderAccount !== undefined && (typeof senderAccount !== "string" || !isName(senderAccount))) return null;
   // A record without the key, which is a record of a message of today or of a message whose sender gave no display text.
-  return { displayText: typeof displayText === "string" ? displayText : null, expiresAt, sender };
+  return { displayText: typeof displayText === "string" ? displayText : null, expiresAt, sender, senderAccount: typeof senderAccount === "string" ? senderAccount : null };
 }
 
 /** A name that is a whole segment of the identifier of a record. */

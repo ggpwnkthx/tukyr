@@ -429,12 +429,14 @@ test("MSG-5 MSG-6 MSG-25 MSG-26: the answer carries the identifier and the seque
     "message",
     "recipient",
     "sender",
+    "senderAccount",
     "sequence",
     "topic",
   ]);
   expect(record).toEqual({
     id: messageId,
     sender: "d1",
+    senderAccount: "a1",
     recipient: "a1",
     channel: "device",
     groupId: DEVICE_GROUP,

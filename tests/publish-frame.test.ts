@@ -306,6 +306,7 @@ test("MSG-42: the published frame carries its three keys", async () => {
   expect(await messageOf(G1, messageId)).toEqual({
     id: messageId,
     sender: "d1",
+    senderAccount: "a1",
     recipient: "a1",
     channel: "device",
     groupId: G1,

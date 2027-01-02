@@ -30,6 +30,8 @@ export interface BlockStore {
   set(account: string, sender: string): Promise<Outcome<void>>;
   remove(account: string, sender: string): Promise<Outcome<void>>;
   has(account: string, sender: string): Promise<Outcome<boolean>>;
+  /** Tells whether the account blocked any sender. */
+  hasAny(account: string): Promise<Outcome<boolean>>;
 }
 
 /** The kind of the record of a block in the record store. */
@@ -84,7 +86,10 @@ function invalidNames(): Failure {
  * A block is written before `set` answers, so a restart of the gateway keeps
  * it. `has` tells whether the account blocked the sender, `remove` succeeds if
  * the account did not block the sender, and a record that is not the record of
- * the block of that pair gives the failure `corrupt`.
+ * the block of that pair gives the failure `corrupt`. `hasAny` tells whether
+ * the account blocked any sender: it reads the records of the blocks of the
+ * account, and a record that is not the record of a block of that account
+ * gives the failure `corrupt`.
  */
 export function openBlockStore(records: RecordStore): BlockStore {
   return {
@@ -110,6 +115,29 @@ export function openBlockStore(records: RecordStore): BlockStore {
         return failure("corrupt", "A block record of the data directory is not a block record.");
       }
       return success(true);
+    },
+
+    async hasAny(account: string): Promise<Outcome<boolean>> {
+      if (account === "") return invalidNames();
+      const listed = await records.list(RECORD_KIND);
+      if (!listed.ok) return listed;
+      // The identifier of a block is the account and the sender, each written with `encodeURIComponent`: the encoded account holds no `/`, so the prefix names the blocks of that account and no record of another account.
+      const prefix = `${encodeURIComponent(account)}/`;
+      for (const id of listed.value) {
+        if (!id.startsWith(prefix)) continue;
+        const read = await records.read(RECORD_KIND, id);
+        if (!read.ok) {
+          // A block that went between the list and the read is no block.
+          if (read.kind === "failure" && read.reason === "not_found") continue;
+          return read;
+        }
+        const block = parseBlock(read.value);
+        if (block === null || block.account !== account) {
+          return failure("corrupt", "A block record of the data directory is not a block record.");
+        }
+        return success(true);
+      }
+      return success(false);
     },
   };
 }

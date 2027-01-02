@@ -230,18 +230,41 @@
  * accepts such a commit only while the leaf is a leaf to replace, so that the
  * admins of a chat replace a leaf one time, whatever the number of the admins
  * that read the same `group_sync` frame. A commit that removes a leaf takes
- * it out of the leaves to replace.
+ * it out of the leaves to replace, and it does so only after the record of
+ * the group is written.
  *
- * Every check runs before the first write. The record of the chat is written
- * before the record of the group, in the turn of the group, with the leaf of
- * the session as the leaf that made the last commit, without the leaves that
- * the commit removes and with the new
- * epoch and its committer in `epochs` if an add proposal carries a welcome. If
- * the record of the group is not written, the record of the chat is written
- * back as it was, and a stop between the two writes leaves the record of the
- * chat with the accounts of a commit whose group is still at its epoch: the
- * committer can send the commit again, and the record of the group is then
- * written with the accounts of the chat.
+ * Every check runs before the first write, and a commit writes in the turn of
+ * the group: the record of the chat, the record of the group, and the record
+ * of the chat again.
+ *
+ * The first record of the chat holds the accounts, the admins and the
+ * accounts that left after the commit, and the new epoch with its committer
+ * in `epochs` if an add proposal carries a welcome. An entry of the same
+ * epoch is replaced, so that a commit whose record of the group was never
+ * written cannot refuse the tree of its epoch to the commit that takes that
+ * epoch. The first record keeps the leaves to replace and the reports as they
+ * were, and an account that left the chat and whose leaf the commit removes
+ * stays in `left`.
+ *
+ * If the record of the group is not written, the record of the chat is
+ * written back as it was. A stop between the first record of the chat and the
+ * record of the group leaves the record of the chat with the accounts of a
+ * commit whose group is still at its epoch, and with every leaf to replace:
+ * the committer can send the commit again, and the record of the group is
+ * then written with the accounts of the chat. A key package that was set to
+ * `used` before the stop is in no taken list any more, and the committer
+ * takes another key package of the device.
+ *
+ * The second record of the chat is written after the record of the group: the
+ * leaves that the commit removes are no leaves to replace, no report that one
+ * of them sent before the commit is remembered, and an account that left the
+ * chat goes out of `left`. A failure of this write is written to the log and
+ * changes no answer: a leaf that stays a leaf to replace can cost one more
+ * replacement, and it stops no chat and removes no account.
+ *
+ * A stop after the record of the group and before its events are numbered
+ * leaves the group at its new epoch while no member knows the commit: the
+ * events are numbered after the record of the group, as in every group.
  *
  * The record of the group of a chat holds the accounts of the chat that did
  * not leave it. The checks of the proposals and the acceptance run on the
@@ -330,8 +353,10 @@ export interface ChatCommitStores {
 interface CheckedChatCommit {
   /** The record of the chat as it is before the commit. */
   chat: ChatRecord;
-  /** The record of the chat that the commit writes. */
+  /** The record of the chat that the commit writes before the record of the group. */
   next: ChatRecord;
+  /** The record of the chat that the commit writes after the record of the group. */
+  settled: ChatRecord;
   /** The record of the group that the commit is applied to: it holds the accounts of `next`. */
   record: GroupRecord;
   /** The record of the group whose members and accounts get the pending events of the commit. */
@@ -694,27 +719,46 @@ async function checkChat(
 
   const epoch = record.epoch + 1;
   const welcomed = checked.value.some((proposal) => proposal.kind === "add" && proposal.welcome !== undefined);
+  // An entry of the epoch of the commit is replaced: a commit whose record of the group was never written must not refuse the tree of its
+  // epoch to the commit that takes that epoch.
+  const epochs = welcomed ? [...next.value.epochs.filter((entry) => entry.epoch !== epoch), { epoch, committer: session.account }] : next.value.epochs;
+  // The first record of the chat keeps the leaves to replace and the reports as they were, because the record of the group is not written
+  // yet: a leaf that the commit replaces is a leaf to replace as long as the group holds the old epoch. An account that left the chat and
+  // whose leaf the commit removes stays in `left`, so that the committer can send its commit again.
+  const first: ChatRecord = {
+    ...next.value,
+    left: [...next.value.left, ...chat.left.filter((account) => !next.value.accounts.includes(account))],
+    replace: chat.replace,
+    reported: chat.reported,
+    epochs,
+  };
   // The leaves that the commit removes are no leaves to replace, and no report that one of them sent before the commit is remembered.
-  const stored: ChatRecord = {
+  const settled: ChatRecord = {
     ...next.value,
     replace: next.value.replace.filter((leaf) => !removedLeaves.includes(leaf)),
     reported: next.value.reported.map((entry) => (removedLeaves.includes(entry.leaf) ? { ...entry, again: false } : entry)),
-    epochs: welcomed ? [...next.value.epochs, { epoch, committer: session.account }] : next.value.epochs,
+    epochs,
   };
 
   // The pending events of the commit go to the members that the group had before the commit, and the pending event of a welcome to its new member: both are found among the accounts of the group before and after the commit.
   const accounts = [...record.accounts, ...added.filter((account) => !record.accounts.includes(account))];
-  return success({ chat, next: stored, record: wanted, before: { ...record, accounts }, proposals: checked.value });
+  return success({ chat, next: first, settled, record: wanted, before: { ...record, accounts }, proposals: checked.value });
 }
 
 /**
  * Applies a commit of a chat that passed every check: it writes the record of
- * the chat and then the record of the group, and gives the record of the
- * group at its new epoch.
+ * the chat, then the record of the group, then the record of the chat again,
+ * and gives the record of the group at its new epoch.
  *
- * The record of the chat is written before the record of the group. If the
- * record of the group is not written, the record of the chat is written back
- * as it was and the function gives the failure of the write of the group.
+ * The first record of the chat holds the accounts of the commit and keeps the
+ * leaves to replace. If the record of the group is not written, the record of
+ * the chat is written back as it was and the function gives the failure of
+ * the write of the group.
+ *
+ * The second record of the chat takes the leaves that the commit removes out
+ * of the leaves to replace. A failure of its write is written to the log and
+ * changes no answer, because the commit is accepted: the leaves stay leaves
+ * to replace, which can cost one more replacement and stops no chat.
  *
  * The caller holds the turn of the group.
  */
@@ -734,6 +778,8 @@ async function acceptChatCommit(
     if (!restored.ok) logEvent("error", "chat_record_not_restored", { groupId: checked.record.id, reason: reasonOf(restored) });
     return accepted;
   }
+  const settled = await stores.chats.save(checked.settled);
+  if (!settled.ok) logEvent("error", "chat_record_not_settled", { groupId: checked.record.id, reason: reasonOf(settled) });
   return accepted;
 }
 
