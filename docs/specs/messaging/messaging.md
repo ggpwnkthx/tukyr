@@ -34,7 +34,7 @@ This specification does not include:
 | --- | --- |
 | account | An account is the identity that owns devices and receives messages. |
 | application message | An application message is the encrypted message that a member sends in a group. |
-| channel | A channel is the kind of group that carries a message: `device`, `service` or `conversation`. |
+| channel | A channel is the kind of group that carries a message: `device`, `service`, `conversation` or `chat`. |
 | commit | A commit is the message that changes the members or the keys of a group. |
 | connection token | A connection token is the short-lived access token that a member presents to the gateway. |
 | device | A device is a client installation that is registered to an account. |
@@ -79,6 +79,7 @@ The display text is clear text of at most 128 characters, and it is not the cont
 A service sends a publish request with an HTTP `POST` request to the path `/v1/messages`.
 A member sends a message with a `publish` frame on its session.
 Both carry the recipient, the channel, the topic, the application message, the time to live, the display text and the idempotency key.
+The channel `chat` is valid only in a `publish` frame, which then names a group in place of a recipient.
 For an account, the member of a publish request over HTTP is a client device of the account of the connection token.
 The gateway finds the device whose key package has the signature key of the `cnf.jkt` claim of the token.
 A token whose `cnf.jkt` names no device of its account gets status 403.
@@ -102,6 +103,7 @@ The gateway creates no permission for a service by itself.
 Thus a reply to a service needs a rule or a grant, and a message from a service gives that service no new access.
 An account sets a grant with an HTTP `PUT` request to the path `/v1/accounts/{account}/grants/{sender}`.
 The request carries the connection token of the account or the key identifier of an operator credential in the `Authorization` header.
+An accepted invite sets a grant too, as Identity and invites tells.
 The account removes a grant with an HTTP `DELETE` request to the same path.
 The account reads its grants with an HTTP `GET` request to the path `/v1/accounts/{account}/grants`.
 Table 1 gives the states of a grant.

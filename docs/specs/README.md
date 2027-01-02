@@ -19,6 +19,9 @@ Read them in this sequence.
 | `groups/groups.md` | The key packages, the groups, the commits, the application messages and the order of the group events | The builder of the gateway and of a client |
 | `messaging/messaging.md` | The publish request, the channels, the grants, the queue, the receipts and the push fallback | The builder of the gateway and of a service |
 | `push/push.md` | The devices, the adapters, the push payload, the web push subscription and the retries | The builder of the gateway and of a client |
+| `identity/identity.md` | The identity keys, the device certificates, the invites, the contacts and the safety number | The builder of the gateway and of the client library |
+| `client/client-library.md` | The session, the messages, the message requests, the blocking and the timers of the client library | The builder of the client library and of an application |
+| `chats/group-chats.md` | The members, the roles, the messages and the ratchet tree of a chat | The builder of the gateway and of the client library |
 | `web-app/web-app.md` | The Home Screen, the sign-in, the permission, the subscription and the notification of the web app | The builder of the web app and the person who tests it on an iPhone |
 
 ## How to read a specification

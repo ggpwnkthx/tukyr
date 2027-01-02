@@ -26,7 +26,11 @@ Reason: a strict type check finds the faults that a test of a narrow path does n
 ## 3. The layout of the source tree
 
 The gateway is one process on the Bun runtime, and it has no second service.
-The directory `src` holds the gateway, the directory `tests` holds the tests and the fixtures, and the directory `scripts` holds the demonstration scripts.
+The directory `src` holds the gateway, and its directory `src/client` holds the client library.
+The client library runs in a browser, so it imports no module of Bun or of Node.
+From the gateway it imports only `src/result.ts` and `src/clock.ts`.
+The package `ts-mls` is the only runtime dependency, and only the client library uses it.
+The directory `tests` holds the tests and the fixtures, and the directory `scripts` holds the demonstration scripts.
 The data directory of a run is outside the source tree.
 A card creates at most five source files and at most two components.
 Reason: a small card is reviewable, and a vertical slice stays in one place.

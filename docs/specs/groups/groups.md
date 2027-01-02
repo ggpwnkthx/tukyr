@@ -27,7 +27,8 @@ This specification does not include:
 - the configuration, the logs and the answers of the gateway. Gateway has them: GTW-1 to GTW-42.
 - the steps of MLS on a device. No specification includes them.
 - the export of the keys of old epochs between members. No specification includes it.
-- the verification of the members of a group between two persons. No specification includes it.
+- the verification of the members of a group between two persons. Identity and invites has it: IDN-1 to IDN-44.
+- the members, the roles and the ratchet tree of a chat. Group chats has them: CHT-1 to CHT-28.
 
 ## 3. Terms
 
@@ -35,7 +36,7 @@ This specification does not include:
 | --- | --- |
 | account | An account is the identity that owns devices and receives messages. |
 | application message | An application message is the encrypted message that a member sends in a group. |
-| channel | A channel is the kind of group that carries a message: `device`, `service` or `conversation`. |
+| channel | A channel is the kind of group that carries a message: `device`, `service`, `conversation` or `chat`. |
 | client device | A client device is a device that holds a signature key and can be a member of a group. |
 | commit | A commit is the message that changes the members or the keys of a group. |
 | connection token | A connection token is the short-lived access token that a member presents to the gateway. |
@@ -66,7 +67,7 @@ A group is a set of members that share one set of encryption keys.
 The keys of a group change with each commit, and each version of the keys is an epoch.
 The gateway is the delivery service of the group.
 It keeps the members and the epoch of each group, and it holds no key of a group.
-A member proves its identity with its signature key and with the connection token that the token issuer signs.
+A member proves its identity to the gateway with its signature key and with its connection token.
 
 ### 4.2 The kinds of groups
 
@@ -79,8 +80,10 @@ Table 1: The kinds of groups
 | `device` | The client devices of one account | The devices of one account share their own messages. |
 | `service` | The client devices of one account and one service | A service sends notifications to the devices of one account. |
 | `conversation` | The client devices of two accounts | Two accounts exchange messages. |
+| `chat` | The client devices of 1 to 100 accounts | The accounts of a chat exchange messages. |
 
 The gateway keeps at most one unbroken group for each device account, account and service, and pair of accounts.
+This limit does not apply to a chat.
 A group identifier is 32 bytes, and the creator chooses it.
 
 ### 4.3 Key packages and credentials
@@ -88,7 +91,9 @@ A group identifier is 32 bytes, and the creator chooses it.
 A key package is the signed public key material that a member publishes so that a group can add it.
 A key package carries a leaf, and a leaf carries a credential.
 The credential is the connection token that binds the identity of the member to the signature key.
-The other members verify the credential with the public keys of the issuer.
+The gateway verifies the credential of each key package.
+The credential is no evidence between two client devices, because the token exchange lets the gateway sign a connection token.
+A client device verifies the device certificate of another client device, as Identity and invites tells.
 The gateway verifies a key package when it accepts it, and it gives each key package to one member only.
 A key package is used one time, because a second use lets an attacker replay a welcome.
 The gateway reads the stored list of key packages when it checks a commit, and it keeps no copy from an earlier request.
@@ -172,7 +177,7 @@ A member creates a new group of the same kind and accounts in its place.
 
 The gateway cannot read the content of a message, because it holds no key of a group.
 It cannot forge a message of a member, because each message carries the signature of its sender.
-It cannot add a member with a valid credential, because the token issuer signs the credential.
+It cannot add a false client device that a member accepts, because it holds no identity key.
 It can delay, drop or block the events of a group.
 
 ## 5. Requirements
@@ -194,7 +199,7 @@ It can delay, drop or block the events of a group.
 
 - **GRP-11** The gateway must create a group only from a `create_group` frame of a session.
 - **GRP-12** The gateway must record the creator of a group as its only member at epoch 0.
-- **GRP-13** The gateway must reject a group whose kind is not `device`, `service` or `conversation`.
+- **GRP-13** The gateway must reject a group whose kind is not `device`, `service`, `conversation` or `chat`.
 - **GRP-14** The gateway must reject a group of a kind whose accounts or service do not permit the creator.
 - **GRP-15** The gateway must keep at most one unbroken group for each device account, account and service, and pair of accounts.
 - **GRP-16** The gateway must answer a `create_group` frame with a `group_created` frame that carries the group identifier and the epoch.
