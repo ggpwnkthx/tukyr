@@ -27,7 +27,11 @@
  * The appends of one group run one after the other, so that two events that
  * are accepted at the same moment get two different numbers. The numbers of a
  * group are in the records of the data directory, so a restart of the gateway
- * keeps them.
+ * keeps them. The reservations of the numbers of one group run one after the
+ * other as well, and a reservation takes its numbers in the turn of the group
+ * (`withGroupLock` of `src/groups/groups.ts`), like every append: no event of
+ * the group takes a number between a reservation and the events that are
+ * written for it.
  *
  * ## The confirmation of an event
  *
@@ -79,6 +83,18 @@ export interface GroupEvent {
 
 export interface EventLog {
   append(group: string, kind: string, epoch: number, sender: string, payload: string): Promise<Outcome<GroupEvent>>;
+  /**
+   * Reserves the next `count` numbers of a group and gives the first of them.
+   *
+   * The record of the number that was given last holds the last of the reserved numbers before the function
+   * answers, so that no later event of the group takes a reserved number, whatever becomes of the events that
+   * the numbers are reserved for. A number that no event holds stays free.
+   */
+  reserve(group: string, count: number): Promise<Outcome<number>>;
+  /** Writes an event that holds a number of its group, without reading the number that was given last. */
+  put(event: GroupEvent): Promise<Outcome<void>>;
+  /** Tells whether the log holds the event of a number of a group. */
+  holds(group: string, number: number): Promise<Outcome<boolean>>;
   of(group: string): Promise<Outcome<GroupEvent[]>>;
 }
 
@@ -112,7 +128,13 @@ const appends = new WeakMap<RecordStore, Map<string, Promise<void>>>();
  *
  * `append` gives the next number of the group and writes the event. `of`
  * reads the events of a group in the order of their numbers and gives an
- * empty list for a group without an event.
+ * empty list for a group without an event. `holds` tells whether the record
+ * of one event is there. `reserve` gives the next numbers
+ * of a group to a caller that writes the events itself, as the journal of a
+ * commit does (`src/groups/journal.ts`): it writes the record of the number
+ * and no event, and the caller writes each event later with `put`, which
+ * keeps the number of the event it is given. A reserved number whose event
+ * is never written stays free, and no later event takes it.
  */
 export function openEventLog(records: RecordStore): EventLog {
   return {
@@ -121,6 +143,24 @@ export function openEventLog(records: RecordStore): EventLog {
         return Promise.resolve(invalidEvent());
       }
       return serialized(records, group, () => appendEvent(records, group, kind, epoch, sender, payload));
+    },
+
+    reserve(group: string, count: number): Promise<Outcome<number>> {
+      if (!isName(group) || !Number.isSafeInteger(count) || count < 1) return Promise.resolve(invalidReservation());
+      return serialized(records, group, () => reserveNumbers(records, group, count));
+    },
+
+    put(event: GroupEvent): Promise<Outcome<void>> {
+      if (!isEvent(event)) return Promise.resolve(invalidEvent());
+      return records.write(EVENT_RECORD_KIND, eventKey(event.groupId, event.number), JSON.stringify(event));
+    },
+
+    async holds(group: string, number: number): Promise<Outcome<boolean>> {
+      if (!isName(group) || !isNumber(number)) return invalidName();
+      const record = await records.read(EVENT_RECORD_KIND, eventKey(group, number));
+      if (record.ok) return success(true);
+      if (record.kind === "failure" && record.reason === "not_found") return success(false);
+      return record;
     },
 
     of(group: string): Promise<Outcome<GroupEvent[]>> {
@@ -215,16 +255,32 @@ async function appendEvent(
   sender: string,
   payload: string,
 ): Promise<Outcome<GroupEvent>> {
+  const reserved = await reserveNumbers(records, group, 1);
+  if (!reserved.ok) return reserved;
+
+  const event: GroupEvent = { groupId: group, number: reserved.value, kind, epoch, sender, payload };
+  const written = await records.write(EVENT_RECORD_KIND, eventKey(group, event.number), JSON.stringify(event));
+  if (!written.ok) return written;
+  return success(event);
+}
+
+/**
+ * Writes the record of the number that was given last to an event of a group, so that it holds the next `count`
+ * numbers, and gives the first of them.
+ *
+ * The record is written before any event is, as it always was: a number that no event holds stays free, and a
+ * later event never takes the number of an event that exists.
+ */
+async function reserveNumbers(records: RecordStore, group: string, count: number): Promise<Outcome<number>> {
   const last = await lastNumber(records, group);
   if (!last.ok) return last;
 
   const number = last.value + 1;
-  const event: GroupEvent = { groupId: group, number, kind, epoch, sender, payload };
-  const counted = await records.write(NUMBER_RECORD_KIND, group, String(number));
+  const end = last.value + count;
+  if (!isNumber(end)) return corruptNumber();
+  const counted = await records.write(NUMBER_RECORD_KIND, group, String(end));
   if (!counted.ok) return counted;
-  const written = await records.write(EVENT_RECORD_KIND, eventKey(group, number), JSON.stringify(event));
-  if (!written.ok) return written;
-  return success(event);
+  return success(number);
 }
 
 /** Reads the number that was given last to an event of a group: 0 for a group without an event. */
@@ -296,6 +352,7 @@ function confirmationKey(group: string, member: string, number: number): string 
   return `${group}/${member}/${number}`;
 }
 
+/** The event of the text of a record, or `null` if the text is not the record of an event. */
 function parseEvent(value: string): GroupEvent | null {
   let parsed: unknown;
   try {
@@ -303,6 +360,11 @@ function parseEvent(value: string): GroupEvent | null {
   } catch {
     return null;
   }
+  return readEvent(parsed);
+}
+
+/** The event of a value that was read from a record, or `null` if the value is not an event. */
+export function readEvent(parsed: unknown): GroupEvent | null {
   if (!isRecord(parsed)) return null;
   const { groupId, number, kind, epoch, sender, payload } = parsed;
   if (typeof groupId !== "string" || !isName(groupId)) return null;
@@ -312,6 +374,11 @@ function parseEvent(value: string): GroupEvent | null {
   if (typeof sender !== "string" || !isName(sender)) return null;
   if (typeof payload !== "string") return null;
   return { groupId, number, kind, epoch, sender, payload };
+}
+
+/** Tells whether a value can be stored as an event. */
+function isEvent(event: GroupEvent): boolean {
+  return readEvent({ ...event }) !== null;
 }
 
 /** The number of a text that holds nothing but digits, or `null` if the text is not a number. */
@@ -341,6 +408,10 @@ function invalidEvent(): ReturnType<typeof failure> {
     "invalid",
     "A group event needs a group and a sender that are not empty and hold no character /, a kind that is message, commit or welcome, an epoch that is not negative and a text.",
   );
+}
+
+function invalidReservation(): ReturnType<typeof failure> {
+  return failure("invalid", "A reservation needs a group that is not empty and holds no character /, and a number of numbers that is not below 1.");
 }
 
 function invalidName(): ReturnType<typeof failure> {

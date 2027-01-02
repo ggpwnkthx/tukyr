@@ -180,6 +180,13 @@ It cannot forge a message of a member, because each message carries the signatur
 It cannot add a false client device that a member accepts, because it holds no identity key.
 It can delay, drop or block the events of a group.
 
+### 4.11 A stop during a commit
+
+A commit changes more than one record of the data directory, and the process can end between two of them.
+The gateway writes the complete result of the commit before it changes the first record.
+After a restart it finishes that result before it accepts a session.
+Thus each member gets the events of each commit that the gateway accepted.
+
 ## 5. Requirements
 
 ### Key packages and credentials
@@ -238,6 +245,11 @@ It can delay, drop or block the events of a group.
 - **GRP-34** The gateway must accept no commit and no application message for a broken group.
 - **GRP-35** The gateway must answer a `create_group` frame for the kind and accounts of a broken group with a `group_created` frame.
 
+### A stop during a commit
+
+- **GRP-36** After a stop at any moment of a commit, the gateway must finish the commit or change nothing.
+- **GRP-37** The gateway must give each event of a finished commit to each member one time and with one number.
+
 ## 6. Verification
 
 | Requirement | Procedure |
@@ -267,3 +279,4 @@ It can delay, drop or block the events of a group.
 | GRP-33 | Add device `d2` to the device group of `a1` and remove device `d2`. Make sure that the `group_sync` frame of the group names the leaf of `d2` in its removals. |
 | GRP-34 | Send a `commit_invalid` frame for a group. Send a commit for the group. Make sure that the `commit_result` frame has the code `conflict`. Publish a message in the group. Make sure that the gateway answers with an `error` frame with the code `conflict`. |
 | GRP-35 | Mark a group as broken. Send a `create_group` frame for the same kind and accounts. Make sure that the gateway answers with a `group_created` frame. |
+| GRP-36, GRP-37 | Stop the gateway after each write of a commit that adds a member, and start it again. Make sure that each member gets the commit one time and that the group accepts the next commit. |

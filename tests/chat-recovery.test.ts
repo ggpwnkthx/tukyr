@@ -207,7 +207,8 @@ function sessionOf(client: Client): Session {
 
 /**
  * The handler of a `commit` frame over the records of the gateway of a test, whose write of the record of the group does
- * not happen: the process stops in that write, so that neither the key packages nor the record of the chat are written back.
+ * not happen: the process stops in that write, so that neither the record of the chat nor the key packages are written.
+ * The journal of the commit is written before it, and a gateway that starts over the records applies it.
  */
 async function stoppingAtGroupWrite(harness: Harness): Promise<FrameHandler> {
   const dataKey = await crypto.subtle.importKey("raw", new Uint8Array(Buffer.from(TEST_DATA_KEY, "base64url")), { name: "AES-GCM" }, false, [
@@ -449,7 +450,7 @@ test("CHT-34: a stop keeps the leaf to replace", async () => {
   if (typeof frame !== "object" || frame === null) throw new Error("The frame of the commit is not an object.");
   a1.stop();
 
-  // The gateway stops in the write of the record of the group, after the record of the chat was written. The chat is at its epoch, and the leaf of a2 is a leaf to replace.
+  // The gateway stops in the write of the record of the group, before the record of the chat is written. The chat is at its epoch, and the leaf of a2 is a leaf to replace.
   const stopped = await stoppingAtGroupWrite(harness);
   const outcome = stopped(sessionOf(a1), frame);
   await outcome.then(
@@ -461,14 +462,10 @@ test("CHT-34: a stop keeps the leaf to replace", async () => {
   expect(replaceOf(harness, chat)).toEqual(["a2-d1"]);
   expect(await holds(a3, chat, 2)).toBe(true);
 
-  // The gateway over the same records: the admin opens its session again and sends its commit again. The key package of the stopped commit is used, and the leaf is still a leaf to replace: a key package that a2 publishes makes the admin replace the leaf.
-  await reopen(harness, a1);
-  await waitFor(async () => {
-    const entry = await entryOf(a1, chat);
-    return entry !== null && (entry.pending === null || entry.state?.epoch === 3);
-  }, "the answer to the commit that the admin sent again");
-  await harness.publish(a2, "kp-after-the-stop");
-  await until(harness, all, () => joined(a1, a2, chat, 3), "the new commit of the admin and the new welcome of a2");
+  // A gateway over the same records finishes the commit that the stop left: the leaf is replaced, and a2 joins again with its welcome. The admin sends its commit again and the gateway refuses it, because the group is at the new epoch.
+  await harness.restart();
+  for (const client of all) await reopen(harness, client);
+  await until(harness, all, () => joined(a1, a2, chat, 3), "the commit of the admin and the new welcome of a2");
   expect(replaceOf(harness, chat)).toEqual([]);
 
   // The chat goes on: the message of the admin reaches a2 and a3.
