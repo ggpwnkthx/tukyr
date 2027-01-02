@@ -60,7 +60,7 @@ The process stops on `SIGTERM` (`kill`) and on `SIGINT` (Ctrl+C): it accepts no 
     bun test tests/gateway.test.ts
     bun run scripts/demo-m1-s1.ts
 
-`bun run check` runs the type check and every test. The demonstrations are the eight scripts `scripts/demo-*.ts`: `demo-m1-s1.ts`, `demo-m1-s2.ts`, `demo-m2-s1.ts`, `demo-m2-s2.ts`, `demo-m3-s1.ts`, `demo-m3-s2.ts`, `demo-m5-s1.ts` and `demo-m5-s2.ts`. The tests and the demonstrations use a test issuer and a test push service on the loopback interface: they need no provider and no credential of a person.
+`bun run check` runs the type check and every test. The demonstrations are the nine scripts `scripts/demo-*.ts`: `demo-m1-s1.ts`, `demo-m1-s2.ts`, `demo-m2-s1.ts`, `demo-m2-s2.ts`, `demo-m3-s1.ts`, `demo-m3-s2.ts`, `demo-m5-s1.ts`, `demo-m5-s2.ts` and `demo-m6-s1.ts`. The tests and the demonstrations use a test issuer and a test push service on the loopback interface: they need no provider and no credential of a person.
 
 ## TLS
 

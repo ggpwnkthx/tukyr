@@ -302,6 +302,52 @@ export async function accountOfMember(records: RecordStore, record: GroupRecord,
 }
 
 /**
+ * Lists the identifiers of the records of the pending events.
+ *
+ * A caller that reads the pending events of several members lists the queue
+ * one time with this function and reads the events of each member with
+ * `pendingEventsOfIds`, so that the members share one listing.
+ */
+export async function pendingEventIds(records: RecordStore): Promise<Outcome<string[]>> {
+  return records.list(RECORD_KIND);
+}
+
+/**
+ * Reads the pending events of one member in one group, in the order of the
+ * event numbers, from the identifiers that `pendingEventIds` gave.
+ *
+ * Only the records of the member in the group are read. A record that went
+ * between the listing and its read is no pending event of the member any
+ * more. A record that cannot be read, that is not a pending event or whose
+ * identifier is not the identifier of its event gives the failure of the
+ * store or `corrupt`.
+ */
+export async function pendingEventsOfIds(
+  records: RecordStore,
+  ids: readonly string[],
+  account: string,
+  deviceId: string,
+  groupId: string,
+): Promise<Outcome<PendingEvent[]>> {
+  const prefix = `${account}/${deviceId}/${groupId}/`;
+  const events: PendingEvent[] = [];
+  for (const id of ids) {
+    if (!id.startsWith(prefix)) continue;
+    const read = await records.read(RECORD_KIND, id);
+    if (!read.ok) {
+      // A receipt or the expiry removed the record after the listing.
+      if (read.kind === "failure" && read.reason === "not_found") continue;
+      return read;
+    }
+    const event = parsePendingEvent(read.value);
+    if (event === null || eventKey(event.account, event.deviceId, event.groupId, event.number) !== id) return corruptEvent();
+    events.push(event);
+  }
+  events.sort((first, second) => first.number - second.number);
+  return success(events);
+}
+
+/**
  * Reads the pending events of one member in the order of the event numbers of
  * each group.
  *

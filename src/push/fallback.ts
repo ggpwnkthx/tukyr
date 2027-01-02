@@ -167,7 +167,7 @@ import { logEvent } from "../logger.ts";
 import type { BlockStore } from "../messaging/blocks.ts";
 import { openReceiptLog } from "../messaging/delivery.ts";
 import type { MessageRecord } from "../messaging/publish.ts";
-import { accountOfMember, pendingEventOf, pendingEventsOf, type PendingEvent } from "../messaging/queue.ts";
+import { accountOfMember, pendingEventIds, pendingEventOf, pendingEventsOf, pendingEventsOfIds, type PendingEvent } from "../messaging/queue.ts";
 import { failure, success, unknown, type Failure, type Outcome, type Unknown } from "../result.ts";
 import type { SessionRegistry } from "../session/registry.ts";
 import type { DeviceRecord, DeviceStore } from "../store/devices.ts";
@@ -383,6 +383,8 @@ export async function requestMessageAlerts(
   const revoked = new Map<string, boolean>();
   const allowed: Served[] = [];
   for (const entry of served) {
+    // A device without a token and a device whose platform has no adapter get no alert: the queue of such a member is not read.
+    if (entry.device.token === null || !adapters.has(entry.device.platform)) continue;
     const accountRevoked = await isRevoked(revocations, revoked, entry.device.account);
     if (!accountRevoked.ok) return accountRevoked;
     if (!accountRevoked.value) allowed.push(entry);
@@ -400,12 +402,16 @@ export async function requestMessageAlerts(
     late = due.value;
   }
 
+  // The queue is listed one time for all the members.
+  const ids = await pendingEventIds(records);
+  if (!ids.ok) return ids;
+
   const outcomes = await Promise.all(
     allowed.map((entry) => {
       // Only a member with an open session receives the messages on its session. A member without a session has no receipt that
       // can be late, so it gets its alert at once whatever the sessions of the other members are.
       const open = registry.ofDevice(entry.device.account, entry.member).length > 0;
-      return messageAlert(records, adapters, entry, group, message.topic, numbers.value, open ? late : null, now, limits, blocks);
+      return messageAlert(records, adapters, entry, group, message.topic, numbers.value, open ? late : null, now, limits, blocks, ids.value);
     }),
   );
   return settle(outcomes);
@@ -646,7 +652,8 @@ export function createAlertPublisher(
  * on the topic. A member with an open session, whose late events are the
  * `late` set, gets the alert only when a pending message of the group and the
  * topic is late. The `late` set is `null` for a member without a session,
- * which gets the alert at once.
+ * which gets the alert at once. The pending events of the member are read
+ * from the `ids` of the queue that the caller listed for all the members.
  */
 async function messageAlert(
   records: RecordStore,
@@ -659,9 +666,10 @@ async function messageAlert(
   now: number,
   limits: AlertLimits,
   blocks: BlockStore | undefined,
+  ids: readonly string[],
 ): Promise<Outcome<boolean>> {
   try {
-    const waiting = await waitingEvents(records, device.account, member, group.id, topic, now);
+    const waiting = await waitingEvents(records, device.account, member, group.id, topic, now, ids);
     if (!waiting.ok) return waiting;
 
     const newest = newestMessage(waiting.value, numbers);
@@ -976,7 +984,10 @@ async function isRevoked(
  * message did not expire before `now`, in the order of the queue.
  *
  * A message that expired before `now` is not a message that waits. A member
- * without such event gives an empty list.
+ * without such event gives an empty list. With the `ids` of the queue that
+ * `pendingEventIds` gave, only the records of the member in the group are
+ * read; without them the function lists the queue and reads the records of
+ * the member in every group.
  */
 async function waitingEvents(
   records: RecordStore,
@@ -985,8 +996,9 @@ async function waitingEvents(
   groupId: string,
   topic: string,
   now: number,
+  ids?: readonly string[],
 ): Promise<Outcome<PendingEvent[]>> {
-  const pending = await pendingEventsOf(records, account, member);
+  const pending = ids === undefined ? await pendingEventsOf(records, account, member) : await pendingEventsOfIds(records, ids, account, member, groupId);
   if (!pending.ok) {
     if (pending.kind === "failure" && pending.reason === "not_found") return success([]);
     return pending;
