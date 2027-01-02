@@ -21,7 +21,7 @@ import { openConversations, type Conversations, type Invitations } from "../src/
 import type { Contact } from "../src/client/contacts.ts";
 import type { Content } from "../src/client/content.ts";
 import type { ClientEvent } from "../src/client/inbox.ts";
-import type { Outcome } from "../src/result.ts";
+import { success, type Outcome } from "../src/result.ts";
 import { deferred, entryOf, secondDeviceIdentity, startHarness, textOf, value, waitFor, type Client, type Harness } from "./fixtures/client-messages.ts";
 
 /** The name of a chat, which only the members of the chat may read. */
@@ -420,6 +420,55 @@ test("CHT-27: a pending removal comes before the message", async () => {
   );
   await race(a2, a1, (member) => chatsOf(member).members.remove(chat, "a5"));
   for (const member of [a1, a2]) expect(member.connection.count("commit_invalid")).toBe(0);
+
+  // The member a2 sends the content that says that it leaves, without the frame that tells the gateway: the clients hold a2 for an account
+  // that left, and the gateway holds it for a member.
+  const a6 = await client(harness, "a6");
+  await know(harness, a1, a6);
+  await add(harness, a1, a6, chat);
+  value(await chatsOf(a6).members.decide(chat, true));
+  const said: Content = { version: 1, kind: "chat_leave", id: "said", timer: null, sentAt: harness.clock.now(), body: {} };
+  expect((await a2.outbox.send(chat, said)).ok).toBe(true);
+  await until(harness, async () => (await leftOf(a6, chat)).includes("a2"), "the account that said that it left");
+
+  // a2 holds itself for an account that left as well: it sends a text, which the member receives, and it gets no right from its own content.
+  await until(harness, async () => (await leftOf(a2, chat)).includes("a2"), "the account that said it left for itself");
+  expect(await leftOf(a2, chat)).toEqual(["a2"]);
+  value(await chatsOf(a2).send(chat, "from the account that said it left"));
+  // The member a6 sends a message: the gateway refuses the removal of the leaf of a2, which did not leave there, and the message goes out without it.
+  value(await chatsOf(a6).send(chat, "beside the account that said it left"));
+  await until(
+    harness,
+    () => textsOf(a1).includes("beside the account that said it left") && textsOf(a6).includes("from the account that said it left"),
+    "the texts of the two members",
+  );
+  // The leaf of a2 stays pending for the next attempt, and a member that asks for its removal gets the refusal of the gateway.
+  expect(await leftOf(a6, chat)).toContain("a2");
+  const removal = await chatsOf(a6).members.remove(chat, "a2");
+  if (removal.ok || removal.kind !== "failure") throw new Error("The removal of the account that did not leave is no failure.");
+  expect(removal.reason).toBe("forbidden");
+
+  // The admin a1 sends the same content: every client holds a chat whose only admin left. Its members still read and send, and the admin
+  // gets no right from it.
+  const a7 = await client(harness, "a7");
+  await know(harness, a1, a7);
+  expect((await a1.outbox.send(chat, { ...said, id: "said-admin" })).ok).toBe(true);
+  await until(
+    harness,
+    async () => (await leftOf(a6, chat)).includes("a1") && (await leftOf(a1, chat)).includes("a1"),
+    "the admin that said that it left",
+  );
+  value(await chatsOf(a6).send(chat, "beside the admin that said it left"));
+  await until(harness, () => textsOf(a1).includes("beside the admin that said it left"), "the text beside the admin that said it left");
+  // The admin that said it left adds no account any more.
+  const added = await chatsOf(a1).members.add(chat, "a7");
+  if (added.ok || added.kind !== "failure") throw new Error("The account that said it left adds an account.");
+  expect(added.reason).toBe("forbidden");
+  // A commit that a1 sends without its rule is refused by the member, which names the account.
+  const state = { groupId: chat, name: "a chat", admins: ["a1"], postPolicy: "everyone", accepted: true };
+  value(await a1.outbox.commit(chat, ["a7"], [], [], () => Promise.resolve(success(state))));
+  await until(harness, () => eventsOf(a6, "chat_broken").length === 1, "the report of the commit of the admin that said it left");
+  expect(eventsOf(a6, "chat_broken").map((event) => [event.sender, event.reason])).toEqual([["a1", "commit_refused"]]);
 });
 
 test("LIB-25: a blocked account is silent in a chat", async () => {
@@ -681,7 +730,7 @@ test("CHT-38: a removed account comes back", async () => {
     chatsOf(a3).send(chat, "after the removal"),
     chatsOf(a3).members.add(chat, "a2"),
     chatsOf(a3).members.remove(chat, "a2"),
-    chatsOf(a3).members.decide(chat, false),
+    chatsOf(a3).members.decide(chat, true),
   ];
   for (const call of calls) {
     const outcome = await call;
@@ -694,11 +743,19 @@ test("CHT-38: a removed account comes back", async () => {
   expect(keysOf(a3, `message/${chat}/`)).toHaveLength(stored);
   expect(textsOf(a3)).toEqual(["before the removal"]);
 
+  // The person clears the chat from the list: the library deletes what it holds of the chat, and no frame goes out.
+  value(await chatsOf(a3).members.decide(chat, false));
+  expect(a3.connection.count("chat_leave")).toBe(0);
+  expect(keysOf(a3, `message/${chat}/`)).toEqual([]);
+  expect(keysOf(a3, `chat/${chat}`)).toEqual([]);
+  expect(keysOf(a3, `outgoing/${chat}/`)).toEqual([]);
+
   // A welcome that the gateway repeats does not bring the account back.
   const welcome = a3.connection.received.find((frame) => textOf(frame, "kind") === "welcome");
   if (welcome === undefined) throw new Error("The member received no welcome.");
   await a3.connection.inject("event", welcome);
   expect(eventsOf(a3, "chat_request")).toHaveLength(1);
+  expect(keysOf(a3, `chat/${chat}`)).toEqual([]);
   expect((await entryOf(a3, chat))?.removed).toBe(true);
 
   // The admin adds a3 again: a new message request, which waits for the decision of the person.
@@ -706,7 +763,8 @@ test("CHT-38: a removed account comes back", async () => {
   await until(harness, () => eventsOf(a3, "chat_request").length === 2, "the second message request of the account");
   expect(eventsOf(a3, "chat_request").map((event) => event.sender)).toEqual(["a1", "a1"]);
   value(await chatsOf(a1).send(chat, "after the return"));
-  await until(harness, () => keysOf(a3, `message/${chat}/`).length === stored + 2, "the message that waits for the decision");
+  await until(harness, () => keysOf(a3, `message/${chat}/`).length === 2, "the message that waits for the decision");
+  // The application received the first text before the person cleared the chat; the second one waits for the decision.
   expect(textsOf(a3)).toEqual(["before the removal"]);
   value(await chatsOf(a3).members.decide(chat, true));
   await until(harness, () => textsOf(a3).length === 2, "the text after the return");

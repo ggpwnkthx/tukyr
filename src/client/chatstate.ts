@@ -62,15 +62,16 @@
  * The accounts of `left` are no admins of the state that the function gives,
  * whatever `next` names: a state that still names an account that left does
  * not give it the right of an admin. An account that is added again is an
- * admin only when a later state of an admin names it, and a state whose only
- * admins are accounts of `left` is no state.
+ * admin only when a later state of an admin names it. A state whose admins
+ * are all accounts of `left` is kept without an admin: the members of such a
+ * chat still read and send, and nobody is an admin of it.
  *
  * ## The failures
  *
  * | Reason | Meaning |
  * | --- | --- |
  * | `forbidden` | `state` is not `null` and `sender` is no admin of it or is in `left`. |
- * | `chat_state` | `next` has no admin that is not in `left`, no name or an unknown post policy. |
+ * | `chat_state` | `next` has no admin, no name or an unknown post policy. |
  *
  * The module imports the result type of the gateway and the type of the
  * commit rule. It imports no module of Bun or of Node.
@@ -130,15 +131,14 @@ function sameAccounts(first: string[], second: string[]): boolean {
 /**
  * Applies a chat state that `sender` sent: the first state of a chat, or a
  * state of an admin of the present state that did not leave the chat. The
- * accounts of `left` are no admins of the state that the function gives. The
- * present state stays as it is when the answer is a failure.
+ * accounts of `left` are no admins of the state that the function gives, which
+ * may hold no admin at all then. The present state stays as it is when the
+ * answer is a failure.
  */
 export function applyChatState(state: ChatState | null, sender: string, next: ChatState, left: string[]): Outcome<ChatState> {
   if (state !== null && (!state.admins.includes(sender) || left.includes(sender))) return failure("forbidden", "Only an admin changes the state of a chat.");
   if (!isValidState(next)) return failure("chat_state", "The state of the chat is not valid.");
-  const admins = next.admins.filter((admin) => !left.includes(admin));
-  if (admins.length === 0) return failure("chat_state", "The state of the chat is not valid.");
-  return success({ ...next, admins });
+  return success({ ...next, admins: next.admins.filter((admin) => !left.includes(admin)) });
 }
 
 /** Whether a state has a name, a known post policy and at least one admin that is an account. */

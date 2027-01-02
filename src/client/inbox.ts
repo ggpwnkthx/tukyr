@@ -59,7 +59,9 @@
  * leaves the chat. It is no message: the inbox does not store it and does not
  * give it to the application as a message, and it tells the chat rule about it
  * whatever the rule of the messages says about the sender. The application
- * learns about the leave from the event that the chat rule gives.
+ * learns about the leave from the event that the chat rule gives. The content
+ * of this device is the same: the device takes its own account as left, so
+ * that it keeps no right that the other clients deny it.
  *
  * A content of the kind `chat_state` that the chat rule refuses is no message
  * either: the inbox does not store it and does not give it to the application,
@@ -888,6 +890,17 @@ export function openInbox(
         } else if (applied.kind === "unknown") {
           return applied;
         } else {
+          client = null;
+        }
+      }
+      if (chats !== null && own.content.kind === CHAT_LEAVE) {
+        // The content that says that the account of this device leaves the chat is no message, whoever sends it: the chat rule is told,
+        // and this device takes its own account as left like every other client. A storage that cannot tell holds the event back.
+        const left = await chats.leave(event.groupId, identity.account);
+        if (!left.ok) {
+          if (left.kind === "unknown") return left;
+        } else {
+          notice = left.value;
           client = null;
         }
       }

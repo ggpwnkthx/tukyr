@@ -101,6 +101,14 @@ test("CHT-39: an admin that left has no right", () => {
   // The account is added again: only a new state of an admin gives it the right of an admin.
   expect(applyChatState(kept, "a2", { ...kept, admins: ["a1", "a2"] }, [])).toEqual(forbidden);
   expect(valueOf(applyChatState(kept, "a1", { ...kept, admins: ["a1", "a2"] }, [])).admins).toEqual(["a1", "a2"]);
-  // A state whose only admin is an account that left is no state.
-  expect(failureOf(applyChatState(state, "a1", { ...state, admins: ["a2"] }, left)).reason).toBe("chat_state");
+  // A state whose only admin is an account that left is kept without an admin: the members of such a chat still read and send.
+  const none = valueOf(applyChatState(state, "a1", { ...state, admins: ["a2"] }, left));
+  expect(none.admins).toEqual([]);
+  // Nobody is an admin of a chat without an admin, and a state that names no admin is no state.
+  expect(applyChatState(none, "a1", { ...state, name: "Taken" }, left)).toEqual(forbidden);
+  expect(failureOf(applyChatState(state, "a1", { ...state, admins: [] }, left)).reason).toBe("chat_state");
+  // The commits of a chat without an admin are the commits of members: a member removes the leaves of the accounts that left, and nothing else.
+  const members = chatCommitRule(none, left);
+  expect(members({ committer: "a1", added: [], removed: ["a2"], replaced: [] })).toBe(true);
+  expect(members({ committer: "a1", added: ["a4"], removed: [], replaced: [] })).toBe(false);
 });
